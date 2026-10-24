@@ -47,6 +47,7 @@
 
 import array
 import asyncio
+import base64
 import collections
 import copy
 import hashlib
@@ -486,25 +487,7 @@ class Yandex:
             return audio
         except OSError:
             pass
-        p = self.tts_pb2
-        hints = [p.Hints(voice=VOICE)]
-        if VOICE_ROLE:
-            hints.append(p.Hints(role=VOICE_ROLE))
-        if TTS_SPEED:
-            hints.append(p.Hints(speed=float(TTS_SPEED)))
-        request = p.UtteranceSynthesisRequest(
-            text=text,
-            output_audio_spec=p.AudioFormatOptions(
-                raw_audio=p.RawAudio(audio_encoding=p.RawAudio.LINEAR16_PCM, sample_rate_hertz=TTS_RATE)
-            ),
-            hints=hints,
-            loudness_normalization_type=p.UtteranceSynthesisRequest.LUFS,
-            unsafe_mode=len(text) > 250,
-        )
-        out = bytearray()
-        async for resp in self.tts_stub.UtteranceSynthesis(request, metadata=self.md):
-            out += resp.audio_chunk.data
-        audio = bytes(out)
+        audio = await self._synth(text, VOICE, VOICE_ROLE, TTS_SPEED)
         if len(self.tts_cache) < 200:
             self.tts_cache[text] = audio
         usage.tts(len(text), cached=False)
@@ -517,6 +500,33 @@ class Yandex:
         except OSError as err:
             log("Не удалось сохранить озвучку на диск:", err)
         return audio
+
+    async def sample(self, text, voice, role="", speed=""):
+        """Образец другого голоса для выбора (по ключу журнала): без сохранения на диск."""
+        audio = await self._synth(text, voice, role, speed)
+        usage.tts(len(text), cached=False)
+        return audio
+
+    async def _synth(self, text, voice, role, speed):
+        p = self.tts_pb2
+        hints = [p.Hints(voice=voice)]
+        if role:
+            hints.append(p.Hints(role=role))
+        if speed:
+            hints.append(p.Hints(speed=float(speed)))
+        request = p.UtteranceSynthesisRequest(
+            text=text,
+            output_audio_spec=p.AudioFormatOptions(
+                raw_audio=p.RawAudio(audio_encoding=p.RawAudio.LINEAR16_PCM, sample_rate_hertz=TTS_RATE)
+            ),
+            hints=hints,
+            loudness_normalization_type=p.UtteranceSynthesisRequest.LUFS,
+            unsafe_mode=len(text) > 250,
+        )
+        out = bytearray()
+        async for resp in self.tts_stub.UtteranceSynthesis(request, metadata=self.md):
+            out += resp.audio_chunk.data
+        return bytes(out)
 
 
 def chunk_dbfs(chunk):
@@ -707,6 +717,30 @@ async def speak(ws, text):
     ms = int((time.time() - t) * 1000)
     await send_audio(ws, audio)
     return True, ms
+
+
+VOICE_ARG_RE = re.compile(r"^[a-z_]{0,20}$")
+
+
+async def voice_sample(ws, msg):
+    """Озвучивает фразу заданным голосом и отдаёт PCM (16 бит, моно, TTS_RATE Гц) в base64. Гостям не идёт."""
+    voice, role = str(msg.get("voice", "")), str(msg.get("role") or "")
+    text = str(msg.get("text", "")).strip()[:300]
+    try:
+        speed = "" if msg.get("speed") in (None, "") else str(min(max(float(msg["speed"]), 0.5), 2.0))
+    except (TypeError, ValueError):
+        speed = ""
+    if not (yandex.enabled and voice and text and VOICE_ARG_RE.match(voice) and VOICE_ARG_RE.match(role)):
+        await send_json(ws, {"type": "voice_sample", "error": "нужны voice и text"})
+        return
+    try:
+        audio = await yandex.sample(text, voice, role, speed)
+    except grpc.aio.AioRpcError as err:
+        await send_json(ws, {"type": "voice_sample", "voice": voice, "role": role, "error": explain_grpc_error(err)})
+        return
+    log(f"Образец голоса {voice} {role} {speed}: {len(text)} симв.")
+    await send_json(ws, {"type": "voice_sample", "voice": voice, "role": role, "speed": speed, "rate": TTS_RATE,
+                         "pcm_b64": base64.b64encode(audio).decode("ascii")})
 
 
 def dish_card(d):
@@ -1307,6 +1341,9 @@ async def handle(ws, path=None):
                         sessions.reset(t_test)
                     await reply_to(ws, t_test, str(msg.get("text", ""))[:300], 0, src="test",
                                    dry=True, tts=bool(msg.get("tts")), chat=str(msg.get("chat") or "")[:10])
+                elif kind == "voice_sample":
+                    # образцы голосов для выбора: {"voice": "alena", "role": "good", "speed": 1.0, "text": "..."}
+                    await voice_sample(ws, msg)
                 elif kind == "ping":
                     await send_json(ws, {"type": "pong"})
                 continue
