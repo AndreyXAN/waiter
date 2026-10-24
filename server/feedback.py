@@ -9,14 +9,19 @@
      цены, помощник), какие блюда хвалят и ругают. Если включена языковая модель, тон и темы определяет она
      и пишет «главное за день»; без неё работают правила по словам.
   3. Отчёт открывается по ссылке https://сервер/report?key=REPORT_TOKEN (можно &day=ГГГГ-ММ-ДД или &days=7)
-     и коротко уходит в Telegram, если задан TELEGRAM_BOT_TOKEN и собственник подписался у бота.
+     и каждое утро уходит письмом на REPORT_EMAIL (и в Telegram, если задан TELEGRAM_BOT_TOKEN).
+     Проверить отправку сейчас: https://сервер/report?key=REPORT_TOKEN&send=1
 
 Рабочий день: отзыв, оставленный до DAY_START_HOUR (по умолчанию 6:00), относится к предыдущему дню,
 чтобы ночные гости не попадали в «завтра». Столы «тест-…» в отчёт не идут.
 
 Настройки (переменные окружения, /etc/waiter/env):
     REPORT_TOKEN        ключ к странице отчёта для собственника (не даёт доступа к журналу разговоров)
-    TELEGRAM_BOT_TOKEN  ключ бота от @BotFather
+    REPORT_EMAIL        кому слать отчёт письмом (несколько адресов через запятую)
+    SMTP_USER           ящик-отправитель (например, отдельный ящик на Яндексе)
+    SMTP_PASSWORD       пароль приложения этого ящика (Яндекс ID → Безопасность → Пароли приложений → Почта)
+    SMTP_HOST, SMTP_PORT  по умолчанию smtp.yandex.ru и 465 (для Mail.ru: smtp.mail.ru 465, для Gmail: smtp.gmail.com 465)
+    TELEGRAM_BOT_TOKEN  (необязательно) ключ бота от @BotFather
     TELEGRAM_CHAT_ID    кому слать (числовой id; несколько через запятую). Можно не задавать: собственник
                         подписывается сам, прислав боту ключ отчёта REPORT_TOKEN
     REPORT_HOUR         во сколько слать отчёт, по умолчанию 9
@@ -32,6 +37,8 @@ import html
 import json
 import os
 import re
+import smtplib
+import ssl
 import urllib.parse
 import urllib.request
 
@@ -46,6 +53,11 @@ REPORT_TOKEN = os.environ.get("REPORT_TOKEN", "")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+REPORT_EMAIL = os.environ.get("REPORT_EMAIL", "")       # кому слать отчёт (несколько через запятую)
+SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.yandex.ru")
+SMTP_PORT = int(os.environ.get("SMTP_PORT", "465"))
+SMTP_USER = os.environ.get("SMTP_USER", "")             # ящик-отправитель, например waiter.report@yandex.ru
+SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")     # пароль приложения (не обычный пароль от почты)
 MAX_TEXT = 600          # длиннее отзыв обрезаем: это уже не отзыв, а пересказ разговора
 
 TOPICS = {
@@ -605,17 +617,71 @@ def tg_enabled():
     return bool(TELEGRAM_BOT_TOKEN)
 
 
+def email_enabled():
+    return bool(REPORT_EMAIL and SMTP_USER and SMTP_PASSWORD)
+
+
+def email_subject(rep):
+    d = datetime.date.fromisoformat(rep["day"]).strftime("%d.%m")
+    t = rep["tones"]
+    if not rep["total"]:
+        return f"Отзывы гостей за {d}: отзывов не было"
+    return f"Отзывы гостей за {d}: {rep['total']}, довольны {t['pos']}, недовольны {t['neg']}"
+
+
+def send_email_sync(rep):
+    """Письмо: короткая сводка текстом и полный отчёт (та же страница, что по ссылке). Возвращает число адресов."""
+    from email.message import EmailMessage
+    from email.utils import formataddr, make_msgid
+    to = [a.strip() for a in REPORT_EMAIL.split(",") if a.strip()]
+    link = report_link(rep["day"])
+    msg = EmailMessage()
+    msg["Subject"] = email_subject(rep)
+    msg["From"] = formataddr(("Помощник официанта", SMTP_USER))
+    msg["To"] = ", ".join(to)
+    msg["Message-ID"] = make_msgid()
+    msg.set_content(telegram_text(rep, link))
+    page = render_html(rep)
+    if link:
+        page = page.replace("<div class=sum>", f"<p><a href=\"{html.escape(link)}\">Открыть отчёт в браузере</a> "
+                                               "(там же отчёт за неделю: допишите &amp;days=7)</p><div class=sum>", 1)
+    msg.add_alternative(page, subtype="html")
+    ctx = ssl.create_default_context()
+    if SMTP_PORT == 465:
+        smtp = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30, context=ctx)
+    else:
+        smtp = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=30)
+        smtp.starttls(context=ctx)
+    with smtp:
+        smtp.login(SMTP_USER, SMTP_PASSWORD)
+        smtp.send_message(msg, to_addrs=to)
+    return len(to)
+
+
+def delivery_enabled():
+    return email_enabled() or (tg_enabled() and bool(tg_chats()))
+
+
 async def send_report(rep, log=print):
-    if not (tg_enabled() and tg_chats()):
-        return False
-    try:
-        n = await asyncio.to_thread(send_telegram_sync, telegram_text(rep, report_link(rep["day"])))
-        log(f"Отчёт по отзывам за {rep['day']} отправлен в Telegram ({n} получ.)")
-        return n > 0
-    except Exception as err:
-        # ключ бота в лог не пишем: он есть в адресе запроса
-        log("Не удалось отправить отчёт в Telegram:", str(err).replace(TELEGRAM_BOT_TOKEN, "***"))
-        return False
+    """Отправляет отчёт всеми включёнными способами. True, если хоть один сработал."""
+    ok = False
+    if email_enabled():
+        try:
+            n = await asyncio.to_thread(send_email_sync, rep)
+            log(f"Отчёт по отзывам за {rep['day']} отправлен на почту ({n} адр.)")
+            ok = True
+        except Exception as err:
+            # пароль в лог не пишем
+            log("Не удалось отправить отчёт на почту:", str(err).replace(SMTP_PASSWORD, "***") if SMTP_PASSWORD else err)
+    if tg_enabled() and tg_chats():
+        try:
+            n = await asyncio.to_thread(send_telegram_sync, telegram_text(rep, report_link(rep["day"])))
+            log(f"Отчёт по отзывам за {rep['day']} отправлен в Telegram ({n} получ.)")
+            ok = ok or n > 0
+        except Exception as err:
+            # ключ бота в лог не пишем: он есть в адресе запроса
+            log("Не удалось отправить отчёт в Telegram:", str(err).replace(TELEGRAM_BOT_TOKEN, "***"))
+    return ok
 
 
 async def telegram_loop(get_dish_names, get_llm, log=print):
@@ -660,8 +726,8 @@ async def telegram_loop(get_dish_names, get_llm, log=print):
 
 
 async def daily_loop(get_dish_names, get_llm, log=print):
-    """Каждое утро в REPORT_HOUR собирает отчёт за вчерашний рабочий день и шлёт его в Telegram.
-    Если сервер был выключен в это время, отчёт уйдёт, как только он поднимется (в тот же день)."""
+    """Каждое утро в REPORT_HOUR собирает отчёт за вчерашний рабочий день и шлёт его на почту (и в Telegram,
+    если он настроен). Если сервер был выключен или почта не ответила, повторяет каждые 5 минут в тот же день."""
     while True:
         try:
             now = venue_now()
@@ -673,7 +739,7 @@ async def daily_loop(get_dish_names, get_llm, log=print):
                     sent = await send_report(rep, log=log)
                 else:
                     sent = True       # выходной: ни отзывов, ни гостей, слать нечего
-                if sent or not (tg_enabled() and tg_chats()):
+                if sent or not delivery_enabled():
                     os.makedirs(REPORT_DIR, exist_ok=True)
                     open(mark, "w").close()
                 cleanup()
@@ -718,6 +784,12 @@ async def report_response(path, headers, dish_names=(), llm=None, logs_token="",
     else:
         rep = merge_reports(reps)
         title = f"Отзывы гостей за {days} дн."
+    if (q.get("send") or [""])[0] == "1" and days == 1:
+        # проверка доставки: /report?key=...&send=1 отправляет этот отчёт сейчас
+        if not delivery_enabled():
+            return 200, "text/plain; charset=utf-8", "Отправка не настроена: нужны REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD".encode()
+        ok = await send_report(rep, log=log)
+        return 200, "text/plain; charset=utf-8", ("Отправлено" if ok else "Не отправилось, подробности в журнале сервера").encode()
     if (q.get("format") or [""])[0] == "json":
         return 200, "application/json; charset=utf-8", json.dumps(rep, ensure_ascii=False).encode()
     return 200, "text/html; charset=utf-8", render_html(rep, title).encode()
