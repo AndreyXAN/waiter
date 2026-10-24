@@ -670,6 +670,12 @@ class Assistant:
                 r.text = r.text.replace(" Ещё советую «", " И ещё «", 1) if r.text.count("Ещё советую") > 1 else r.text
                 return r
 
+        # «не знаю», «даже не знаю, что выбрать» — поможем выбрать
+        if toks and all(t in {"не", "знаю", "даже", "что", "выбрать", "взять", "ну", "а", "я", "хм", "пока"} for t in toks) \
+                and "знаю" in toks:
+            return Reply("help_choose", "Давайте помогу. Что вы любите больше: мясо, рыбу или что-то лёгкое? "
+                                        "Или могу посоветовать, что у нас заказывают чаще всего.")
+
         # туалет, вайфай, парковка — не про меню
         if has_word(toks, *VENUE_WORDS):
             state["pending"] = "suggest_waiter"
@@ -687,6 +693,15 @@ class Assistant:
             # «позови официанта, пусть принесёт счёт»: гость сам выбрал официанта, метку не предлагаем
             return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True), state)
         if self.is_call_waiter(toks):
+            # «позови официанта и передай, что я хочу вина» — передаём и саму просьбу
+            m = re.search(r"(?:передай(?:те)?|скажи(?:те)?)\s+(?:ему\s+)?(?:что\s+)?(.+)", " ".join(toks))
+            note = m.group(1).strip(" .,!?") if m else ""
+            if note:
+                said = re.sub(r"\b(я|мы)\s+(хочу|хотим|хотел бы|хотели бы)\b", "вы хотите", note)
+                return self.with_review(Reply("call_waiter", f"Сейчас позову официанта и передам, что {said}."
+                                              if said != note else f"Сейчас позову официанта и передам: {note}.",
+                                              [action("call_waiter", f"вызов официанта: {note}")]),
+                                        state, after_order=True)
             return self.with_review(Reply("call_waiter", "Сейчас позову официанта. Он скоро подойдёт.",
                                           [action("call_waiter", "вызов официанта")]), state, after_order=True)
 
@@ -1117,7 +1132,7 @@ class Assistant:
         """Отзыв, который гость говорит сам, без вопроса Кати. Строгие признаки: оценка (вкусно, долго...)
         плюс слово о прошедшем («было», «понравилось», «передайте повару»), и это не вопрос и не заказ."""
         low = " " + " ".join(toks) + " "
-        if any(w in low for w in REVIEW_WANT):
+        if any(w in low for w in REVIEW_WANT) or (has_word(toks, "отзыв") and has_word(toks, "остав", "сказ", "дать")):
             state["pending"] = "review"
             state["review_source"] = "spontaneous"
             return Reply("review_wait", "С радостью послушаю. Расскажите, как вам у нас?")
@@ -1131,6 +1146,12 @@ class Assistant:
     def review_reply(self, text, toks, state):
         """Ответ гостя на вопрос об отзыве. None — гость спросил о другом, отвечаем как обычно."""
         low = " ".join(toks) + " "
+        if has_word(toks, "пробова", "попробова", "ели", "поел", "принесли", "рано") and \
+                ("не" in toks or "еще" in toks or "рано" in low):
+            # «пока ещё ничего не пробовал»: спросим в другой раз, это не отзыв
+            state["review_asked"] = False
+            state.pop("review_source", None)
+            return Reply("decline", "Тогда спрошу позже. Приятного аппетита!")
         if any(w in low for w in REVIEW_SKIP) or (toks and all(t in ("нет", "неа", "не") for t in toks)):
             return Reply("decline", "Хорошо, не буду отвлекать. Приятного отдыха!")
         bad = any(w in low for w in REVIEW_BAD)
@@ -1778,6 +1799,10 @@ class Assistant:
                 sel = [d for d in sel if "остр" not in d.features]
             if has_word(toks, "мяс", "мясн"):
                 sel = [d for d in sel if not sea_or_fish(d)] or sel   # «что из мяса?» — без «Красной рыбы»
+            if fish or has_word(toks, "морепродукт", "кревет", "лосос"):
+                # «салат с рыбкой»: только где рыба/морепродукты главные
+                stems = FISH_STEMS if fish and not has_word(toks, "морепродукт") else FISH_STEMS + SEAFOOD_STEMS
+                sel = [d for d in sel if any(starts(w, *stems) for w in tokens(d.name + " " + d.composition))] or sel
             where = f"В разделе «{cats[0]}»" if len(cats) == 1 else \
                 "В разделах " + join_names([f"«{c}»" for c in cats])
             if mild:
