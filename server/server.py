@@ -34,7 +34,7 @@
     WAITER_VARIANTS сколько вариантов одного ответа запоминать, по умолчанию 3 (дальше без модели, мгновенно)
     DIALOG_DAYS     сколько дней хранить журнал разговоров (только текст, без звука), по умолчанию 14; 0 = не вести
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
-    REPORT_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
+    REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
                     подробности в feedback.py
     FIRMWARE_FILE   файл прошивки для плат на столах, по умолчанию firmware/firmware.bin рядом с server.py.
                     Платы со старой версией сами скачают его, когда за столом минуту тихо (см. firmware_info)
@@ -1355,9 +1355,11 @@ async def main():
             asyncio.create_task(feedback.telegram_loop(dish_names, lambda: llm, log=log))
             log(f"Отзывы гостей: {feedback.FEEDBACK_DIR}; отчёт по /report "
                 + ("открыт по ключу REPORT_TOKEN" if feedback.REPORT_TOKEN else "только по LOGS_TOKEN (нет REPORT_TOKEN)")
-                + f", в Telegram в {feedback.REPORT_HOUR}:00 "
-                + (f"включён, получателей {len(feedback.tg_chats())}" if feedback.tg_enabled()
-                   else "выключен (нет TELEGRAM_BOT_TOKEN)"))
+                + f"; утренняя отправка в {feedback.REPORT_HOUR}:00: "
+                + (", ".join(x for x in (
+                    "почта" if feedback.email_enabled() else "",
+                    f"Telegram ({len(feedback.tg_chats())} получ.)" if feedback.tg_enabled() else "")
+                    if x) or "выключена (нет REPORT_EMAIL / SMTP_USER / SMTP_PASSWORD)"))
         if DIALOG_DAYS <= 0:
             log("Журнал разговоров выключен (DIALOG_DAYS=0)")
         else:
