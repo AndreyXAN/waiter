@@ -231,7 +231,7 @@ def save_unheard(table, pcm, rate):
 
 GREETING = "Чем вам помочь?"
 FOLLOWUP_PROMPT = os.environ.get("FOLLOWUP_PROMPT", "Я ещё могу вам чем-то помочь?")
-FAREWELL = os.environ.get("FAREWELL", "Хорошо. Если понадоблюсь, нажмите кнопку.")
+FAREWELL = os.environ.get("FAREWELL", "Хорошо. Если понадоблюсь, просто коснитесь светильника.")
 LISTEN_AGAIN = "Слушаю вас."
 SILENCE_S = float(os.environ.get("SILENCE_S", "6"))          # сколько ждать, пока гость заговорит
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "10"))           # максимум вопросов за одно нажатие
