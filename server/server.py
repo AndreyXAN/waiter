@@ -36,7 +36,7 @@
     ADMIN_TOKEN     пароль страницы «Платы» https://сервер/devices: состояние и журнал плат, тесты, настройки,
                     перезагрузка. Не задан = страница только для чтения по LOGS_TOKEN (без команд)
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
-    LLM_CHAT        разговорная Катя для всех столов: giga-ultra (по умолчанию), pro51, alice... (см. CHAT_MODELS);
+    LLM_CHAT        разговорная Катя для всех столов: pro51 (по умолчанию, YandexGPT Pro 5.1), giga-ultra, alice... (см. CHAT_MODELS);
                     off = старая схема. Нужен GIGACHAT_AUTH_KEY для giga-*. Ошибка или занятость модели = старая схема.
                     Токены: https://сервер/logs?key=КЛЮЧ&usage=1
     REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
@@ -165,7 +165,7 @@ CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-r
                "giga-ultra": "GigaChat-3-Ultra"}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
 # разговорная Катя для всех столов: ключ из CHAT_MODELS; off = старая схема (правила + пересказ моделью)
-CHAT_LIVE = os.environ.get("LLM_CHAT", "giga-ultra").strip().lower()
+CHAT_LIVE = os.environ.get("LLM_CHAT", "pro51").strip().lower()
 CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько токенов потрачено (бесплатный запас GigaChat)
 CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
 _chat_busy = {}          # модель -> идёт запрос (у бесплатного GigaChat один запрос за раз)
