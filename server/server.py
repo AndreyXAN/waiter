@@ -155,7 +155,8 @@ REPHRASE_INTENTS = {"price", "weight", "recommend", "availability", "dish_info"}
 WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "price", "weight", "availability"}
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
 # «разговорная» Катя: пока только для проверки на столах «тест-…» (поле "chat" в тестовом сообщении)
-CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt/latest", "pro-rc": "yandexgpt/rc"}
+CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
+               "alice": "aliceai-llm", "alice-flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b"}
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
 SAVE_UNHEARD = int(os.environ.get("SAVE_UNHEARD", "20"))   # сколько последних таких фраз хранить; 0 = не хранить
 DIALOG_DIR = os.path.join(DATA_DIR, "dialogs")        # журнал разговоров: один файл .jsonl на день, только текст
