@@ -106,6 +106,8 @@ def token_rights(path):
         return "waiter"
     if DEVICE_TOKEN and hmac.compare_digest(tok.encode(), DEVICE_TOKEN.encode()):
         return "device"
+    if LOGS_TOKEN and hmac.compare_digest(tok.encode(), LOGS_TOKEN.encode()):
+        return "tester"     # проверка ответов текстом: заявки официанту не уходят, голоса нет
     return None
 API_KEY = os.environ.get("YC_API_KEY", "")
 USE_LLM = os.environ.get("LLM", "0") == "1"
@@ -714,7 +716,8 @@ async def flush_order(table, why):
     return phrase + " Детали уточнит официант."
 
 
-async def reply_to(ws, table, heard, stt_ms, src="voice"):
+async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
+    """dry: проверка (ключ журнала) — заявки официанту не создаются, вместо озвучки только замер её времени."""
     t = time.time()
     sess = sessions.get(table)
     state = sess["state"]
@@ -769,6 +772,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice"):
     for a in reply.actions:
         if a["type"] == "suggest_waiter":
             continue
+        if dry:
+            continue
         log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {a['text']}")
         await new_request(table, a["type"], a["text"], heard)
     log(f"Гость (стол {table}): {heard!r}")
@@ -786,6 +791,17 @@ async def reply_to(ws, table, heard, stt_ms, src="voice"):
                    "orders": len(state.get("orders", []))},
         "timing_ms": {"stt": stt_ms, "logic": logic_ms},
     })
+    if dry:
+        tts_ms = 0
+        if tts and USE_TTS and yandex.enabled:
+            t2 = time.time()
+            try:
+                await yandex.synthesize(reply.text)
+                tts_ms = int((time.time() - t2) * 1000)
+            except grpc.aio.AioRpcError as err:
+                log("ОШИБКА озвучки (проверка):", explain_grpc_error(err))
+        await send_json(ws, {"type": "test_done", "logic_ms": logic_ms, "tts_ms": tts_ms})
+        return
     spoken, tts_ms = await speak(ws, reply.text)
     if will_speak and not spoken:
         await send_json(ws, {"type": "audio_end"})  # чтобы клиент не ждал звук
@@ -811,6 +827,7 @@ async def handle(ws, path=None):
     convo = {"on": False, "turns": 0, "silences": 0, "prompted": False, "active": False, "unheard": 0}
     rx = {"bytes": 0, "pcm": bytearray()}   # звук текущего хода (копия до 20 с, для разбора нераспознанного)
     role = {"v": ""}
+    test_tables = set()                     # столы «тест-…» этой проверки (ключ журнала)
 
     async def register_device(t):
         key = str(t)
@@ -943,6 +960,18 @@ async def handle(ws, path=None):
             if not isinstance(msg, dict):
                 continue
             kind = msg.get("type")
+            if rights == "tester":
+                # ключ журнала: только текстовые вопросы на отдельных столах «тест-…»
+                if kind == "text":
+                    t_test = "тест-" + str(msg.get("table", "1"))[:20]
+                    test_tables.add(t_test)
+                    if msg.get("new"):
+                        sessions.reset(t_test)
+                    await reply_to(ws, t_test, str(msg.get("text", ""))[:300], 0, src="test",
+                                   dry=True, tts=bool(msg.get("tts")))
+                elif kind == "ping":
+                    await send_json(ws, {"type": "pong"})
+                continue
             if rights != "waiter" and (kind in WAITER_ONLY or (kind == "hello" and msg.get("role") == "waiter")):
                 await send_json(ws, {"type": "error", "where": "auth",
                                      "message": "это может только официант: нужен пароль официанта"})
@@ -1070,6 +1099,8 @@ async def handle(ws, path=None):
     except websockets.ConnectionClosed:
         pass
     finally:
+        for t_test in test_tables:
+            sessions.reset(t_test)      # память проверочных столов не храним
         if stt_task and not stt_task.done():
             stt_task.cancel()
         waiters.discard(ws)
