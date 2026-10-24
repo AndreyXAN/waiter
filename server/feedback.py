@@ -658,6 +658,27 @@ def send_email_sync(rep):
     return len(to)
 
 
+LAST_ERROR = [""]
+
+
+def explain_smtp_error(err):
+    """Понятное объяснение ошибки почты (без пароля): показывается на /report?send=1 и в журнале сервера."""
+    text = str(err).replace(SMTP_PASSWORD, "***") if SMTP_PASSWORD else str(err)
+    if isinstance(err, smtplib.SMTPAuthenticationError):
+        hint = ("почта не приняла логин или пароль. Нужен пароль приложения (Яндекс ID → Безопасность → "
+                "Пароли приложений → Почта), а в настройках почты: Все настройки → Почтовые программы → "
+                "разрешить доступ с помощью паролей приложений")
+    elif isinstance(err, smtplib.SMTPRecipientsRefused):
+        hint = "почта не приняла адрес получателя: проверьте REPORT_EMAIL"
+    elif isinstance(err, smtplib.SMTPSenderRefused):
+        hint = "почта не приняла отправителя: SMTP_USER должен быть полным адресом этого же ящика"
+    elif isinstance(err, (TimeoutError, OSError)):
+        hint = f"сервер не смог подключиться к {SMTP_HOST}:{SMTP_PORT}"
+    else:
+        hint = "ошибка почты"
+    return f"{hint} ({type(err).__name__}: {text[:300]})"
+
+
 def delivery_enabled():
     return email_enabled() or (tg_enabled() and bool(tg_chats()))
 
@@ -672,7 +693,8 @@ async def send_report(rep, log=print):
             ok = True
         except Exception as err:
             # пароль в лог не пишем
-            log("Не удалось отправить отчёт на почту:", str(err).replace(SMTP_PASSWORD, "***") if SMTP_PASSWORD else err)
+            LAST_ERROR[0] = explain_smtp_error(err)
+            log("Не удалось отправить отчёт на почту:", LAST_ERROR[0])
     if tg_enabled() and tg_chats():
         try:
             n = await asyncio.to_thread(send_telegram_sync, telegram_text(rep, report_link(rep["day"])))
@@ -788,8 +810,10 @@ async def report_response(path, headers, dish_names=(), llm=None, logs_token="",
         # проверка доставки: /report?key=...&send=1 отправляет этот отчёт сейчас
         if not delivery_enabled():
             return 200, "text/plain; charset=utf-8", "Отправка не настроена: нужны REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD".encode()
+        LAST_ERROR[0] = ""
         ok = await send_report(rep, log=log)
-        return 200, "text/plain; charset=utf-8", ("Отправлено" if ok else "Не отправилось, подробности в журнале сервера").encode()
+        text = f"Отправлено на {REPORT_EMAIL}" if ok else "Не отправилось: " + (LAST_ERROR[0] or "подробности в журнале сервера")
+        return 200, "text/plain; charset=utf-8", text.encode()
     if (q.get("format") or [""])[0] == "json":
         return 200, "application/json; charset=utf-8", json.dumps(rep, ensure_ascii=False).encode()
     return 200, "text/html; charset=utf-8", render_html(rep, title).encode()
