@@ -79,7 +79,7 @@ except ImportError:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError as err:
             log("Не удалось сохранить отзыв:", err)
-from llm import YandexLLM, spoken_limit
+from llm import YandexLLM, spoken_limit, check_chat
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
@@ -154,6 +154,8 @@ REPHRASE_INTENTS = {"price", "weight", "recommend", "availability", "dish_info"}
 # ответы, которые официант-модель пересказывает живым языком (про аллергены и заказы: только шаблон, без фантазий)
 WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "price", "weight", "availability"}
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
+# «разговорная» Катя: пока только для проверки на столах «тест-…» (поле "chat" в тестовом сообщении)
+CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt/latest", "pro-rc": "yandexgpt/rc"}
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
 SAVE_UNHEARD = int(os.environ.get("SAVE_UNHEARD", "20"))   # сколько последних таких фраз хранить; 0 = не хранить
 DIALOG_DIR = os.path.join(DATA_DIR, "dialogs")        # журнал разговоров: один файл .jsonl на день, только текст
@@ -724,6 +726,82 @@ async def waiter_text(heard, reply):
     return text
 
 
+def menu_list_text():
+    groups = {}
+    for d in bot.dishes:
+        groups.setdefault(d.category, []).append(d.name)
+    return "\n".join(f"{c}: " + "; ".join(n) for c, n in groups.items())
+
+
+def chat_cards(heard, reply, state, history):
+    """Карточки блюд для разговора: из черновика, последнее блюдо, названные гостем и в последних ответах."""
+    ids = list(getattr(reply, "dish_ids", None) or [])[:4]
+    if state.get("last_dish"):
+        ids.append(state["last_dish"])
+    ids += [d.id for d, _ in bot.match_dishes(tokens(heard))[:3]]
+    recent = " ".join(h.get("reply", "") for h in history[-2:]).lower()
+    ids += [d.id for d in bot.dishes if d.name.lower() in recent]
+    out = []
+    for i in ids:
+        if i in bot.by_id and i not in out:
+            out.append(i)
+    return out[:8]
+
+
+async def chat_step(heard, reply, state, sess, model_key):
+    """Модель ведёт разговор. Возвращает (новый Reply, via, usage) или None: тогда работает обычная схема."""
+    model = CHAT_MODELS.get(model_key)
+    if not model:
+        return None
+    history = sess["history"][-8:]
+    ids = chat_cards(heard, reply, state, history)
+    cards = "\n".join(dish_card(bot.by_id[i]) for i in ids)
+    draft = reply.text if reply.intent not in ("out_of_scope", "unclear") else f"{reply.text} (программа не поняла фразу)"
+    persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
+    res = await llm.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log)
+    if not res:
+        return None
+    usage, do = res.get("usage", {}), res["do"]
+    via = f"chat_{model_key}_{do}"
+    if do == "draft":
+        return reply, via, usage
+    if do == "say":
+        text = " ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split())
+        why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
+        if why:
+            log(f"   разговор: ответ отклонён ({why}): {text!r}")
+            # модель сочла черновик невпопад, а свой ответ не прошёл проверку: честно говорим, что не подскажем
+            return (bot.out_of_scope(state) if reply.intent not in WAITER_INTENTS else reply), via + "_rejected", usage
+        r = type("R", (), {})()
+        r.intent, r.text, r.actions, r.ask_review, r.dish_ids = "chat", text, [], False, ids
+        return r, via, usage
+    if do == "cancel":
+        name = str(res.get("dish", "")).strip()
+        dish = bot.by_name.get(name.lower())
+        if not dish:
+            return reply, via + "_rejected", usage
+        r = type("R", (), {})()
+        r.intent, r.ask_review, r.dish_ids = "cancel", False, [dish.id]
+        r.text = f"Хорошо, передала официанту, что {dish.name} отменяется. Подсказать что-нибудь другое?"
+        r.actions = [{"type": "call_waiter", "text": f"гость отменяет: {dish.name}"}]
+        return r, via, usage
+    q = str(res.get("q", "")).strip()[:140]
+    if not q:
+        return reply, via + "_rejected", usage
+    state2 = copy.deepcopy(state)
+    r2 = bot.answer(q, state2)
+    log(f"   разговор: модель поняла так: {q!r} -> [{r2.intent}]")
+    if r2.intent == "call_waiter" and not any(h in heard.lower() for h in WAITER_HINTS):
+        return reply, via + "_rejected", usage
+    if r2.intent in ("order", "order_clarify") and not has_word(tokens(heard), *REQUEST_VERBS):
+        return reply, via + "_rejected", usage
+    if r2.intent in ("out_of_scope", "unclear", "not_in_menu", "clarify"):
+        return reply, via + "_rejected", usage
+    state.clear()
+    state.update(state2)
+    return r2, via, usage
+
+
 async def flush_order(table, why):
     """Гость не ответил на уточнение (прожарка, молоко...): заказ всё равно уходит официанту.
     Возвращает фразу для гостя или пустую строку."""
@@ -739,7 +817,7 @@ async def flush_order(table, why):
     return phrase + " Детали уточнит официант."
 
 
-async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
+async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, chat=""):
     """dry: проверка (ключ журнала) — заявки официанту не создаются, вместо озвучки только замер её времени."""
     t = time.time()
     sess = sessions.get(table)
@@ -753,8 +831,15 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
     else:
         reply = bot.answer(heard, state)
 
+    usage = None
+    if llm and chat and dry and reply.intent != "repeat":
+        done = await chat_step(heard, reply, state, sess, chat)
+        if done:
+            reply, via, usage = done
+    if usage is not None:
+        pass    # разговорная схема уже ответила: старые шаги с моделью не нужны
     # языковая модель 1: непонятную фразу переписываем в простой вопрос, дальше отвечают обычные правила
-    if llm and LLM_UNDERSTAND and reply.intent != "repeat" and (reply.intent in ("out_of_scope", "not_in_menu", "clarify") or
+    elif llm and LLM_UNDERSTAND and reply.intent != "repeat" and (reply.intent in ("out_of_scope", "not_in_menu", "clarify") or
                                    (reply.intent == "unclear" and len(heard.split()) >= 2)):
         last = bot.by_id.get(state.get("last_dish"))
         history = sess["history"][-HISTORY_FOR_LLM:] if HISTORY_FOR_LLM > 0 else []
@@ -777,7 +862,9 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
             log("   языковая модель: к меню и обслуживанию фраза не относится")
 
     # языковая модель 2: ответ о блюде рассказываем, как живой официант
-    if getattr(reply, "verbatim", False):
+    if usage is not None:
+        pass    # разговорная схема: один вызов модели на фразу
+    elif getattr(reply, "verbatim", False):
         pass    # готовая фраза ресторана из меню («Подача»): говорим как написано, без пересказа моделью
     elif llm and LLM_WAITER and reply.intent in WAITER_INTENTS and getattr(reply, "dish_ids", None) and \
             "нет в наличии" not in reply.text and "аллерг" not in reply.text:   # важное говорим дословно
@@ -830,7 +917,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
                 tts_ms = int((time.time() - t2) * 1000)
             except grpc.aio.AioRpcError as err:
                 log("ОШИБКА озвучки (проверка):", explain_grpc_error(err))
-        await send_json(ws, {"type": "test_done", "logic_ms": logic_ms, "tts_ms": tts_ms})
+        await send_json(ws, {"type": "test_done", "logic_ms": logic_ms, "tts_ms": tts_ms, "via": via, "usage": usage})
         return
     spoken, tts_ms = await speak(ws, reply.text)
     if will_speak and not spoken:
@@ -1138,7 +1225,7 @@ async def handle(ws, path=None):
                     if msg.get("new"):
                         sessions.reset(t_test)
                     await reply_to(ws, t_test, str(msg.get("text", ""))[:300], 0, src="test",
-                                   dry=True, tts=bool(msg.get("tts")))
+                                   dry=True, tts=bool(msg.get("tts")), chat=str(msg.get("chat") or "")[:10])
                 elif kind == "ping":
                     await send_json(ws, {"type": "pong"})
                 continue

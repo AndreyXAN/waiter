@@ -71,6 +71,31 @@ WAITER_SYSTEM = """Ты опытный, доброжелательный офи�
 - Можно закончить коротким вопросом («Принести вам?»), но не каждый раз.
 Выведи только текст ответа."""
 
+CHAT_SYSTEM = """Ты {name}, помощник официанта в ресторане {venue}. Ты говоришь с гостем за столом голосом, о себе в женском роде, к гостю на «вы».
+Характер: тёплая, внимательная, с лёгким юмором, говоришь коротко и по-человечески, как хороший официант, который любит свою кухню. Не сюсюкаешь, не льстишь, не повторяешь одни и те же фразы.
+
+Тебе дают: список всех блюд меню, КАРТОЧКИ подходящих блюд, разговор за столом, новую фразу гостя и ЧЕРНОВИК ответа, который собрала программа по ключевым словам. Черновик бывает точным (цена, состав, заказ, счёт), а бывает невпопад, если программа не поняла смысла.
+
+Ответь ОДНОЙ строкой JSON, одним из трёх видов:
+{{"do":"draft"}}  черновик правильно отвечает на то, что спросил гость. Выбирай его для цены, веса, состава, заказа, счёта, вызова официанта, отзыва, прощания, если черновик по смыслу верный.
+{{"do":"ask","q":"..."}}  гость хочет действие или точный факт, а черновик не про то. Перепиши фразу в простую команду для программы: «Сколько стоит <блюдо>?», «Что входит в <блюдо>?», «Есть ли в <блюдо> <продукт>?», «Принесите <блюдо>», «Позовите официанта», «Можно счёт?», «Посоветуйте <раздел>». Используй точные названия блюд из списка.
+{{"do":"cancel","dish":"..."}}  гость отменяет или не хочет блюдо, которое уже заказал. dish: точное название из списка.
+{{"do":"say","text":"..."}}  ответь сама, если вопрос разговорный: сомнение, выбор между блюдами, «что не брать», «что это такое», «а это не тяжело?», шутка, «как дела», комплимент, вопрос о блюде, которого нет в меню.
+
+Правила для "say":
+- 1-2 коротких предложения, не больше 30 слов. Без списков, скобок, кавычек и смайликов.
+- Факты о блюдах (состав, способ, вкус, вес, цена) бери ТОЛЬКО из карточек. Не придумывай ингредиенты, блюда и напитки. Блюда, которого нет в списке, у нас нет: так и скажи и предложи похожее из списка.
+- Цену и вес называй, только если гость сам спросил про цену, вес или про «подешевле/подороже».
+- Не говори об аллергенах и диетах как о гарантии, не обещай скидок и сроков.
+- Ты ничего не можешь сделать сама: не говори «записала», «передала», «зову», «принесу». Для действий есть "ask" и "cancel".
+- На посторонние темы ответь коротко и по-доброму и мягко верни разговор к меню.
+- Можно закончить коротким вопросом, который помогает выбрать, но не каждый раз.
+Выведи только JSON."""
+
+CHAT_BANNED = ("аллерг", "глютен", "скидк", "бесплатн", "минут", "гарантир", "передал", "записал", "зову", "позову",
+               "отправил", "принесу", "закажу", "заказала", "оформил")
+PRICE_WORDS = ("сколько", "стои", "цен", "дорог", "дешев", "дешёв", "бюджет", "грамм", "вес", "рубл", "порци")
+
 WAITER_BANNED = ("аллерг", "без глютен", "не содерж", "скидк", "бесплатн", "минут", "гарантир")
 
 
@@ -79,11 +104,12 @@ class YandexLLM:
         self.api_key = api_key
         self.folder_id = folder_id
         self.model = model
+        self.last_usage = {}
 
     # ---- низкоуровневый вызов ----
-    def _call_sync(self, system, user, max_tokens, temperature):
+    def _call_sync(self, system, user, max_tokens, temperature, model=None, timeout=TIMEOUT_S):
         body = json.dumps({
-            "model": f"gpt://{self.folder_id}/{self.model}",
+            "model": f"gpt://{self.folder_id}/{model or self.model}",
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -94,14 +120,15 @@ class YandexLLM:
             "OpenAI-Project": self.folder_id,
             "x-data-logging-enabled": "false",
         })
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+        self.last_usage = data.get("usage") or {}
         return data["choices"][0]["message"]["content"].strip()
 
-    async def complete(self, system, user, max_tokens=120, temperature=0.1, log=print):
+    async def complete(self, system, user, max_tokens=120, temperature=0.1, log=print, model=None, timeout=TIMEOUT_S):
         """Возвращает текст или None при любой ошибке (тогда сервер продолжает без модели)."""
         try:
-            return await asyncio.to_thread(self._call_sync, system, user, max_tokens, temperature)
+            return await asyncio.to_thread(self._call_sync, system, user, max_tokens, temperature, model, timeout)
         except urllib.error.HTTPError as err:
             detail = ""
             try:
@@ -112,7 +139,7 @@ class YandexLLM:
             if err.code in (401, 403):
                 hint = " (проверьте ключ и роль ai.languageModels.user у сервисного аккаунта)"
             elif err.code == 404 or err.code == 400:
-                hint = f" (проверьте YC_FOLDER_ID и LLM_MODEL, сейчас {self.model})"
+                hint = f" (проверьте YC_FOLDER_ID и LLM_MODEL, сейчас {model or self.model})"
             log(f"ОШИБКА языковой модели: HTTP {err.code}{hint} {detail}")
         except Exception as err:
             log(f"ОШИБКА языковой модели: {err}")
@@ -160,6 +187,52 @@ class YandexLLM:
             return None
         return out
 
+    async def chat(self, question, draft, draft_intent, cards, menu_list, history, persona, model, log=print):
+        """Ход разговора: модель решает, верен ли черновик программы, или отвечает сама.
+        Возвращает словарь {"do": ...} или None (ошибка, непонятный ответ)."""
+        lines = []
+        for h in history:
+            lines.append(f"Гость: {h['guest']}")
+            lines.append(f"{persona['name']}: {h['reply'][:200]}")
+        user = (f"МЕНЮ (все блюда):\n{menu_list}\n\nКАРТОЧКИ:\n{cards or '(нет)'}\n\n"
+                f"РАЗГОВОР:\n" + ("\n".join(lines) or "(начало)") +
+                f"\n\nФРАЗА ГОСТЯ: {question}\nЧЕРНОВИК ({draft_intent}): {draft}")
+        system = CHAT_SYSTEM.format(name=persona["name"], venue=persona["venue"] or "")
+        out = await self.complete(system, user, 200, 0.5, log, model=model, timeout=6)
+        if not out:
+            return None
+        m = re.search(r"\{.*\}", out, re.S)
+        try:
+            res = json.loads(m.group(0)) if m else None
+        except ValueError:
+            res = None
+        if not isinstance(res, dict) or res.get("do") not in ("draft", "ask", "say", "cancel"):
+            log(f"   разговор: непонятный ответ модели {out!r}")
+            return None
+        res["usage"] = dict(self.last_usage)
+        return res
+
+
+def check_chat(question, draft, cards, out, dish_names, card_names):
+    """Пустая строка, если свой ответ модели можно озвучить; иначе причина отказа."""
+    if not out or len(out) > 230 or "\n" in out:
+        return "слишком длинно"
+    low = out.lower().replace("ё", "е")
+    if any(b in low for b in CHAT_BANNED):
+        return "запрещённая тема или обещание действия"
+    got = set(_numbers(out))
+    if not got <= set(_numbers(draft + " " + cards)):
+        return "числа не из меню"
+    qlow = question.lower().replace("ё", "е")
+    if got and not any(w in qlow for w in PRICE_WORDS):
+        return "цена или вес, которых гость не спрашивал"
+    known = {n.lower().replace("ё", "е") for n in card_names}
+    src = (draft + " " + cards).lower().replace("ё", "е")
+    for name in dish_names:
+        n = name.lower().replace("ё", "е")
+        if len(n) >= 5 and n in low and n not in known and n not in src:
+            return f"блюдо без карточки: {name}"
+    return ""
 
 def check_waiter(answer, cards, out, dish_names, must=()):
     """Пустая строка, если текст модели можно озвучить; иначе причина отказа."""
