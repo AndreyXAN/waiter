@@ -408,6 +408,14 @@ PAY_HOW = ("Разблокируйте телефон и поднесите ег
 PAY_WAITER = "Хорошо, зову официанта и передала, что вы просите счёт. Спасибо, что выбрали нас!"
 PAY_WORDS = ("оплат", "заплат", "расплат", "nfc", "энэфси", "метк", "бесконтакт", "телефоном")
 
+# отзыв: один короткий вопрос в конце (после счёта или вызова официанта, если уже заказывали)
+REVIEW_ASK = "Пока ждёте, можно один короткий вопрос: как вам у нас, всё понравилось?"
+REVIEW_GOOD = ("отлич", "хорош", "понрав", "вкусн", "супер", "класс", "замечат", "прекрасн", "здоров", "молод",
+               "великолеп", "нормальн", "норм", "все хорошо", "доволь", "спасибо", "приятн", "уютн", "быстр")
+REVIEW_BAD = ("плох", "не понрав", "невкусн", "долго", "холодн", "пересол", "ужас", "кошмар", "грязн", "хамил",
+              "груб", "недовол", "не очень", "так себе", "разочар", "медлен", "забыл", "пережар", "сыр ", "сырое")
+REVIEW_SKIP = ("потом", "не сейчас", "не хочу", "некогда", "не буду", "отстань", "не надо", "нет времени")
+
 # вопросы о заведении, а не о меню: отвечает официант
 VENUE_WORDS = ("туалет", "уборн", "вайфа", "wifi", "вай", "интернет", "пароль", "парков", "гардероб", "курит",
                "покурит", "кальян", "зарядк", "розетк", "банкет", "брон", "забронир")
@@ -578,23 +586,29 @@ class Assistant:
 
         # ответ на предыдущее предложение позвать официанта
         pending = state.pop("pending", None)
+        if pending == "review":
+            r = self.review_reply(text, toks, state)
+            if r:
+                return r
         if pending == "pay_help" and len(toks) <= 7:
             # гость отказался от оплаты меткой: зовём официанта со счётом
             if any(t in ("нет", "неа", "не") for t in toks) or has_word(toks, "официант", "позов", "зови", "карт",
                                                                          "налич", "чек", "счет"):
-                return Reply("bill", PAY_WAITER, [action("bill", "запрос счёта (гость не стал платить меткой)")],
-                             ask_review=True)
+                return self.with_review(Reply("bill", PAY_WAITER,
+                                              [action("bill", "запрос счёта (гость не стал платить меткой)")],
+                                              ask_review=True), state)
             if any(t in YES_WORDS or t in ("подскажи", "подскажите", "расскажи", "как", "покажи") for t in toks):
                 state["pending"] = "pay_help"      # «не получилось» → зовём официанта
                 return Reply("pay_help", PAY_HOW)
             if has_word(toks, "оплатил", "заплатил", "получилось", "готово", "прошло", "разбер", "сам", "сами"):
-                return Reply("thanks", "Отлично! Спасибо, что выбрали нас!", ask_review=True)
+                return self.with_review(Reply("thanks", "Отлично! Спасибо, что выбрали нас!", ask_review=True), state,
+                                        waiting=False)
         if pending == "suggest_waiter":
             # «пожалуйста» само по себе не согласие: «повтори, пожалуйста» — не вызов официанта
             if any(t in YES_WORDS and t != "пожалуйста" for t in toks) and len(toks) <= 4 and \
                     not any(t in NO_WORDS or t.startswith("повтор") for t in toks):
-                return Reply("call_waiter", "Хорошо, зову официанта. Он скоро подойдёт.",
-                             [action("call_waiter", "вызов официанта")])
+                return self.with_review(Reply("call_waiter", "Хорошо, зову официанта. Он скоро подойдёт.",
+                                              [action("call_waiter", "вызов официанта")]), state, after_order=True)
             if any(t in NO_WORDS for t in toks) and len(toks) <= 4:
                 return Reply("decline", "Хорошо. Если понадоблюсь, просто коснитесь светильника.")
 
@@ -640,14 +654,15 @@ class Assistant:
 
         # --- 1. вызов официанта ---
         if self.is_call_waiter(toks):
-            return Reply("call_waiter", "Сейчас позову официанта. Он скоро подойдёт.",
-                         [action("call_waiter", "вызов официанта")])
+            return self.with_review(Reply("call_waiter", "Сейчас позову официанта. Он скоро подойдёт.",
+                                          [action("call_waiter", "вызов официанта")]), state, after_order=True)
 
         # --- 2. счёт ---
         if has_word(toks, "счет", "счета", "счету", "рассчит", "расчет", "расчит") or \
                 (has_word(toks, "чек") and not has_word(toks, "чем")):
             if has_word(toks, "официант", "налич", "карт"):
-                return Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True)
+                return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True),
+                                        state)
             state["pending"] = "pay_help"
             return Reply("bill_offer", "Хорошо. " + PAY_OFFER)
 
@@ -1052,6 +1067,43 @@ class Assistant:
         if any(a["type"] == "suggest_waiter" for a in reply.actions):
             state["pending"] = "suggest_waiter"
         return reply
+
+    def with_review(self, reply, state, after_order=False, waiting=True):
+        """Ненавязчиво спросить отзыв: один раз за посадку; при вызове официанта — только если уже что-то заказали
+        (в начале ужина спрашивать «всё ли понравилось» рано)."""
+        if state.get("review_asked") or (after_order and not state.get("orders")):
+            return reply
+        state["review_asked"] = True
+        state["pending"] = "review"
+        state["review_source"] = "after_waiter" if after_order else "after_bill"
+        reply.text += " " + (REVIEW_ASK if waiting else REVIEW_ASK.replace("Пока ждёте, можно", "Можно"))
+        return reply
+
+    def review_reply(self, text, toks, state):
+        """Ответ гостя на вопрос об отзыве. None — гость спросил о другом, отвечаем как обычно."""
+        low = " ".join(toks) + " "
+        if any(w in low for w in REVIEW_SKIP) or (toks and all(t in ("нет", "неа", "не") for t in toks)):
+            return Reply("decline", "Хорошо, не буду отвлекать. Приятного отдыха!")
+        bad = any(w in low for w in REVIEW_BAD)
+        good = any(w in low for w in REVIEW_GOOD) and not bad
+        question = has_word(toks, "сколько", "какой", "какая", "какое", "посовет", "есть", "где", "можно", "принес",
+                            "как", "оплат", "позов", "счет") \
+            or bool(self.best_dishes(toks)) and not (good or bad)
+        if question and not (good or bad):
+            return None
+        if not (good or bad) and len(toks) < 2:
+            return None
+        note = text.strip()[:300]
+        src = state.pop("review_source", "after_bill")
+        if bad:
+            return Reply("review", "Мне очень жаль. Я передала ваши слова официанту, он подойдёт и постарается "
+                                   "всё исправить. Спасибо, что сказали честно.",
+                         [dict(action("review", f"НЕДОВОЛЕН: {note}"), feedback=note, source=src)])
+        if good:
+            return Reply("review", "Спасибо, очень приятно! Передам команде, им будет радостно.",
+                         [dict(action("review", f"доволен: {note}"), feedback=note, source=src)])
+        return Reply("review", "Спасибо, передала ваш отзыв.",
+                     [dict(action("review", f"отзыв: {note}"), feedback=note, source=src)])
 
     @staticmethod
     def is_cancel(toks):

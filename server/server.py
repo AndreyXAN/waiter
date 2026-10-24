@@ -140,6 +140,21 @@ LOGS_MAX_LINES = 3000                                   # больше стро�
 _dialog_day = [""]
 
 
+FEEDBACK_DIR = os.path.join(DATA_DIR, "feedback")      # отзывы гостей: один файл .jsonl на день
+
+
+def save_feedback(table, text, source):
+    """Отзыв гостя как сказан + номер стола. source: after_bill | after_waiter | spontaneous.
+    Столы «тест-…» тоже пишутся, но в отчёт собственнику не идут."""
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "table": str(table), "text": text, "source": source}
+    try:
+        os.makedirs(FEEDBACK_DIR, exist_ok=True)
+        with open(os.path.join(FEEDBACK_DIR, time.strftime("%Y-%m-%d") + ".jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as err:
+        log("Не удалось сохранить отзыв:", err)
+
+
 def dialog_log(table, kind, **fields):
     """Одна строка журнала: что сказал гость, что ответил помощник. Звук не пишется.
     Файлы старше DIALOG_DAYS дней удаляются сами."""
@@ -774,6 +789,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
     for a in reply.actions:
         if a["type"] == "suggest_waiter":
             continue
+        if a["type"] == "review" and a.get("feedback"):
+            save_feedback(table, a["feedback"], a.get("source", "spontaneous"))
         if dry:
             continue
         log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {a['text']}")
@@ -916,7 +933,9 @@ async def handle(ws, path=None):
                 await say_and_end(FAREWELL, "sleep")
             return
 
-        has_pending_order = bool(sessions.get(table)["state"].get("pending_order"))
+        st_now = sessions.get(table)["state"]
+        # «нет» на «подсказать, как оплатить?» и «всё отлично, спасибо» на вопрос об отзыве — не прощание
+        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help")
         if convo["turns"] > 0 and is_goodbye(heard) and not has_pending_order:
             log(f"Гость (стол {table}): {heard!r} -> прощание, засыпаю")
             sessions.add(table, heard, type("R", (), {"intent": "goodbye", "text": FAREWELL})())
