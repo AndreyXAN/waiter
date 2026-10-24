@@ -82,7 +82,7 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const KIND = { call_waiter: "Вызов официанта", bill: "Счёт", order: "Заказ", service: "Просьба" };
+const KIND = { call_waiter: "Вызов официанта", bill: "Счёт", order: "Заказ", cancel: "Отмена заказа", service: "Просьба" };
 let ws = null;
 let online = new Set();
 let requests = [];

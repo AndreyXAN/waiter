@@ -165,7 +165,8 @@ def welcome_text(venue):
 
 # разговорные слова гостя -> как в меню
 SPOKEN = {"картошка": "картофель", "картошки": "картофель", "картошку": "картофель", "картошкой": "картофель",
-          "картофан": "картофель", "мороженко": "мороженое", "шампусик": "шампанское"}
+          "картофан": "картофель", "мороженко": "мороженое", "шампусик": "шампанское",
+          "рено": "вино"}   # Яндекс иногда слышит «вино» как «рено»
 
 
 def tokens(text):
@@ -605,7 +606,12 @@ class Assistant:
                          "Если захотите, оставьте после оплаты короткий отзыв.",
                          [action("bill", "запрос счёта")], ask_review=True)
 
-        # --- 2а. что мы уже заказали (из памяти стола) ---
+        # --- 2а. отмена заказа: «передумал», «не хочу стейк мачете» ---
+        if self.is_cancel(toks) and not has_word(toks, "посовет", "порекоменд", "подскаж", "что", "какое", "какой") and \
+                (state.get("orders") or has_word(toks, "заказ", "передума", "отмен") or self.best_dishes(toks)):
+            return self.cancel_reply(toks, state)
+
+        # --- 2б. что мы уже заказали (из памяти стола) ---
         joined0 = " ".join(toks)
         if has_word(toks, "заказал", "заказано") or "наш заказ" in joined0 or "мой заказ" in joined0:
             return self.orders_reply(state)
@@ -663,6 +669,8 @@ class Assistant:
             full = self.best_dishes([t for t in dtoks if t not in anchor])
             if len(full) == 1 and full[0] in found:
                 found = full
+        if len(found) > 1 and state.get("last_dish") in [d.id for d in found]:
+            found = [self.by_id[state["last_dish"]]]     # «стейк» сразу после стейка Мачете — это Мачете
         dish = found[0] if len(found) == 1 else None
         ambiguous = found if len(found) > 1 else []
 
@@ -734,6 +742,16 @@ class Assistant:
             r = self.request_reply(text, toks, state)
             if r:
                 return self.remember(r, state, dish)
+            last = self.by_id.get(state.get("last_dish"))
+            rest = [t for t in toks if len(t) >= 3 and t not in STOP and t not in FILLERS and t not in PRONOUNS and
+                    not starts(t, *REQUEST_VERBS, "закаж", "передай", "оформ", "беру", "официант", "отлич",
+                               "хорош", "ладн", "тогда", "пожалуйста", "его", "него")]
+            if not found and last and not rest and \
+                    has_word(toks, "закаж", "передай", "оформ", "давай", "хочу", "беру", "будем", "буду"):
+                # «закажи, пожалуйста» сразу после рассказа о блюде или вине
+                r = self.request_reply(f"хочу {last.name}", tokens(f"хочу {last.name}") + toks, state)
+                if r:
+                    return self.remember(r, state, last)
             if ambiguous:
                 # «можно мне цезарь?»: цезарей два — спрашиваем, какой
                 names = join_names([d.name for d in ambiguous[:3]])
@@ -985,6 +1003,35 @@ class Assistant:
             state["pending"] = "suggest_waiter"
         return reply
 
+    @staticmethod
+    def is_cancel(toks):
+        """«передумал», «отмени», «не хочу стейк», «уберите карбонару из заказа»."""
+        if has_word(toks, "передума", "отмен", "отмените", "убер", "убра", "вычерк"):
+            return True
+        return any(t == "не" and i + 1 < len(toks) and starts(toks[i + 1], "хочу", "хотим", "надо", "нужн", "буд")
+                   for i, t in enumerate(toks))
+
+    def cancel_reply(self, toks, state):
+        orders = state.get("orders", [])
+        ordered = {o["dish_id"]: o["name"] for o in orders}
+        mentioned = self.best_dishes([t for t in toks if not self.allergen_in(t)]) or self.best_dishes(toks)
+        named = [d for d in mentioned if d.id in ordered]
+        if mentioned and not named and len(mentioned) == 1:
+            return Reply("order_cancel", f"Хорошо, {mentioned[0].name} не заказываю.", [], [mentioned[0].id])
+        if not orders:
+            return Reply("order_cancel", "Через меня заказов пока не было, отменять нечего. "
+                                         "Если заказывали у официанта, я могу его позвать. Позвать?",
+                         [action("suggest_waiter", "")])
+        target = named[:1] or [self.by_id[orders[-1]["dish_id"]]]
+        d = target[0]
+        qty = sum(o["qty"] for o in orders if o["dish_id"] == d.id)
+        state["orders"] = [o for o in orders if o["dish_id"] != d.id]
+        t = f"Хорошо, отменила: {d.name}. Официант получит отмену."
+        if has_word(toks, "друг", "что-нибудь", "нибудь", "посовет", "вместо"):
+            t += " Подсказать что-нибудь другое?"
+        return Reply("order_cancel", t, [action("cancel", f"ОТМЕНА: {d.name} × {qty}",
+                                               [{"dish_id": d.id, "name": d.name, "qty": qty}])], [d.id])
+
     def small_talk(self, toks, state):
         """Приветствие, прощание и «кто ты». «Привет, что посоветуешь?» — здороваемся и отвечаем на вопрос."""
         if not toks:
@@ -1205,6 +1252,8 @@ class Assistant:
         services = []    # бытовые просьбы
         missing = []     # блюда, которых нет в наличии
         seen_dishes = set()
+        already = {o["dish_id"] for o in state.get("orders", [])}
+        dup = []         # уже заказано через меня
         for part in parts:
             ptoks = tokens(part)
             if not ptoks:
@@ -1240,6 +1289,10 @@ class Assistant:
                     break
             if not d.available:
                 missing.append(d)
+                continue
+            explicit = any(t in NUM_WORDS or t.isdigit() for t in ptoks) or has_word(toks, "еще", "порци", "добав")
+            if d.id in already and not explicit:
+                dup.append(d)       # «закажи» второй раз — то же блюдо уже у официанта
                 continue
             items.append((d, qty))
 
@@ -1278,11 +1331,16 @@ class Assistant:
             phrases.append("Передала официанту: " + join_names([lbl for _, lbl in services]) + ".")
         if missing:
             phrases.append("Сейчас нет в наличии: " + join_names([d.name for d in missing]) + ".")
+        if dup:
+            phrases.append(join_names([d.name for d in dup]) + " уже у официанта в заказе. Если нужна ещё порция, "
+                           "скажите «ещё одну».")
 
         if ask:
             phrases.append(ask)
             intent = "order_clarify"
             return Reply(intent, " ".join(phrases), actions, [d.id for d, _ in items] + [d.id for d, _ in held])
+        if not actions and not missing and dup:
+            return Reply("order_dup", " ".join(phrases), [], [d.id for d in dup])
         if not actions and not missing:
             if has_word(toks, "заказ"):
                 return Reply("call_waiter", "Хорошо, позову официанта, чтобы он принял заказ.",
@@ -1349,8 +1407,7 @@ class Assistant:
         d = self.by_id[po["items"][i]["dish_id"]]
         label, choices = d.options[k]
         joined = " ".join(toks)
-        if has_word(toks, "отмен", "передумал", "передумали") or joined in ("не надо", "нет не надо", "не нужно",
-                                                                            "нет", "нет спасибо", "не буду"):
+        if self.is_cancel(toks) or joined in ("не надо", "нет не надо", "не нужно", "нет", "нет спасибо", "не буду"):
             state.pop("pending_order", None)
             return Reply("order_cancel", f"Хорошо, {d.name} не заказываю.")
         n = self.match_choice(toks, choices)
@@ -1400,6 +1457,8 @@ class Assistant:
         if "к" in toks:
             after = [t for t in toks[toks.index("к") + 1:] if not self.allergen_in(t)]
             cands = self.best_dishes(after)
+            if len(cands) > 1 and state.get("last_dish") in [d.id for d in cands]:
+                cands = [self.by_id[state["last_dish"]]]     # «вино к стейку» после стейка Мачете
         if not cands and dish:
             cands = [dish]
         if not cands and ambiguous:
@@ -1449,8 +1508,8 @@ class Assistant:
             (has_word(toks, "лучш") and (recommend_verb or bool(found) or bool(cats) or
                                          has_word(toks, *QUESTION_WORDS)))   # «так лучше работает» — не про меню
         veg = has_word(toks, "вегетариан", "постн", "мяса")
-        mild = any(t == "не" and i + 1 < len(toks) and starts(toks[i + 1], "остр", "пикантн")
-                   for i, t in enumerate(toks))       # «что не острое?»
+        mild = any(t in ("не", "без") and any(starts(u, "остр", "пикантн") for u in toks[i + 1:i + 3])
+                   for i, t in enumerate(toks))       # «что не острое?», «не хочу острое», «без острого»
         spicy = has_word(toks, "остр", "пикантн") and not mild
         fish = has_word(toks, "рыб", "морепродукт") and not dish
         company = has_word(toks, *COMPANY_WORDS) and not dish
