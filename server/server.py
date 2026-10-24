@@ -157,7 +157,8 @@ WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
 # «разговорная» Катя: пока только для проверки на столах «тест-…» (поле "chat" в тестовом сообщении)
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
                "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b",
-               "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max"}
+               "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max",
+               "giga-ultra": "GigaChat-3-Ultra"}
 giga = None   # GigaChat для сравнения: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
 SAVE_UNHEARD = int(os.environ.get("SAVE_UNHEARD", "20"))   # сколько последних таких фраз хранить; 0 = не хранить
