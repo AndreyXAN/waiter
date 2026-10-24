@@ -111,6 +111,7 @@ class YandexLLM:
         self.folder_id = folder_id
         self.model = model
         self.last_usage = {}
+        self.last_error = ""
 
     # ---- низкоуровневый вызов ----
     def _call_sync(self, system, user, max_tokens, temperature, model=None, timeout=TIMEOUT_S):
@@ -147,8 +148,10 @@ class YandexLLM:
             elif err.code == 404 or err.code == 400:
                 hint = f" (проверьте YC_FOLDER_ID и LLM_MODEL, сейчас {model or self.model})"
             log(f"ОШИБКА языковой модели: HTTP {err.code}{hint} {detail}")
+            self.last_error = f"HTTP {err.code} {detail[:200]}"
         except Exception as err:
             log(f"ОШИБКА языковой модели: {err}")
+            self.last_error = str(err)[:200]
         return None
 
     # ---- задачи ----
@@ -214,6 +217,7 @@ class YandexLLM:
             res = None
         if not isinstance(res, dict) or res.get("do") not in ("draft", "ask", "say", "cancel"):
             log(f"   разговор: непонятный ответ модели {out!r}")
+            self.last_error = f"непонятный ответ: {out[:200]}"
             return None
         res["usage"] = dict(self.last_usage)
         return res

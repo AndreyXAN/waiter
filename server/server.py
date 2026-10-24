@@ -761,9 +761,10 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     cards = "\n".join(dish_card(bot.by_id[i]) for i in ids)
     draft = reply.text if reply.intent not in ("out_of_scope", "unclear") else f"{reply.text} (программа не поняла фразу)"
     persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
+    llm.last_error = ""
     res = await llm.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log)
     if not res:
-        return None
+        return reply, f"chat_{model_key}_error", {"error": llm.last_error}
     usage, do = res.get("usage", {}), res["do"]
     via = f"chat_{model_key}_{do}"
     if do == "draft":
