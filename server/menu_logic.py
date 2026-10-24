@@ -618,7 +618,9 @@ class Assistant:
                     not any(t in NO_WORDS or t.startswith("повтор") for t in toks):
                 return self.with_review(Reply("call_waiter", "Хорошо, зову официанта. Он скоро подойдёт.",
                                               [action("call_waiter", "вызов официанта")]), state, after_order=True)
-            if any(t in NO_WORDS for t in toks) and len(toks) <= 4:
+            if any(t in NO_WORDS for t in toks) and len(toks) <= 4 and \
+                    all(t in NO_WORDS | {"надо", "нужно", "зови", "зовите", "не", "пока", "ничего", "все"} for t in toks):
+                # «не работает динамик» — не отказ, а жалоба: разбираем дальше
                 return Reply("decline", "Хорошо. Если понадоблюсь, просто коснитесь светильника.")
 
         # гость сам хочет оставить отзыв или говорит его без вопроса
@@ -635,6 +637,20 @@ class Assistant:
         r = self.small_talk(toks, state)
         if r:
             return r
+
+        # проверка звука: «раз, два, три», «1 2 3», «меня слышно?»
+        counting = {"раз", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "проверка",
+                    "тест", "микрофон", "алло"}
+        sound_check = toks and (all(t.isdigit() or t in counting for t in toks) and len(toks) >= 2 or
+                                has_word(toks, "слышно", "слышишь", "слышите") and len(toks) <= 5)
+        tech = has_word(toks, "динамик", "микрофон", "звук", "сломал", "глюч", "зависл") or \
+            ("не" in toks and has_word(toks, "работа", "слыш", "отвеча", "говори"))
+        if sound_check and not tech:
+            return Reply("sound_check", "Слышу вас хорошо. Спросите про любое блюдо или скажите, что вы любите.")
+        if tech and not self.best_dishes([t for t in toks if not t.isdigit() and t not in counting]):
+            state["pending"] = "suggest_waiter"
+            return Reply("tech", "Похоже, со мной что-то не так. Позвать официанта? Он поможет.",
+                         [action("suggest_waiter", "")])
 
         # «нет, не надо», «нет, спасибо»
         if toks and toks[0] in ("нет", "не", "неа") and len(toks) <= 4 and \
@@ -817,7 +833,8 @@ class Assistant:
             request_mode = True     # «и салфетки», «ещё воды»
         # «два капучино», «борщ, пожалуйста» — тоже заказ
         if found and not has_word(toks, *QUESTION_WORDS) and \
-                (any(t in NUM_WORDS for t in toks) or "пожалуйста" in toks or
+                (any(t in NUM_WORDS and not any(t in tokens(d.name) for d in found) for t in toks) or
+                 "пожалуйста" in toks or
                  (toks[0] in ("и", "еще") and state.get("orders"))):     # «и капучино» после заказа
             request_mode = True
         if request_mode or (has_word(toks, "заказ") and has_word(toks, "хотим", "хочу", "готовы", "сделать")):
@@ -1431,7 +1448,10 @@ class Assistant:
                 continue
             seen_dishes.add(d.id)
             qty = 1
+            name_toks = set(tokens(d.name))     # «Три шоколада», «Пять сыров»: число — часть названия
             for t in ptoks:
+                if t in name_toks:
+                    continue
                 if t in NUM_WORDS:
                     qty = NUM_WORDS[t]
                     break
