@@ -750,7 +750,7 @@ def chat_cards(heard, reply, state, history):
     return out[:8]
 
 
-async def chat_step(heard, reply, state, sess, model_key):
+async def chat_step(heard, reply, state, before, sess, model_key):
     """Модель ведёт разговор. Возвращает (новый Reply, via, usage) или None: тогда работает обычная схема."""
     model = CHAT_MODELS.get(model_key)
     if not model:
@@ -779,19 +779,15 @@ async def chat_step(heard, reply, state, sess, model_key):
         r.intent, r.text, r.actions, r.ask_review, r.dish_ids = "chat", text, [], False, ids
         return r, via, usage
     if do == "cancel":
-        name = str(res.get("dish", "")).strip()
-        dish = bot.by_name.get(name.lower())
-        if not dish:
-            return reply, via + "_rejected", usage
-        r = type("R", (), {})()
-        r.intent, r.ask_review, r.dish_ids = "cancel", False, [dish.id]
-        r.text = f"Хорошо, передала официанту, что {dish.name} отменяется. Подсказать что-нибудь другое?"
-        r.actions = [{"type": "call_waiter", "text": f"гость отменяет: {dish.name}"}]
-        return r, via, usage
-    q = str(res.get("q", "")).strip()[:140]
+        if reply.intent == "order_cancel":
+            return reply, via, usage
+        dish = bot.by_name.get(str(res.get("dish", "")).strip().lower())
+        q = f"Не хочу {dish.name}" if dish else ""   # отмену делают правила: они знают, что заказано
+    else:
+        q = str(res.get("q", "")).strip()[:140]
     if not q:
         return reply, via + "_rejected", usage
-    state2 = copy.deepcopy(state)
+    state2 = copy.deepcopy(before)   # состояние до черновика: черновик мог уже записать заказ
     r2 = bot.answer(q, state2)
     log(f"   разговор: модель поняла так: {q!r} -> [{r2.intent}]")
     if r2.intent == "call_waiter" and not any(h in heard.lower() for h in WAITER_HINTS):
@@ -832,11 +828,12 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         reply = type("R", (), {})()
         reply.intent, reply.text, reply.actions, reply.ask_review = "repeat", last_said, [], False
     else:
+        before = copy.deepcopy(state) if chat else None
         reply = bot.answer(heard, state)
 
     usage = None
     if llm and chat and dry and reply.intent != "repeat":
-        done = await chat_step(heard, reply, state, sess, chat)
+        done = await chat_step(heard, reply, state, before, sess, chat)
         if done:
             reply, via, usage = done
     if usage is not None:
