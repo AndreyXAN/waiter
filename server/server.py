@@ -772,6 +772,7 @@ async def chat_step(heard, reply, state, sess, model_key):
         why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
         if why:
             log(f"   разговор: ответ отклонён ({why}): {text!r}")
+            usage = dict(usage, rejected=f"{why}: {text}")   # для проверки на тестовых столах
             # модель сочла черновик невпопад, а свой ответ не прошёл проверку: честно говорим, что не подскажем
             return (bot.out_of_scope(state) if reply.intent not in WAITER_INTENTS else reply), via + "_rejected", usage
         r = type("R", (), {})()
