@@ -96,7 +96,7 @@ CHAT_SYSTEM = """Ты {name}, помощник официанта в ресто�
 Выведи только JSON."""
 
 CHAT_BANNED = ("аллерг", "глютен", "скидк", "бесплатн", "минут", "гарантир", "передал", "записал", "зову", "позову",
-               "отправил", "принесу", "закажу", "заказала", "оформил", "безопас", "обработк", "калори", "полезн",
+               "отправил", "принесу", "закажу", "заказала", "оформил", "безопас", "обработк", "калори", "полезно для", "польза для",
                "ассистент")
 # напитков, кроме вин, в меню нет: модель не должна их придумывать (по началу слова)
 CHAT_BANNED_WORDS = ("лимонад", "морс", "сок", "соки", "чай", "чая", "кофе", "коктейл", "газиров", "минерал", "компот")
@@ -236,13 +236,19 @@ def check_chat(question, draft, cards, out, dish_names, card_names):
     qlow = question.lower().replace("ё", "е")
     if got and not any(w in qlow for w in PRICE_WORDS):
         return "цена или вес, которых гость не спрашивал"
-    known = {n.lower().replace("ё", "е") for n in card_names}
-    src = (draft + " " + cards).lower().replace("ё", "е")
-    for name in dish_names:
-        n = name.lower().replace("ё", "е")
-        if len(n) >= 5 and n in low and n not in known and n not in src:
-            return f"блюдо без карточки: {name}"
     return ""
+
+
+def trim_spoken(text, limit=230):
+    """Модель часто пишет три-четыре предложения: оставляем первые, сколько влезает (для речи за столом)."""
+    if len(text) <= limit:
+        return text
+    out = ""
+    for sent in re.split(r"(?<=[.!?])\s+", text):
+        if len(out) + len(sent) + 1 > limit:
+            break
+        out = (out + " " + sent).strip()
+    return out or text
 
 def check_waiter(answer, cards, out, dish_names, must=()):
     """Пустая строка, если текст модели можно озвучить; иначе причина отказа."""

@@ -79,7 +79,7 @@ except ImportError:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError as err:
             log("Не удалось сохранить отзыв:", err)
-from llm import YandexLLM, spoken_limit, check_chat
+from llm import YandexLLM, spoken_limit, check_chat, trim_spoken
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
@@ -768,7 +768,7 @@ async def chat_step(heard, reply, state, sess, model_key):
     if do == "draft":
         return reply, via, usage
     if do == "say":
-        text = " ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split())
+        text = trim_spoken(" ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split()))
         why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
         if why:
             log(f"   разговор: ответ отклонён ({why}): {text!r}")
