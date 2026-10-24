@@ -285,7 +285,8 @@ class GigaChatLLM(YandexLLM):
         import ssl
         self.scope = scope
         self.base = (base or "https://gigachat.devices.sberbank.ru/api/v1").rstrip("/")
-        self.ctx = ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context(cadata=RUSSIAN_ROOT_CA)
+        self.ctx = ssl.create_default_context()   # api.giga.chat: обычные сертификаты, старый адрес: Минцифры
+        self.ctx.load_verify_locations(cafile=cafile) if cafile else self.ctx.load_verify_locations(cadata=RUSSIAN_ROOT_CA)
         self.token, self.token_until = "", 0
 
     def _token(self):
@@ -310,7 +311,9 @@ class GigaChatLLM(YandexLLM):
             "max_tokens": max_tokens,
             "temperature": max(temperature, 0.01),
         }).encode("utf-8")
-        req = urllib.request.Request(self.base + "/chat/completions", data=body, method="POST", headers={
+        # GigaChat-3-Ultra есть только на новом адресе api.giga.chat (на 2026-10 только бесплатный режим для физлиц)
+        base = "https://api.giga.chat/v1" if "Ultra" in (model or "") else self.base
+        req = urllib.request.Request(base + "/chat/completions", data=body, method="POST", headers={
             "Content-Type": "application/json", "Accept": "application/json",
             "Authorization": f"Bearer {self._token()}"})
         with urllib.request.urlopen(req, timeout=timeout, context=self.ctx) as resp:
