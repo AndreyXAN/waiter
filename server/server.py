@@ -160,7 +160,7 @@ WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
 # «разговорная» Катя: модели по ключу (LLM_CHAT для гостей, поле "chat" на тестовых столах)
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
-               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b", "deepseek": "deepseek-v4.1-flash",
+               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b", "eco51": "yandexgpt-5.1", "deepseek": "deepseek-v4.1-flash",
                "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max",
                "giga-ultra": "GigaChat-3-Ultra"}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
@@ -168,6 +168,13 @@ giga = None   # GigaChat: только если в /etc/waiter/env есть GIGA
 CHAT_LIVE = os.environ.get("LLM_CHAT", "pro51").strip().lower()
 CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько токенов потрачено (бесплатный запас GigaChat)
 CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
+# экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
+CHAT_ECO_ALWAYS = {"order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
+                   "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy", "contains",
+                   "about", "sound_check", "tech", "venue", "no_drinks"}
+# про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
+CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
+                 "wine_pairing", "compare"}
 _chat_busy = {}          # модель -> идёт запрос (у бесплатного GigaChat один запрос за раз)
 _chat_off_until = [0.0]
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
@@ -839,8 +846,13 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     model = CHAT_MODELS.get(model_key)
     if not model:
         return None
-    history = sess["history"][-8:]
-    ids = chat_cards(heard, reply, state, history)
+    eco = model_key.startswith("eco")
+    if eco and (reply.intent in CHAT_ECO_ALWAYS or
+                (reply.intent in CHAT_ECO_DISH and
+                 {d.id for d in bot.best_dishes(tokens(heard))} & set(getattr(reply, "dish_ids", None) or []))):
+        return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
+    history = sess["history"][-(6 if eco else 8):]
+    ids = chat_cards(heard, reply, state, history)[:5 if eco else 8]
     cards = "\n".join(dish_card(bot.by_id[i]) for i in ids)
     draft = reply.text if reply.intent not in ("out_of_scope", "unclear") else f"{reply.text} (программа не поняла фразу)"
     persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
