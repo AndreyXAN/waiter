@@ -147,7 +147,7 @@ def welcome_text(venue):
     """Приветствие при посадке гостей: представиться, рассказать, как пользоваться, назвать спецпредложения."""
     place = f" в {venue['name']}" if venue.get("name") else ""
     t = (f"Здравствуйте! Добро пожаловать{place}. Меня зовут {venue.get('assistant') or 'помощник'}, "
-         "я голосовой помощник вашего стола. Нажмите кнопку и спросите меня о любом блюде: "
+         "я помощник официанта за вашим столом. Нажмите кнопку и спросите меня о любом блюде: "
          "что входит в состав, сколько стоит, какие в нём аллергены и как его готовят. "
          "Ещё я могу позвать официанта, передать ему заказ или попросить счёт.")
     sp = venue.get("specials") or []
@@ -562,7 +562,7 @@ class Assistant:
         if has_word(toks, "счет", "счета", "счету", "рассчит", "расчет", "расчит") or \
                 (has_word(toks, "чек") and not has_word(toks, "чем")):
             return Reply("bill",
-                         "Хорошо, попросил официанта принести счёт. Спасибо, что выбрали нас! "
+                         "Хорошо, попросила официанта принести счёт. Спасибо, что выбрали нас! "
                          "Если захотите, оставьте после оплаты короткий отзыв.",
                          [action("bill", "запрос счёта")], ask_review=True)
 
@@ -878,10 +878,10 @@ class Assistant:
         social = GREET_WORDS | BYE_WORDS | GREET_FILLER | {name.lower()}
         if all(t in social for t in toks):
             if any(t in BYE_WORDS for t in toks) or "до свидания" in joined:
-                return Reply("bye", "Всего доброго! Было приятно помочь, приходите к нам ещё.")
+                return Reply("bye", "Всего доброго! Была рада помочь, приходите к нам ещё.")
             if any(t in GREET_WORDS for t in toks):
-                me = "Я" if name == "помощник" else f"Я {name},"
-                return Reply("hello", f"Здравствуйте! {me} помогу с меню. Спросите про любое блюдо "
+                me = "Я помощник официанта" if name == "помощник" else f"Я {name}, помощник официанта"
+                return Reply("hello", f"Здравствуйте! {me}, помогу с меню. Спросите про любое блюдо "
                                       "или скажите, что вы любите, и я подскажу, что выбрать.")
         if toks[0] in GREET_WORDS and len(toks) > 1:
             rest = list(toks[1:])
@@ -895,8 +895,8 @@ class Assistant:
                 return self.small_talk(toks[:1], state)
         if has_word(toks, "умеешь", "умеете") or ("кто" in toks and ("ты" in toks or "вы" in toks)) or \
                 "о себе" in joined or "тебя зовут" in joined or "вас зовут" in joined:
-            who = "Я голосовой помощник" if name == "помощник" else f"Я {name}, голосовой помощник"
-            return Reply("about", f"{who} вашего стола. Расскажу о любом блюде, "
+            who = "Я помощник официанта" if name == "помощник" else f"Я {name}, помощник официанта"
+            return Reply("about", f"{who}. Расскажу о любом блюде, "
                                   "подберу к нему вино, подскажу по аллергенам, передам заказ официанту "
                                   "или позову его.")
         return None
@@ -946,12 +946,12 @@ class Assistant:
         if not hint:
             hint = f" В меню есть разделы: {few_names([c.lower() for c in self.categories], 7)}."
         state["pending"] = "suggest_waiter"
-        return Reply("not_in_menu", f"Такого блюда в нашем меню я не нашёл.{hint.rstrip()} "
+        return Reply("not_in_menu", f"Такого блюда в нашем меню я не нашла.{hint.rstrip()} "
                                     "Если хотите, позову официанта.", [action("suggest_waiter", "")])
 
     def unclear(self, state):
         state["pending"] = "suggest_waiter"
-        return Reply("unclear", "Не совсем расслышал. Повторите, пожалуйста, или позвать официанта?",
+        return Reply("unclear", "Не совсем расслышала. Повторите, пожалуйста, или позвать официанта?",
                      [action("suggest_waiter", "")])
 
     def out_of_scope(self, state):
@@ -1139,20 +1139,20 @@ class Assistant:
             spoken = join_names([f"{d.name}, {portions(q)}" if q > 1 else d.name for d, q in items])
             actions.append(action("order", "заказ: " + ", ".join(
                 f"{d.name} × {q}" for d, q in items), acts_items))
-            phrases.append(f"Записал и передал официанту: {spoken}." + ("" if held else " Он подойдёт и уточнит детали."))
+            phrases.append(f"Записала и передала официанту: {spoken}." + ("" if held else " Он подойдёт и уточнит детали."))
             risky = [(d, self.allergy_hits(d, state)) for d, _ in items]
             risky = [(d, h) for d, h in risky if h]
             for d, h in risky:
                 phrases.append(f"Обратите внимание: в блюде «{d.name}» есть "
                                f"{join_names([f'«{a}»' for a in h])}, а вы говорили об аллергии. "
-                               "Я предупредил официанта.")
+                               "Я предупредила официанта.")
             if risky:
                 actions[-1]["text"] += " | ВНИМАНИЕ, аллергия гостя: " + ", ".join(
                     sorted({a for _, h in risky for a in h}))
         for key, label in services:
             actions.append(action("service", label))
         if services:
-            phrases.append("Передал официанту: " + join_names([lbl for _, lbl in services]) + ".")
+            phrases.append("Передала официанту: " + join_names([lbl for _, lbl in services]) + ".")
         if missing:
             phrases.append("Сейчас нет в наличии: " + join_names([d.name for d in missing]) + ".")
 
@@ -1218,7 +1218,7 @@ class Assistant:
         warn = self.allergy_warning(d0, state) if d0 else ""
         if warn:
             act["text"] += " | ВНИМАНИЕ, аллергия гостя"
-        return act, f"Записал и передал официанту: {join_names(spoken)}." + (" " + warn if warn else "")
+        return act, f"Записала и передала официанту: {join_names(spoken)}." + (" " + warn if warn else "")
 
     def continue_order(self, text, toks, state):
         po = state["pending_order"]
