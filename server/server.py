@@ -160,7 +160,7 @@ WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
 # «разговорная» Катя: модели по ключу (LLM_CHAT для гостей, поле "chat" на тестовых столах)
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
-               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b",
+               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b", "deepseek": "deepseek-v4.1-flash",
                "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max",
                "giga-ultra": "GigaChat-3-Ultra"}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY

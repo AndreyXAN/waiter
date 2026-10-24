@@ -209,8 +209,8 @@ class YandexLLM:
                 f"РАЗГОВОР:\n" + ("\n".join(lines) or "(начало)") +
                 f"\n\nФРАЗА ГОСТЯ: {question}\nЧЕРНОВИК ({draft_intent}): {draft}")
         system = CHAT_SYSTEM.format(name=persona["name"], venue=persona["venue"] or "")
-        # модели «с рассуждением» (qwen) сначала думают: им нужен больший запас токенов
-        out = await self.complete(system, user, 1500 if "qwen" in model else 200, 0.5, log, model=model, timeout=8)
+        # модели «с рассуждением» (qwen, deepseek) сначала думают: им нужен больший запас токенов
+        out = await self.complete(system, user, 1500 if "qwen" in model or "deepseek" in model else 200, 0.5, log, model=model, timeout=8)
         if not out:
             return None
         m = re.search(r"\{.*\}", out, re.S)
