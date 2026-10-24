@@ -673,7 +673,9 @@ async def reply_to(ws, table, heard, stt_ms):
             log("   языковая модель: к меню и обслуживанию фраза не относится")
 
     # языковая модель 2: ответ о блюде рассказываем, как живой официант
-    if llm and LLM_WAITER and reply.intent in WAITER_INTENTS and getattr(reply, "dish_ids", None) and \
+    if getattr(reply, "verbatim", False):
+        pass    # готовая фраза ресторана из меню («Подача»): говорим как написано, без пересказа моделью
+    elif llm and LLM_WAITER and reply.intent in WAITER_INTENTS and getattr(reply, "dish_ids", None) and \
             "нет в наличии" not in reply.text and "аллерг" not in reply.text:   # важное говорим дословно
         nice = await waiter_text(heard, reply)
         if nice:

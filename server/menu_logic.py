@@ -231,6 +231,17 @@ def few_names(names, limit=8):
     return ", ".join(names[:limit]) + f" и ещё {len(names) - limit}"
 
 
+def portion_price(d):
+    """«Порция 210 граммов, 950 рублей.» / «780 рублей за 100 граммов сырого веса, порция от 300 граммов.»"""
+    if d.price_per:
+        t = price_words(d) + (f", порция {say_volume(d.volume)}" if d.volume else "")
+    elif d.volume:
+        t = f"порция {say_volume(d.volume)}, {rub(d.price)}"
+    else:
+        t = rub(d.price)
+    return t[:1].upper() + t[1:] + "."
+
+
 def price_words(d):
     """«780 рублей» или «780 рублей за 100 граммов сырого веса» (если цена не за порцию)."""
     return rub(d.price) + (f" за {say_volume(d.price_per)}" if d.price_per else "")
@@ -373,6 +384,7 @@ class Reply:
     actions: list = field(default_factory=list)   # заявки официанту
     dish_ids: list = field(default_factory=list)
     ask_review: bool = False
+    verbatim: bool = False    # готовая фраза ресторана («Подача»): говорить дословно, языковой моделью не пересказывать
 
 
 def action(kind, text="", items=None):
@@ -663,7 +675,8 @@ class Assistant:
             if r:
                 return r
             if dish.story:
-                return self.remember(Reply("story", dish.story), state, dish)
+                text = dish.story if dish.category == WINE_CATEGORY else self.pitch(dish)
+                return self.remember(Reply("story", text, verbatim=True), state, dish)
             return self.remember(Reply("story", f"Истории про блюдо «{dish.name}» в базе пока нет. "
                                        "Могу рассказать, как оно готовится."), state, dish)
 
@@ -728,6 +741,10 @@ class Assistant:
 
             # есть ли у вас X (наличие)
             if has_word(toks, "есть", "имеется", "бывает", "подаете", "готовите") or "у вас" in " ".join(toks):
+                if dish.available and dish.story and dish.category != WINE_CATEGORY:
+                    return self.remember(Reply("availability", f"Да, «{dish.name}» есть. " + self.pitch(dish),
+                                               verbatim=True),
+                                         state, dish)
                 return self.remember(Reply("availability", self.availability_text(dish)), state, dish)
 
         if ambiguous and has_word(toks, "есть", "имеется"):
@@ -760,6 +777,9 @@ class Assistant:
                              [action("suggest_waiter", "")])
 
         # --- 9. просто назвали блюдо ---
+        if dish and dish.story and dish.available and dish.category != WINE_CATEGORY:
+            # гость просто назвал блюдо («тар-тар?»): отвечаем, как официант, фразой из «Подачи»
+            return self.remember(Reply("dish_info", self.pitch(dish), verbatim=True), state, dish)
         if dish:
             vol = f", {say_volume(dish.volume)}" if dish.volume else ""
             return self.remember(Reply("dish_info", f"{dish.name}: {price_words(dish)}{vol}. "
@@ -836,6 +856,14 @@ class Assistant:
 
     def avail_suffix(self, dish):
         return "" if dish.available else " Сейчас этого блюда нет в наличии."
+
+    @staticmethod
+    def pitch(dish):
+        """Фраза официанта о блюде (колонка «История» = лист «Подача») и цена."""
+        s = dish.story.strip()
+        if s and s[-1] not in ".!?":
+            s += "."
+        return f"{s} {portion_price(dish)}"
 
     def availability_text(self, dish):
         if dish.available:
