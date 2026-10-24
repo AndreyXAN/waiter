@@ -33,6 +33,8 @@
     LLM_WAITER=1    рассказывать о блюдах живо, как официант (по умолчанию включено; 0 = шаблоны)
     WAITER_VARIANTS сколько вариантов одного ответа запоминать, по умолчанию 3 (дальше без модели, мгновенно)
     DIALOG_DAYS     сколько дней хранить журнал разговоров (только текст, без звука), по умолчанию 14; 0 = не вести
+    ADMIN_TOKEN     пароль страницы «Платы» https://сервер/devices: состояние и журнал плат, тесты, настройки,
+                    перезагрузка. Не задан = страница только для чтения по LOGS_TOKEN (без команд)
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
     REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
                     подробности в feedback.py
@@ -98,6 +100,7 @@ TTS_RATE = int(os.environ.get("TTS_RATE", "16000"))
 SERVER_TOKEN = os.environ.get("SERVER_TOKEN", "")
 DEVICE_TOKEN = os.environ.get("DEVICE_TOKEN", "") or SERVER_TOKEN
 WAITER_TOKEN = os.environ.get("WAITER_TOKEN", "") or SERVER_TOKEN
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")      # панель «Платы»: команды платам
 AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
@@ -115,11 +118,13 @@ def connection_path(ws, path=None):
 
 
 def token_rights(path):
-    """Возвращает 'waiter', 'device' или None (пароль не подошёл)."""
+    """Возвращает 'admin', 'waiter', 'device', 'tester' или None (пароль не подошёл)."""
     if not AUTH_ON:
         return "waiter"
     q = parse_qs(urlparse(path).query)
     tok = (q.get("token") or [""])[0]
+    if ADMIN_TOKEN and hmac.compare_digest(tok.encode(), ADMIN_TOKEN.encode()):
+        return "admin"      # панель «Платы»
     if WAITER_TOKEN and hmac.compare_digest(tok.encode(), WAITER_TOKEN.encode()):
         return "waiter"
     if DEVICE_TOKEN and hmac.compare_digest(tok.encode(), DEVICE_TOKEN.encode()):
@@ -834,6 +839,123 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
         log(f"   озвучка: {tts_ms} мс")
 
 
+# ---------------------------------------------------------------- панель «Платы»
+# Платы на столах шлют сюда своё состояние (раз в 5 с) и копию всего, что пишут в Serial.
+# Страница https://сервер/devices (пароль ADMIN_TOKEN) показывает это вживую и передаёт платам команды.
+# Ключ LOGS_TOKEN открывает то же только для чтения: /devices/api?key=КЛЮЧ (так журнал плат читает Claude).
+DEVLOG_DIR = os.path.join(DATA_DIR, "device_logs")     # журнал плат: один файл на день
+DEV_LOG_KEEP = 500                                     # столько последних строк каждой платы держим в памяти
+DEV_CMD_RE = re.compile(r"^/(status|tone|touch|say|fw|ota|stop|reboot|mic( \d{1,3})?|vol \d{1,3}"
+                        r"|sens \d(\.\d{1,3})?|micshift \d{1,2})$")
+dev_info = {}        # номер стола -> {"online", "seen", "status", "status_at", "log": deque[(n, время, строка)], "n"}
+admins = set()       # открытые страницы «Платы»
+
+
+def dev_entry(table):
+    key = str(table)
+    d = dev_info.get(key)
+    if d is None:
+        d = dev_info[key] = {"online": False, "seen": 0, "status": {}, "status_at": 0,
+                             "log": collections.deque(maxlen=DEV_LOG_KEEP), "n": 0}
+    return d
+
+
+def dev_snapshot(d, lines=300):
+    return {"online": d["online"], "seen": d["seen"], "status": d["status"], "status_at": d["status_at"],
+            "log": list(d["log"])[-lines:]}
+
+
+async def broadcast_admins(obj):
+    if not admins:
+        return
+    data = json.dumps(obj, ensure_ascii=False)
+    for a in list(admins):
+        try:
+            await a.send(data)
+        except Exception:
+            admins.discard(a)
+
+
+async def dev_log_add(table, lines):
+    """Строки журнала платы: в память, в файл и на открытые страницы «Платы»."""
+    key = str(table)
+    if key in ("?", "", "0", "None") or not lines:
+        return
+    d = dev_entry(key)
+    now = time.strftime("%H:%M:%S")
+    new = []
+    for line in lines:
+        d["n"] += 1
+        rec = (d["n"], now, str(line)[:300])
+        d["log"].append(rec)
+        new.append(rec)
+    if DIALOG_DAYS > 0:
+        try:
+            os.makedirs(DEVLOG_DIR, exist_ok=True)
+            day = time.strftime("%Y-%m-%d")
+            with open(os.path.join(DEVLOG_DIR, day + ".log"), "a", encoding="utf-8") as f:
+                for _, t, line in new:
+                    f.write(f"{t} стол {key} | {line}\n")
+            old = time.strftime("%Y-%m-%d", time.localtime(time.time() - DIALOG_DAYS * 86400))
+            for name in os.listdir(DEVLOG_DIR):
+                if name.endswith(".log") and name[:10] <= old:
+                    os.remove(os.path.join(DEVLOG_DIR, name))
+        except OSError as err:
+            log("Не удалось записать журнал платы:", err)
+    await broadcast_admins({"type": "dev_log", "table": key, "lines": new})
+
+
+async def dev_set_online(table, on):
+    key = str(table)
+    if key in ("?", "", "0", "None"):
+        return
+    d = dev_entry(key)
+    if d["online"] == on:
+        return
+    d["online"] = on
+    d["seen"] = time.time()
+    await dev_log_add(key, ["— сервер: плата на связи" if on else "— сервер: связь с платой пропала"])
+    await broadcast_admins({"type": "dev_online", "table": key, "online": on, "seen": d["seen"]})
+
+
+async def dev_set_status(table, st):
+    key = str(table)
+    if key in ("?", "", "0", "None"):
+        return
+    d = dev_entry(key)
+    st.pop("type", None)
+    d["status"] = st
+    d["status_at"] = d["seen"] = time.time()
+    await broadcast_admins({"type": "dev_status", "table": key, "status": st, "at": d["status_at"]})
+
+
+def devices_api_response(path, headers):
+    """GET /devices/api?key=КЛЮЧ[&table=5][&lines=200][&format=text]: состояние и журнал плат, только чтение.
+    Подходит ключ ADMIN_TOKEN или LOGS_TOKEN."""
+    q = parse_qs(urlparse(path).query)
+    key = (q.get("key") or [""])[0] or headers.get("X-Logs-Key", "")
+    ok = any(t and hmac.compare_digest(key.encode(), t.encode()) for t in (ADMIN_TOKEN, LOGS_TOKEN))
+    if not ok:
+        return HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"forbidden"
+    want = (q.get("table") or [""])[0]
+    try:
+        lines = max(1, min(DEV_LOG_KEEP, int((q.get("lines") or ["200"])[0])))
+    except ValueError:
+        lines = 200
+    tables = {k: dev_snapshot(v, lines) for k, v in sorted(dev_info.items()) if not want or k == want}
+    if (q.get("format") or [""])[0] == "text":
+        out = []
+        for k, v in tables.items():
+            out.append(f"===== стол {k}: {'на связи' if v['online'] else 'НЕТ СВЯЗИ'}, "
+                       f"последний раз {time.strftime('%H:%M:%S', time.localtime(v['seen'])) if v['seen'] else '—'}")
+            out.append("состояние: " + json.dumps(v["status"], ensure_ascii=False))
+            out += [f"{t} | {line}" for _, t, line in v["log"]]
+        return HTTPStatus.OK, "text/plain; charset=utf-8", ("\n".join(out) + "\n").encode()
+    body = json.dumps({"now": time.time(), "tables": tables}, ensure_ascii=False).encode()
+    return HTTPStatus.OK, "application/json; charset=utf-8", body
+
+
+
 async def handle(ws, path=None):
     peer = getattr(ws, "remote_address", None)
     rights = token_rights(connection_path(ws, path))
@@ -987,6 +1109,27 @@ async def handle(ws, path=None):
             if not isinstance(msg, dict):
                 continue
             kind = msg.get("type")
+            if rights == "admin":
+                # панель «Платы»: смотрит состояние и журнал плат, передаёт им команды
+                if kind == "hello":
+                    admins.add(ws)
+                    await send_json(ws, {"type": "dev_init", "can_cmd": True,
+                                         "devices": {k: dev_snapshot(v) for k, v in dev_info.items()}})
+                    log("Открыта панель «Платы»")
+                elif kind == "dev_cmd":
+                    key, cmd = str(msg.get("table", "")), str(msg.get("cmd", "")).strip()[:78]
+                    dev = devices.get(key)
+                    if not dev or dev["ws"] not in fw_by_ws:
+                        await send_json(ws, {"type": "dev_cmd_error", "message": f"Плата стола {key} не на связи"})
+                    elif not (DEV_CMD_RE.match(cmd) or (cmd and not cmd.startswith("/"))):
+                        await send_json(ws, {"type": "dev_cmd_error", "message": f"Неизвестная команда: {cmd}"})
+                    else:
+                        await dev_log_add(key, [f"— панель: {cmd}"])
+                        log(f"Стол {key}: команда с панели {cmd}")
+                        await send_json(dev["ws"], {"type": "cmd", "cmd": cmd.replace('"', "'").replace("\\", " ")})
+                elif kind == "ping":
+                    await send_json(ws, {"type": "pong"})
+                continue
             if rights == "tester":
                 # ключ журнала: только текстовые вопросы на отдельных столах «тест-…»
                 if kind == "text":
@@ -1052,7 +1195,18 @@ async def handle(ws, path=None):
                         if msg.get("fw_failed"):
                             note += f"; ВНИМАНИЕ: прошивка версии {msg.get('fw_failed')} не прижилась, плата вернулась к прежней"
                         log(f"Стол {table}: прошивка версии {fw_by_ws[ws]}{note}")
+                        await dev_set_online(table, True)
                         await offer_firmware(ws, table)
+
+            elif kind == "status":
+                # плата: состояние раз в 5 секунд (для панели «Платы»)
+                if ws in fw_by_ws:
+                    await dev_set_status(table, msg)
+
+            elif kind == "log":
+                # плата: новые строки своего журнала (то, что она пишет в Serial)
+                if ws in fw_by_ws and isinstance(msg.get("lines"), list):
+                    await dev_log_add(table, [str(x) for x in msg["lines"][:50]])
 
             elif kind == "ota_check":
                 # плата спрашивает о новой прошивке (команда /ota)
@@ -1131,10 +1285,13 @@ async def handle(ws, path=None):
         if stt_task and not stt_task.done():
             stt_task.cancel()
         waiters.discard(ws)
-        fw_by_ws.pop(ws, None)
+        admins.discard(ws)
+        board = fw_by_ws.pop(ws, None) is not None
         gone = [k for k, v in devices.items() if v["ws"] is ws]
         for k in gone:
             devices.pop(k, None)
+            if board:
+                await dev_set_online(k, False)
         if gone:
             await devices_changed()
         log("Клиент отключился", peer)
@@ -1143,6 +1300,246 @@ async def handle(ws, path=None):
 HERE = os.path.dirname(os.path.abspath(__file__))
 PAGES = {"/": "phone_test.html", "/index.html": "phone_test.html", "/phone_test.html": "phone_test.html",
          "/waiter": "waiter.html", "/waiter.html": "waiter.html"}
+
+
+# страница «Платы» (лежит прямо здесь, чтобы автообновление не требовало нового файла в списке)
+DEVICES_PAGE = r'''<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Платы на столах</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
+    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e; --sel: #e6f2ee; --log: #fbfaf7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
+      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d; --sel: #1b2b26; --log: #181817;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 15px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between;
+           border-bottom: 1px solid var(--line); font-weight: 600; position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  main { padding: 16px; max-width: 980px; margin: 0 auto; display: grid; gap: 14px; }
+  h2 { font-size: 13px; margin: 0 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); display: inline-block; flex: none; }
+  .dot.on { background: var(--accent); }
+  .dot.warn { background: var(--warn); }
+  #tables { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+  .tbl { cursor: pointer; display: grid; gap: 4px; text-align: left; font: inherit; color: inherit; }
+  .tbl.sel { background: var(--sel); border-color: var(--accent); }
+  .tbl .top { display: flex; align-items: center; gap: 8px; font-size: 18px; font-weight: 700; }
+  .muted { color: var(--muted); font-size: 13px; }
+  .bad { color: var(--bad); font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 14px; font-size: 14px; }
+  .grid b { font-weight: 600; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
+           color: var(--text); padding: 8px 12px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border: 0; font-weight: 600; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  input { font: inherit; padding: 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  input.num { width: 5.5em; }
+  #log { background: var(--log); border: 1px solid var(--line); border-radius: 10px; padding: 10px; margin: 0;
+         height: 50vh; overflow: auto; white-space: pre-wrap; word-break: break-word;
+         font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  #log .t { color: var(--muted); }
+  #log .srv { color: var(--muted); font-style: italic; }
+  #log .alarm { color: var(--bad); font-weight: 600; }
+  .empty { color: var(--muted); text-align: center; padding: 18px; }
+  a { color: var(--accent); }
+  #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 600px; margin: 0 auto; padding: 12px 14px;
+           border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 3; }
+</style>
+</head>
+<body>
+<header>Платы на столах <span id="conn" class="dot" title="связь с сервером"></span></header>
+<main>
+  <div id="keybox" class="card row" style="display:none">
+    <span id="keymsg" style="flex-basis:100%" class="bad">Нужен пароль панели</span>
+    <input id="keyinput" type="password" placeholder="ADMIN_TOKEN" style="flex:1;min-width:200px">
+    <button id="keysave" class="primary">Войти</button>
+  </div>
+  <section>
+    <h2>Столы</h2>
+    <div id="tables"><div class="empty">Пока ни одна плата не выходила на связь</div></div>
+  </section>
+  <section id="detail" style="display:none">
+    <h2 id="dtitle">Стол</h2>
+    <div class="card grid" id="dstatus"></div>
+    <div class="card" style="margin-top:10px;display:grid;gap:10px">
+      <div class="row">
+        <button data-cmd="/status">Состояние</button>
+        <button data-cmd="/tone">Тест динамика</button>
+        <button data-cmd="/mic 20">Тест микрофонов 20 с</button>
+        <button data-cmd="/touch">Тест сенсора</button>
+        <button data-cmd="/say">Сказать фразу</button>
+        <button data-cmd="/stop">Стоп</button>
+        <button data-cmd="/ota">Проверить обновление</button>
+        <button data-cmd="/reboot" class="danger">Перезагрузить</button>
+      </div>
+      <div class="row">
+        <label>Громкость, % <input id="s_vol" class="num" type="number" min="5" max="100"></label>
+        <button data-set="vol">Сохранить</button>
+        <label>Сенсор, порог × <input id="s_sens" class="num" type="number" min="1.02" max="2" step="0.01"></label>
+        <button data-set="sens">Сохранить</button>
+        <label>MIC_SHIFT <input id="s_mic" class="num" type="number" min="10" max="20"></label>
+        <button data-set="micshift">Сохранить</button>
+      </div>
+      <div class="row">
+        <input id="cmd" placeholder="Команда (/vol 70) или вопрос помощнику" style="flex:1;min-width:200px">
+        <button id="cmdsend" class="primary">Отправить</button>
+      </div>
+      <div id="ro" class="muted" style="display:none">Только просмотр: команды доступны с паролем ADMIN_TOKEN.</div>
+    </div>
+    <div class="row" style="justify-content:space-between;margin:12px 0 6px">
+      <h2 style="margin:0">Журнал платы</h2>
+      <label class="muted"><input id="follow" type="checkbox" checked> листать за новыми строками</label>
+    </div>
+    <pre id="log"></pre>
+  </section>
+</main>
+<div id="toast"></div>
+<script>
+const $ = (id) => document.getElementById(id);
+function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function load(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
+function toast(t) { const el = $("toast"); el.textContent = t; el.style.display = "block"; clearTimeout(toast.h); toast.h = setTimeout(() => el.style.display = "none", 4000); }
+function esc(s) { return String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c])); }
+
+// Ссылку вида https://сервер/devices?key=ПАРОЛЬ достаточно открыть один раз: пароль запомнится.
+function initKey(name) {
+  try {
+    const u = new URL(location.href);
+    const k = u.searchParams.get("key");
+    if (k) { store(name, k); u.searchParams.delete("key"); history.replaceState(null, "", u.pathname + u.search + u.hash); }
+  } catch (e) {}
+  return load(name, "");
+}
+let KEY = initKey("akey");
+let ws = null, devs = {}, sel = load("asel", ""), canCmd = false;
+
+const NAMES = [
+  ["fw", "Прошивка", (v, s) => v + (s.trial ? " (на проверке)" : "") + (s.ota_offer ? ", ждёт " + s.ota_offer : "")],
+  ["up", "Работает", (v) => dur(v)],
+  ["reset", "Причина запуска", (v) => /СБОЙ|ЗАВИСАНИЕ|ПРОСАДКА/.test(v) ? '<span class="bad">' + esc(v) + "</span>" : esc(v)],
+  ["state", "Сейчас", esc],
+  ["rssi", "Wi-Fi", (v) => v + " дБм " + (v > -60 ? "(отлично)" : v > -70 ? "(хорошо)" : v > -80 ? '<span class="bad">(слабо)</span>' : '<span class="bad">(очень слабо)</span>')],
+  ["ip", "Адрес в сети", (v, s) => s.web ? '<a href="http://' + esc(v) + '/" target="_blank">' + esc(v) + "</a>" : esc(v)],
+  ["heap", "Свободная память", (v, s) => kb(v) + " (мин. " + kb(s.heap_min) + ")"],
+  ["psram", "PSRAM свободно", kb],
+  ["temp", "Температура чипа", (v) => v + " °C"],
+  ["vol", "Громкость", (v) => v + "%"],
+  ["mic_shift", "MIC_SHIFT", (v, s) => v + ", микрофонов " + s.mics],
+  ["sens", "Сенсор", (v, s) => "×" + v + (s.touch_base !== undefined ? ", ноль " + s.touch_base + ", сейчас " + s.touch_now : "")],
+];
+function dur(s) { s = +s; const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + " д " : "") + (d || h ? h + " ч " : "") + m + " мин"; }
+function kb(v) { return Math.round(v / 1024) + " КБ"; }
+function ago(t) { if (!t) return "никогда"; const s = Math.round(Date.now() / 1000 - t); return s < 60 ? s + " с назад" : s < 3600 ? Math.round(s / 60) + " мин назад" : new Date(t * 1000).toLocaleString(); }
+
+function renderTables() {
+  const keys = Object.keys(devs).sort((a, b) => a.length - b.length || a.localeCompare(b));
+  if (!keys.length) { $("tables").innerHTML = '<div class="empty">Пока ни одна плата не выходила на связь</div>'; return; }
+  if (!sel || !devs[sel]) sel = keys[0];
+  $("tables").innerHTML = keys.map((k) => {
+    const d = devs[k], s = d.status || {};
+    const stale = d.online && Date.now() / 1000 - (d.status_at || 0) > 20;
+    const bad = /СБОЙ|ЗАВИСАНИЕ|ПРОСАДКА/.test(s.reset || "");
+    return '<button class="card tbl' + (k === sel ? " sel" : "") + '" data-t="' + esc(k) + '">' +
+      '<span class="top"><span class="dot ' + (d.online ? (stale ? "warn" : "on") : "") + '"></span>Стол ' + esc(k) + "</span>" +
+      '<span class="muted">' + (d.online ? (s.state || "на связи") : "нет связи, " + ago(d.seen)) + "</span>" +
+      '<span class="muted">' + (s.fw ? "прошивка " + s.fw + (s.trial ? " (проверка)" : "") : "") + (s.rssi ? ", Wi-Fi " + s.rssi : "") + "</span>" +
+      (bad ? '<span class="bad">' + esc(s.reset) + "</span>" : "") + "</button>";
+  }).join("");
+  for (const b of $("tables").querySelectorAll(".tbl")) b.onclick = () => { sel = b.dataset.t; store("asel", sel); renderAll(); };
+}
+function renderStatus() {
+  const d = devs[sel];
+  if (!d) { $("detail").style.display = "none"; return; }
+  $("detail").style.display = "block";
+  const s = d.status || {};
+  $("dtitle").textContent = "Стол " + sel + (d.online ? "" : " — нет связи с " + ago(d.seen));
+  $("dstatus").innerHTML = NAMES.filter(([k]) => k in s).map(([k, n, f]) => "<div><b>" + n + ":</b> " + f(s[k], s) + "</div>").join("") +
+    '<div class="muted">обновлено ' + ago(d.status_at) + "</div>";
+  for (const [id, k] of [["s_vol", "vol"], ["s_sens", "sens"], ["s_mic", "mic_shift"]])
+    if (document.activeElement !== $(id) && s[k] !== undefined) $(id).value = s[k];
+  for (const b of document.querySelectorAll("#detail button")) b.disabled = !canCmd || !d.online;
+  $("ro").style.display = canCmd ? "none" : "block";
+}
+function lineHtml(r) {
+  const [, t, line] = r;
+  const cls = line.startsWith("— ") ? "srv" : /СБОЙ|ЗАВИСАНИЕ|ПРОСАДКА|ВНИМАНИЕ|Ошибка|НЕТ СИГНАЛА|не прижилась/.test(line) ? "alarm" : "";
+  return '<span class="t">' + t + "</span> " + (cls ? '<span class="' + cls + '">' + esc(line) + "</span>" : esc(line));
+}
+function renderLog() {
+  const d = devs[sel];
+  $("log").innerHTML = d ? d.log.map(lineHtml).join("\n") : "";
+  if ($("follow").checked) $("log").scrollTop = $("log").scrollHeight;
+}
+function renderAll() { renderTables(); renderStatus(); renderLog(); }
+
+function entry(k) { return devs[k] || (devs[k] = { online: false, seen: 0, status: {}, status_at: 0, log: [] }); }
+function sendCmd(c) {
+  c = c.trim(); if (!c || !ws || ws.readyState !== 1) return;
+  if (c === "/reboot" && !confirm("Перезагрузить плату стола " + sel + "?")) return;
+  ws.send(JSON.stringify({ type: "dev_cmd", table: sel, cmd: c }));
+}
+for (const b of document.querySelectorAll("[data-cmd]")) b.onclick = () => sendCmd(b.dataset.cmd);
+for (const b of document.querySelectorAll("[data-set]")) b.onclick = () => {
+  const id = { vol: "s_vol", sens: "s_sens", micshift: "s_mic" }[b.dataset.set];
+  sendCmd("/" + b.dataset.set + " " + $(id).value);
+};
+$("cmdsend").onclick = () => { sendCmd($("cmd").value); $("cmd").value = ""; };
+$("cmd").addEventListener("keydown", (e) => { if (e.key === "Enter") $("cmdsend").onclick(); });
+$("keysave").onclick = () => { KEY = $("keyinput").value.trim(); store("akey", KEY); $("keybox").style.display = "none"; if (ws) ws.close(); else connect(); };
+function askKey(msg) { $("keybox").style.display = "flex"; $("keymsg").textContent = msg; }
+
+function connect() {
+  const proto = location.protocol === "https:" ? "wss://" : "ws://";
+  ws = new WebSocket(proto + location.host + "/" + (KEY ? "?token=" + encodeURIComponent(KEY) : ""));
+  ws.onopen = () => { $("conn").classList.add("on"); ws.send(JSON.stringify({ type: "hello", role: "admin" })); };
+  ws.onclose = (e) => {
+    $("conn").classList.remove("on");
+    if (e.code === 4001) { askKey(KEY ? "Пароль не подошёл" : "Нужен пароль панели (ADMIN_TOKEN)"); ws = null; return; }
+    setTimeout(connect, 2000);
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") return;
+    let m; try { m = JSON.parse(e.data); } catch (err) { return; }
+    if (m.type === "dev_init") {
+      devs = m.devices || {}; canCmd = !!m.can_cmd; renderAll();
+    } else if (m.type === "dev_log") {
+      const d = entry(m.table); d.log.push(...m.lines); if (d.log.length > 1000) d.log.splice(0, d.log.length - 1000);
+      if (m.table === sel) {
+        const end = $("follow").checked;
+        $("log").insertAdjacentHTML("beforeend", (d.log.length > m.lines.length ? "\n" : "") + m.lines.map(lineHtml).join("\n"));
+        if (end) $("log").scrollTop = $("log").scrollHeight;
+      }
+    } else if (m.type === "dev_status") {
+      const d = entry(m.table); d.status = m.status; d.status_at = m.at; d.seen = m.at; d.online = true;
+      renderTables(); if (m.table === sel) renderStatus();
+    } else if (m.type === "dev_online") {
+      const d = entry(m.table); d.online = m.online; d.seen = m.seen; renderTables(); if (m.table === sel) renderStatus();
+    } else if (m.type === "dev_cmd_error") {
+      toast(m.message);
+    } else if (m.type === "error" && m.where === "auth") {
+      askKey(m.message);
+    }
+  };
+}
+setInterval(() => { renderTables(); renderStatus(); }, 10000);
+connect();
+</script>
+</body>
+</html>
+'''
 
 
 def read_page(path):
@@ -1254,6 +1651,12 @@ def process_request(*args):
     extra = {}
     if path.split("?")[0] == "/firmware/firmware.bin":
         status, ctype, body, extra = firmware_response(path)
+    elif path.split("?")[0] in ("/devices", "/devices/"):
+        status, ctype, body = HTTPStatus.OK, "text/html; charset=utf-8", DEVICES_PAGE.encode()
+        extra = {"Cache-Control": "no-store"}
+    elif path.split("?")[0] == "/devices/api":
+        status, ctype, body = devices_api_response(path, headers)
+        extra = {"Cache-Control": "no-store"}
     elif path.split("?")[0] == "/logs":
         status, ctype, body = logs_response(path, headers)
         extra = {"Cache-Control": "no-store"}
@@ -1349,6 +1752,8 @@ async def main():
         log(f"Сервер слушает ws://{HOST}:{PORT}  (остановить: Ctrl+C)")
         firmware_info()
         asyncio.create_task(firmware_watch())
+        log(f"Панель «Платы»: {PUBLIC_URL or ''}/devices " + ("(пароль ADMIN_TOKEN)" if ADMIN_TOKEN else
+            "— НЕТ ADMIN_TOKEN: команды платам выключены, просмотр только через /devices/api по LOGS_TOKEN"))
         if feedback is None:
             log("ВНИМАНИЕ: нет feedback.py: отзывы пишутся, но отчёта и Telegram нет "
                 "(переустановите автообновление, см. README «Отзывы гостей»)")

@@ -24,6 +24,9 @@
     /mic      минуту показывать уровни обоих микрофонов рядом (/mic 120 — две минуты)
     /say      сервер озвучит фразу — проверить громкость речи
     /fw       версия прошивки;  /ota  спросить сервер о новой прошивке
+    /status   состояние платы;  /sens X, /micshift N  настройки;  /stop, /reboot
+  Всё то же доступно без USB: на сервере страница «Платы» (https://сервер/devices) и аварийная страница
+  на самой плате (http://адрес_платы/ в той же Wi-Fi сети, логин admin, пароль OTA_PASSWORD).
     любой другой текст — вопрос помощнику текстом
 
   ПЛАТА: ESP32-S3 N16R8 (16 МБ флеш, 8 МБ PSRAM).
@@ -68,6 +71,63 @@
 #include "esp_ota_ops.h"
 #include "esp_app_desc.h"
 #include "esp_timer.h"
+#include <WebServer.h>         // аварийная страница на самой плате
+
+// ---------- Журнал: всё, что плата пишет в Serial, копируется в память и уходит на сервер (панель «Платы») ----------
+const int LOG_LINES = 300;                // столько последних строк помним
+const int LOG_LINE_LEN = 200;
+class LogOut : public Print {
+ public:
+  char (*lines)[LOG_LINE_LEN] = nullptr;  // кольцо строк в PSRAM
+  volatile uint32_t head = 0;             // номер следующей строки
+  uint32_t sent = 0;                      // до какой строки отправлено на сервер
+  char cur[LOG_LINE_LEN];
+  int curLen = 0;
+  portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+
+  void begin() {
+    lines = (char (*)[LOG_LINE_LEN])ps_malloc(LOG_LINES * LOG_LINE_LEN);
+  }
+  size_t write(uint8_t c) override { return write(&c, 1); }
+  size_t write(const uint8_t *b, size_t n) override {
+    Serial.write(b, n);
+    portENTER_CRITICAL(&mux);
+    for (size_t i = 0; i < n; i++) {
+      if (b[i] == '\n') endLine();
+      else if (b[i] != '\r' && curLen < LOG_LINE_LEN - 1) cur[curLen++] = (char)b[i];
+    }
+    portEXIT_CRITICAL(&mux);
+    return n;
+  }
+  // строка i (номер), безопасно для передачи: обрезанные русские буквы заменены
+  bool get(uint32_t i, char *out) {
+    portENTER_CRITICAL(&mux);
+    bool ok = lines && i < head && head - i <= (uint32_t)LOG_LINES;
+    if (ok) memcpy(out, lines[i % LOG_LINES], LOG_LINE_LEN);
+    portEXIT_CRITICAL(&mux);
+    return ok;
+  }
+ private:
+  void endLine() {
+    cur[curLen] = 0;
+    fixUtf8(cur);
+    if (lines) memcpy(lines[head % LOG_LINES], cur, curLen + 1);
+    head++;
+    curLen = 0;
+  }
+  // неполные или битые символы UTF-8 меняем на '?', иначе сервер закроет соединение
+  static void fixUtf8(char *p) {
+    uint8_t *s = (uint8_t *)p;
+    while (*s) {
+      int n = *s < 0x80 ? 1 : (*s & 0xE0) == 0xC0 ? 2 : (*s & 0xF0) == 0xE0 ? 3 : (*s & 0xF8) == 0xF0 ? 4 : 0;
+      bool ok = n > 0;
+      for (int k = 1; ok && k < n; k++) ok = (s[k] & 0xC0) == 0x80;
+      if (!ok) { *s++ = '?'; continue; }
+      s += n;
+    }
+  }
+};
+LogOut Log;
 
 extern "C" {
 #include "esp_afe_sr_models.h"
@@ -76,7 +136,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 2
+#define FW_VERSION 3
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -108,9 +168,9 @@ const int  MIC_COUNT      = 2;       // сколько микрофонов по
 //   1 — сенсорный модуль TTP223 (VCC→3V3, GND→GND, I/O→GPIO7)            ← рекомендую
 //   2 — встроенный сенсор ESP32-S3: к GPIO7 провод и медная/фольговая площадка под крышкой, без модуля
 const int  BUTTON_TYPE    = 2;   // сейчас: встроенный сенсор (0 — обычная кнопка между GPIO7 и GND)
-const float TOUCH_SENS    = 1.15;    // только для типа 2: во сколько раз должно вырасти показание при касании.
+float TOUCH_SENS          = 1.15;    // только для типа 2: во сколько раз должно вырасти показание при касании.
                                      // Срабатывает само — увеличьте (1.25); не срабатывает — уменьшите (1.08).
-                                     // Подобрать: команда /touch в Serial Monitor
+                                     // Подобрать: команда /touch в Serial Monitor или на панели (/sens 1.2 меняет)
 // =====================================================================
 
 // ---------- Пины ----------
@@ -120,7 +180,7 @@ const int BTN_PIN = 7;                                // GPIO7 = сенсорн�
 
 // ---------- Звук ----------
 const uint32_t SAMPLE_RATE = 16000;
-const int MIC_SHIFT = 15;                 // 32-битный отсчёт микрофона -> 16 бит (меньше = громче). 14 давало перегруз
+int MIC_SHIFT = 15;                       // 32-битный отсчёт микрофона -> 16 бит (меньше = громче). 14 давало перегруз
 int playVolume = 70;                      // громкость ответа, %. Команда /vol N в Serial Monitor меняет и запоминает её
 const uint32_t NO_SPEECH_MS = 6000;       // если гость так и не заговорил: ход окончен (бесплатно)
 const uint32_t END_SILENCE_MS = 800;      // столько тишины после речи = гость договорил
@@ -173,6 +233,16 @@ bool otaTrial = false;                 // эта прошивка только �
 bool otaLanOn = false;                 // обновление из Arduino IDE включено
 int otaFailedVer = 0;                  // версия, которая не прижилась (сообщаем серверу)
 
+// ---------- Панель «Платы»: команды с сервера и с аварийной страницы ----------
+char gRemoteCmd[80] = "";              // команда ждёт выполнения в loop (не в обработчике WebSocket)
+volatile bool gRemoteCmdNew = false;
+volatile bool gStopReq = false;        // /stop: прервать тест микрофона или сенсора
+const char *gResetWhy = "";
+WebServer web(80);                     // аварийная страница на плате
+bool webOn = false;
+void logPump();
+void remotePoll();                     // во время длинных тестов: связь, журнал, команда /stop
+
 // ---------- Разбор JSON без библиотек ----------
 static const char *findIn(const char *p, size_t len, const char *needle) {
   size_t n = strlen(needle);
@@ -213,7 +283,7 @@ void btnSetup() {
     uint64_t sum = 0;
     for (int i = 0; i < 32; i++) { sum += touchRead(BTN_PIN); delay(5); }
     touchBase = sum / 32;
-    Serial.printf("Сенсор: показание без касания %u, порог %u\n", (unsigned)touchBase, (unsigned)(touchBase * TOUCH_SENS));
+    Log.printf("Сенсор: показание без касания %u, порог %u\n", (unsigned)touchBase, (unsigned)(touchBase * TOUCH_SENS));
   }
 }
 
@@ -234,7 +304,7 @@ bool btnDown() {
   if (now && millis() - touchedSince > 4000) {
     // «касание» дольше 4 секунд — это не палец, а залипание (сдвинулся провод, вода, другое заземление):
     // принимаем текущее показание за новое «без касания», иначе плата ждёт отпускания вечно и кажется зависшей
-    Serial.printf("Сенсор залип (%u при пороге %u): перенастроился\n", (unsigned)v, (unsigned)(touchBase * TOUCH_SENS));
+    Log.printf("Сенсор залип (%u при пороге %u): перенастроился\n", (unsigned)v, (unsigned)(touchBase * TOUCH_SENS));
     touchBase = v;
     streak = 0;
     now = false;
@@ -249,17 +319,20 @@ bool btnDown() {
 // /touch: 10 секунд показывать показания сенсора, чтобы подобрать TOUCH_SENS
 void touchMeter() {
   if (BUTTON_TYPE != 2) {
-    Serial.printf("Кнопка типа %d: %s\n", BUTTON_TYPE, btnDown() ? "нажата" : "отпущена");
+    Log.printf("Кнопка типа %d: %s\n", BUTTON_TYPE, btnDown() ? "нажата" : "отпущена");
     return;
   }
-  Serial.println("Касайтесь сенсора 10 секунд...");
+  Log.println("Касайтесь сенсора 10 секунд...");
   uint32_t t0 = millis();
-  while (millis() - t0 < 10000) {
+  gStopReq = false;
+  while (millis() - t0 < 10000 && !gStopReq) {
     uint32_t v = touchRead(BTN_PIN);
-    Serial.printf("  сенсор %7u  (без касания %u, порог %u) %s\n", (unsigned)v, (unsigned)touchBase,
+    Log.printf("  сенсор %7u  (без касания %u, порог %u) %s\n", (unsigned)v, (unsigned)touchBase,
                   (unsigned)(touchBase * TOUCH_SENS), v > touchBase * TOUCH_SENS ? "КАСАНИЕ" : "");
-    delay(300);
+    uint32_t t = millis();
+    while (millis() - t < 300) { remotePoll(); delay(10); }
   }
+  Log.println("Тест сенсора окончен");
 }
 
 // ---------- Опорный сигнал для AEC ----------
@@ -286,7 +359,7 @@ void feedTask(void *) {
   int32_t *raw = (int32_t *)heap_caps_malloc(n * 2 * sizeof(int32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   int16_t *buf = (int16_t *)heap_caps_malloc(n * feedChannels * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
   if (!raw || !buf) {
-    Serial.println("Нет памяти для задачи микрофонов");
+    Log.println("Нет памяти для задачи микрофонов");
     vTaskDelete(NULL);
   }
   for (;;) {
@@ -346,24 +419,24 @@ bool setupAfe() {
   // два микрофона на одной шине: стерео, 32 бита в слоте (INMP441 отдаёт 24 бита)
   micI2S.setPins(MIC_SCK, MIC_WS, -1, MIC_SD, -1);
   if (!micI2S.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
-    Serial.println("Ошибка: не запустился I2S микрофонов");
+    Log.println("Ошибка: не запустился I2S микрофонов");
     return false;
   }
   micI2S.setTimeout(50);
 
   srmodel_list_t *models = esp_srmodel_init("model");
   if (!models || models->num == 0) {
-    Serial.println("ВНИМАНИЕ: модели ESP-SR не найдены. Проверьте Partition Scheme = ESP SR 16M. "
+    Log.println("ВНИМАНИЕ: модели ESP-SR не найдены. Проверьте Partition Scheme = ESP SR 16M. "
                    "Работаю на простом детекторе голоса WebRTC.");
   } else {
-    for (int i = 0; i < models->num; i++) Serial.printf("Модель ESP-SR: %s\n", models->model_name[i]);
+    for (int i = 0; i < models->num; i++) Log.printf("Модель ESP-SR: %s\n", models->model_name[i]);
   }
 
   // M = микрофон, R = опорный сигнал динамика (для подавления эха)
   const char *format = MIC_COUNT >= 2 ? (BARGE_IN ? "MMR" : "MM") : (BARGE_IN ? "MR" : "M");
   afe_config_t *cfg = afe_config_init(format, models, AFE_TYPE_SR, AFE_HIGH_PERF ? AFE_MODE_HIGH_PERF : AFE_MODE_LOW_COST);
   if (!cfg) {
-    Serial.println("Ошибка: не удалось создать настройки ESP-SR");
+    Log.println("Ошибка: не удалось создать настройки ESP-SR");
     return false;
   }
   cfg->aec_init = BARGE_IN;
@@ -384,12 +457,12 @@ bool setupAfe() {
   afeData = afe ? afe->create_from_config(cfg) : nullptr;
   afe_config_free(cfg);
   if (!afeData) {
-    Serial.println("Ошибка: ESP-SR не запустился");
+    Log.println("Ошибка: ESP-SR не запустился");
     return false;
   }
   feedChunk = afe->get_feed_chunksize(afeData);
   feedChannels = afe->get_feed_channel_num(afeData);
-  Serial.printf("ESP-SR готов: микрофонов %d, кусок %d отсчётов, каналов %d\n", MIC_COUNT, feedChunk, feedChannels);
+  Log.printf("ESP-SR готов: микрофонов %d, кусок %d отсчётов, каналов %d\n", MIC_COUNT, feedChunk, feedChannels);
   afe->print_pipeline(afeData);
 
   if (BARGE_IN) refBuf = (int16_t *)heap_caps_malloc(REF_LEN * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -402,7 +475,7 @@ void spkOpen() {
   spkOn = true;
   spkI2S.setPins(SPK_BCLK, SPK_LRC, SPK_DIN);
   if (!spkI2S.begin(I2S_MODE_STD, SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH))
-    Serial.println("Ошибка: не запустился I2S динамика");
+    Log.println("Ошибка: не запустился I2S динамика");
 }
 
 void beep(uint16_t freqHz, uint16_t durationMs) {
@@ -428,7 +501,7 @@ PlayResult playRx(bool allowVoice) {
   if (samples == 0) return PLAY_DONE;
   PlayResult result = PLAY_DONE;
   bool listen = BARGE_IN && allowVoice;
-  Serial.printf("Проигрываю: %.1f с\n", (float)samples / SAMPLE_RATE);
+  Log.printf("Проигрываю: %.1f с\n", (float)samples / SAMPLE_RATE);
   if (listen) micStart();
   spkOpen();
   const int16_t *pcm = (const int16_t *)rxBuf;
@@ -470,10 +543,10 @@ PlayResult playRx(bool allowVoice) {
 void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
   switch (type) {
     case WStype_DISCONNECTED:
-      Serial.println("Нет связи с сервером, переподключаюсь...");
+      Log.println("Нет связи с сервером, переподключаюсь...");
       break;
     case WStype_CONNECTED: {
-      Serial.println("Подключено к серверу");
+      Log.println("Подключено к серверу");
       String hello = String("{\"type\":\"hello\",\"role\":\"device\",\"table\":") + TABLE_NUMBER +
                      ",\"vad\":true,\"fw\":" + FW_VERSION + (otaTrial ? ",\"fw_trial\":true" : "") +
                      (otaFailedVer ? String(",\"fw_failed\":") + otaFailedVer : String("")) + "}";
@@ -496,28 +569,42 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
       } else if (msgIs(p, length, "silence")) {
         gFinal = true;
       } else if (msgIs(p, length, "announce")) {
-        Serial.println("Официант посадил гостей: приветствие");
+        Log.println("Официант посадил гостей: приветствие");
       } else if (msgIs(p, length, "say")) {
-        Serial.printf("Помощник: %.*s\n", (int)(length > 200 ? 200 : length), p);
+        Log.printf("Помощник: %.*s\n", (int)(length > 200 ? 200 : length), p);
       } else if (msgIs(p, length, "final")) {
         gFinal = true;
-        Serial.printf("Распознано: %.*s\n", (int)(length > 200 ? 200 : length), p);
+        Log.printf("Распознано: %.*s\n", (int)(length > 200 ? 200 : length), p);
       } else if (msgIs(p, length, "reply")) {
         gFinal = true;
         gReplyGot = true;
-        Serial.printf("Ответ: %.*s\n", (int)(length > 400 ? 400 : length), p);
+        Log.printf("Ответ: %.*s\n", (int)(length > 400 ? 400 : length), p);
         if (findIn(p, length, "\"audio\": false")) gDone = true;
       } else if (msgIs(p, length, "audio_start")) {
         rxLen = 0;
       } else if (msgIs(p, length, "audio_end")) {
         if (rxLen > 0) gPlayReady = true;
         if (gReplyGot) gDone = true;
+      } else if (msgIs(p, length, "cmd")) {
+        const char *c = findIn(p, length, "\"cmd\":");
+        if (c) {
+          c += 6;
+          while (c < p + length && (*c == ' ' || *c == '"')) c++;
+          size_t n = 0;
+          while (c + n < p + length && c[n] != '"' && n < sizeof(gRemoteCmd) - 1) n++;
+          if (n == 5 && memcmp(c, "/stop", 5) == 0) gStopReq = true;   // сразу, даже посреди теста
+          else if (!gRemoteCmdNew) {
+            memcpy(gRemoteCmd, c, n);
+            gRemoteCmd[n] = 0;
+            gRemoteCmdNew = true;
+          }
+        }
       } else if (msgIs(p, length, "ota")) {
         otaOffer(p, length);
       } else if (msgIs(p, length, "ota_none")) {
-        Serial.printf("На сервере нет прошивки новее версии %d\n", FW_VERSION);
+        Log.printf("На сервере нет прошивки новее версии %d\n", FW_VERSION);
       } else if (msgIs(p, length, "error")) {
-        Serial.printf("Ошибка сервера: %.*s\n", (int)(length > 300 ? 300 : length), p);
+        Log.printf("Ошибка сервера: %.*s\n", (int)(length > 300 ? 300 : length), p);
         gFinal = true;
         gDone = true;
         if (!findIn(p, length, "\"tts\"")) gError = true;
@@ -558,11 +645,11 @@ void sendFollowup() {
 
 void startDialog() {
   if (!ws.isConnected()) {
-    Serial.println("Нет связи с сервером");
+    Log.println("Нет связи с сервером");
     beep(300, 250);
     return;
   }
-  Serial.println("Начинаю разговор");
+  Log.println("Начинаю разговор");
   micStop();
   resetFlags();
   convoActive = true;
@@ -582,7 +669,7 @@ bool buttonPressed() {
 }
 
 void endConversationByButton() {
-  Serial.println("Разговор завершён кнопкой");
+  Log.println("Разговор завершён кнопкой");
   micStop();
   ws.sendTXT("{\"type\":\"cancel\",\"end\":true}");
   convoActive = false;
@@ -603,7 +690,7 @@ bool listenTurn(bool skipBeep) {
     delay(60);
     afeFlush();                             // наш сигнал «говорите» в запись не попадает
   }                                         // а если гость перебил голосом, его речь уже в буфере: не трогаем
-  Serial.println("Слушаю...");
+  Log.println("Слушаю...");
   uint32_t lastLevel = millis();
   gMicPeak = 0;
 
@@ -628,6 +715,7 @@ bool listenTurn(bool skipBeep) {
 
   while (!gFinal && !gDone) {
     ws.loop();
+    logPump();
     if (convoActive && btnDown()) { userEnd = true; break; }
     afe_fetch_result_t *res = afe->fetch_with_delay(afeData, pdMS_TO_TICKS(30));
     if (!res || res->ret_value == ESP_FAIL) continue;
@@ -641,17 +729,17 @@ bool listenTurn(bool skipBeep) {
       if (res->vad_state == VAD_SPEECH) {
         speaking = true;
         speechStart = now;
-        Serial.println("Гость говорит, передаю звук");
+        Log.println("Гость говорит, передаю звук");
         if (res->vad_cache_size > 0) push(res->vad_cache, res->vad_cache_size / 2);   // начало фразы
         push(res->data, res->data_size / 2);
       } else if (now - t0 > NO_SPEECH_MS) {
-        Serial.println("Гость молчит: ничего не отправлено");
+        Log.println("Гость молчит: ничего не отправлено");
         break;
       }
     } else {
       push(res->data, res->data_size / 2);
       if (res->vad_state == VAD_SILENCE) {     // AFE уже выждал END_SILENCE_MS тишины
-        Serial.println("Гость договорил");
+        Log.println("Гость договорил");
         break;
       }
       if (now - speechStart > MAX_SPEECH_MS) break;
@@ -661,7 +749,7 @@ bool listenTurn(bool skipBeep) {
   if (n > 0 && !userEnd) { ws.sendBIN((uint8_t *)out, n * 2); sent += n; }
   if (userEnd) return true;
   ws.sendTXT("{\"type\":\"end\"}");
-  Serial.printf("Отправлено звука: %.1f с, жду ответ...\n", (float)sent / SAMPLE_RATE);
+  Log.printf("Отправлено звука: %.1f с, жду ответ...\n", (float)sent / SAMPLE_RATE);
   return false;
 }
 
@@ -669,8 +757,8 @@ bool listenTurn(bool skipBeep) {
 void sendTextQuestion(String q) {
   q.trim();
   if (q.length() == 0) return;
-  if (state != IDLE) { Serial.println("Подождите, идёт диалог"); return; }
-  if (!ws.isConnected()) { Serial.println("Нет связи с сервером"); return; }
+  if (state != IDLE) { Log.println("Подождите, идёт диалог"); return; }
+  if (!ws.isConnected()) { Log.println("Нет связи с сервером"); return; }
   q.replace("\"", "'");
   q.replace("\\", " ");
   resetFlags();
@@ -678,7 +766,7 @@ void sendTextQuestion(String q) {
   String m = String("{\"type\":\"text\",\"table\":") + TABLE_NUMBER + ",\"text\":\"" + q + "\"}";
   ws.sendTXT(m);
   setState(WAIT_REPLY);
-  Serial.println("Отправил вопрос текстом: " + q);
+  Log.println("Отправил вопрос текстом: " + q);
 }
 
 // Уровень микрофона: пик в дБ от максимума. Тишина в комнате ~ -60..-45, обычная речь в 30-50 см ~ -30..-12.
@@ -692,12 +780,12 @@ void printLevel(const char *label) {
   char meter[21];
   for (int i = 0; i < 20; i++) meter[i] = i < bars ? '#' : '.';
   meter[20] = 0;
-  Serial.printf("  микрофон [%s] %s %5.1f дБ%s\n", label, meter, db, pk >= 32000 ? "  ПЕРЕГРУЗ: увеличьте MIC_SHIFT" : "");
+  Log.printf("  микрофон [%s] %s %5.1f дБ%s\n", label, meter, db, pk >= 32000 ? "  ПЕРЕГРУЗ: увеличьте MIC_SHIFT" : "");
 }
 
 // Тестовый сигнал для проверки громкости: 1 кГц, затем «гамма» 300-3000 Гц
 void toneTest() {
-  Serial.printf("Тест динамика, громкость %d%%\n", playVolume);
+  Log.printf("Тест динамика, громкость %d%%\n", playVolume);
   spkOpen();
   int16_t frame[2];
   const float base = 12000.0f * playVolume / 100.0f;
@@ -716,7 +804,7 @@ void toneTest() {
   spkI2S.end();
   spkOn = false;
   spkOffAt = millis();
-  Serial.println("Тест динамика окончен");
+  Log.println("Тест динамика окончен");
 }
 
 // уровень одного микрофона в дБ от максимума
@@ -737,18 +825,21 @@ static void meterBar(float db, char *out) {
 void micMeter(int seconds) {
   if (seconds < 5) seconds = 5;
   if (seconds > 600) seconds = 600;
-  Serial.printf("Тест микрофонов %d с. Говорите по очереди в каждый. Остановить раньше: нажмите кнопку.\n", seconds);
-  Serial.println(MIC_COUNT >= 2 ? "   время   микрофон 1 (L/R на GND)          микрофон 2 (L/R на 3V3)"
+  Log.printf("Тест микрофонов %d с. Говорите по очереди в каждый. Остановить раньше: кнопка или /stop.\n", seconds);
+  Log.println(MIC_COUNT >= 2 ? "   время   микрофон 1 (L/R на GND)          микрофон 2 (L/R на 3V3)"
                                 : "   время   микрофон 1 (L/R на GND)");
   micStart();
   gMicPeak = 0;
   gMicPeakR = 0;
+  gStopReq = false;
   uint32_t t0 = millis(), last = millis();
   int dead1 = 0, dead2 = 0, lines = 0, louder1 = 0, louder2 = 0;
   while (millis() - t0 < (uint32_t)seconds * 1000) {
     afe_fetch_result_t *res;
     while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {}
     if (btnDown()) { waitRelease(); break; }
+    remotePoll();
+    if (gStopReq) break;
     if (millis() - last >= 500) {
       last = millis();
       float d1 = peakDb(gMicPeak), d2 = peakDb(gMicPeakR);
@@ -765,24 +856,24 @@ void micMeter(int seconds) {
       if (MIC_COUNT >= 2 && d2 - d1 >= 6) { who = "  <- громче 2"; louder2++; }
       float t = (millis() - t0) / 1000.0f;
       if (MIC_COUNT >= 2)
-        Serial.printf("  %5.1f с  %s %5.1f дБ   %s %5.1f дБ%s\n", t, b1, d1, b2, d2, who);
+        Log.printf("  %5.1f с  %s %5.1f дБ   %s %5.1f дБ%s\n", t, b1, d1, b2, d2, who);
       else
-        Serial.printf("  %5.1f с  %s %5.1f дБ\n", t, b1, d1);
+        Log.printf("  %5.1f с  %s %5.1f дБ\n", t, b1, d1);
     }
     delay(10);
   }
   micStop();
   // итог простыми словами
-  Serial.println("Итог теста:");
+  Log.println("Итог теста:");
   if (lines == 0) return;
-  Serial.printf("  микрофон 1: %s\n", dead1 > lines / 2 ? "НЕТ СИГНАЛА (проверьте VDD, GND, SCK, WS, SD и L/R на GND)" : "даёт сигнал");
+  Log.printf("  микрофон 1: %s\n", dead1 > lines / 2 ? "НЕТ СИГНАЛА (проверьте VDD, GND, SCK, WS, SD и L/R на GND)" : "даёт сигнал");
   if (MIC_COUNT >= 2) {
-    Serial.printf("  микрофон 2: %s\n", dead2 > lines / 2 ? "НЕТ СИГНАЛА (проверьте VDD, GND, SCK, WS, SD и L/R на 3V3)" : "даёт сигнал");
-    Serial.printf("  громче был микрофон 1: %d раз, микрофон 2: %d раз\n", louder1, louder2);
+    Log.printf("  микрофон 2: %s\n", dead2 > lines / 2 ? "НЕТ СИГНАЛА (проверьте VDD, GND, SCK, WS, SD и L/R на 3V3)" : "даёт сигнал");
+    Log.printf("  громче был микрофон 1: %d раз, микрофон 2: %d раз\n", louder1, louder2);
     if (louder1 == 0 || louder2 == 0)
-      Serial.println("  Если вы говорили в оба по очереди, а «громче» был только один: возможно, у обоих L/R подключён одинаково");
+      Log.println("  Если вы говорили в оба по очереди, а «громче» был только один: возможно, у обоих L/R подключён одинаково");
   }
-  Serial.println("Тест окончен. Нажмите кнопку или напишите вопрос.");
+  Log.println("Тест окончен. Нажмите кнопку или напишите вопрос.");
 }
 
 // Команды в Serial Monitor:
@@ -792,18 +883,46 @@ void micMeter(int seconds) {
 //   /touch    — показания сенсорной кнопки (подобрать TOUCH_SENS)
 //   /say      — сервер озвучит длинную фразу (приветствие гостей) — проверка громкости речи
 //   /fw       — версия прошивки и состояние обновления
+//   /status   — состояние платы (связь, память, сенсор, настройки)
+//   /sens 1.2 — чувствительность сенсора;  /micshift 15 — усиление микрофона (меньше = громче)
+//   /stop     — прервать тест;  /reboot — перезагрузить плату
 //   /ota      — спросить сервер, нет ли новой прошивки
 //   любой другой текст — вопрос помощнику текстом
 bool handleCommand(String line) {
   line.trim();
   if (!line.startsWith("/")) return false;
-  if (state != IDLE) { Serial.println("Подождите окончания разговора"); return true; }
+  // эти можно и во время разговора
+  if (line.startsWith("/status")) { printStatus(); return true; }
+  if (line.startsWith("/stop")) { gStopReq = true; return true; }
+  if (line.startsWith("/reboot")) {
+    Log.println("Перезагрузка по команде");
+    uint32_t t = millis();
+    while (millis() - t < 800) { ws.loop(); logPump(); delay(10); }   // успеть отправить журнал
+    ESP.restart();
+  }
+  if (state != IDLE) { Log.println("Подождите окончания разговора"); return true; }
+  if (line.startsWith("/sens")) {
+    float v = line.substring(5).toFloat();
+    if (v < 1.02f || v > 2.0f) { Log.println("Чувствительность сенсора: /sens 1.02...2.0 (меньше = чувствительнее)"); return true; }
+    TOUCH_SENS = v;
+    prefs.putFloat("sens", v);
+    Log.printf("Сенсор: порог x%.2f, срабатывает от %u\n", TOUCH_SENS, (unsigned)(touchBase * TOUCH_SENS));
+    return true;
+  }
+  if (line.startsWith("/micshift")) {
+    int v = line.substring(9).toInt();
+    if (v < 10 || v > 20) { Log.println("Усиление микрофона: /micshift 10...20 (меньше = громче, сейчас " + String(MIC_SHIFT) + ")"); return true; }
+    MIC_SHIFT = v;
+    prefs.putInt("mshift", v);
+    Log.printf("Усиление микрофона: MIC_SHIFT = %d\n", MIC_SHIFT);
+    return true;
+  }
   if (line.startsWith("/vol")) {
     int v = line.substring(4).toInt();
-    if (v < 5 || v > 100) { Serial.println("Громкость: /vol 5...100. Громче: вывод GAIN усилителя на 3V3"); return true; }
+    if (v < 5 || v > 100) { Log.println("Громкость: /vol 5...100. Громче: вывод GAIN усилителя на 3V3"); return true; }
     playVolume = v;
     prefs.putInt("vol", v);                 // запоминаем: после перезагрузки останется
-    Serial.printf("Громкость ответа: %d%%%s\n", playVolume, v > 100 ? " (выше 100 возможны искажения)" : "");
+    Log.printf("Громкость ответа: %d%%%s\n", playVolume, v > 100 ? " (выше 100 возможны искажения)" : "");
   } else if (line.startsWith("/tone")) {
     toneTest();
   } else if (line.startsWith("/mic")) {
@@ -814,17 +933,17 @@ bool handleCommand(String line) {
   } else if (line.startsWith("/say")) {
     sendTextQuestion("Расскажи историю про борщ");
   } else if (line.startsWith("/fw")) {
-    Serial.printf("Прошивка версии %d, место %s%s. Обновление из Arduino IDE: %s\n", FW_VERSION,
+    Log.printf("Прошивка версии %d, место %s%s. Обновление из Arduino IDE: %s\n", FW_VERSION,
                   esp_ota_get_running_partition()->label, otaTrial ? ", НА ПРОВЕРКЕ" : "",
                   otaLanOn ? "включено" : "выключено (нет OTA_PASSWORD)");
   } else if (line.startsWith("/ota")) {
-    if (!ws.isConnected()) Serial.println("Нет связи с сервером");
+    if (!ws.isConnected()) Log.println("Нет связи с сервером");
     else {
       ws.sendTXT(String("{\"type\":\"ota_check\",\"fw\":") + FW_VERSION + "}");
-      Serial.println("Спросил сервер о новой прошивке");
+      Log.println("Спросил сервер о новой прошивке");
     }
   } else {
-    Serial.println("Команды: /vol N, /tone, /mic, /touch, /say, /fw, /ota");
+    Log.println("Команды: /status, /vol N, /tone, /mic [с], /touch, /sens X, /micshift N, /say, /fw, /ota, /stop, /reboot");
   }
   return true;
 }
@@ -849,7 +968,7 @@ void idleWakeword() {
   afe_fetch_result_t *res;
   while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {
     if (res->wakeup_state == WAKENET_DETECTED) {
-      Serial.println("Услышал «Hi ESP»");
+      Log.println("Услышал «Hi ESP»");
       startDialog();
       return;
     }
@@ -913,7 +1032,7 @@ void loadSettings() {
     putIfChanged("token", DEVICE_TOKEN);
     putIfChanged("otapw", OTA_PASSWORD);
   }
-  Serial.printf("Прошивка версии %d (%s), место %s. Стол %d, настройки %s\n", FW_VERSION, FW_MARK, run->label,
+  Log.printf("Прошивка версии %d (%s), место %s. Стол %d, настройки %s\n", FW_VERSION, FW_MARK, run->label,
                 TABLE_NUMBER, fromServer ? "из памяти платы (прошивка с сервера)" : "из скетча");
 }
 
@@ -929,7 +1048,7 @@ void otaBootCheck() {
              st == ESP_OTA_IMG_PENDING_VERIFY;
   int tried = prefs.getInt("ota_try", 0);          // какую версию ставили (-1 = из Arduino IDE)
   if (otaTrial) {
-    Serial.printf("НОВАЯ ПРОШИВКА на проверке: если за %d мин не выйдет на связь с сервером, вернётся прежняя\n",
+    Log.printf("НОВАЯ ПРОШИВКА на проверке: если за %d мин не выйдет на связь с сервером, вернётся прежняя\n",
                   (int)(OTA_TRIAL_MS / 60000));
     esp_timer_create_args_t a = {};
     a.callback = otaTrialTimeout;
@@ -938,7 +1057,7 @@ void otaBootCheck() {
   } else if (tried != 0) {
     prefs.remove("ota_try");
     if (esp_ota_get_last_invalid_partition() != nullptr) {
-      Serial.printf("ВНИМАНИЕ: новая прошивка%s не прижилась, плата вернулась к версии %d\n",
+      Log.printf("ВНИМАНИЕ: новая прошивка%s не прижилась, плата вернулась к версии %d\n",
                     tried > 0 ? (String(" версии ") + tried).c_str() : "", FW_VERSION);
       if (tried > 0) {
         otaFailedVer = tried;
@@ -953,7 +1072,7 @@ void otaBootCheck() {
 
 // Проверка закончилась неудачей: сразу назад к прежней прошивке
 void otaRollbackNow(const char *why) {
-  Serial.printf("Новая прошивка не работает (%s): возвращаю прежнюю\n", why);
+  Log.printf("Новая прошивка не работает (%s): возвращаю прежнюю\n", why);
   delay(200);
   esp_ota_mark_app_invalid_rollback_and_reboot();
 }
@@ -971,7 +1090,7 @@ void otaConfirmLoop() {
     prefs.remove("ota_try");
     prefs.remove("bad_ver");
     prefs.remove("bad_n");
-    Serial.printf("Новая прошивка версии %d проверена и оставлена\n", FW_VERSION);
+    Log.printf("Новая прошивка версии %d проверена и оставлена\n", FW_VERSION);
     ws.sendTXT(String("{\"type\":\"fw_ok\",\"fw\":") + FW_VERSION + "}");
   }
 }
@@ -979,7 +1098,7 @@ void otaConfirmLoop() {
 // Обновление из Arduino IDE по сети
 void otaLanSetup() {
   if (strlen(OTA_PASSWORD) < 8) {
-    Serial.println("Обновление из Arduino IDE выключено: задайте OTA_PASSWORD (от 8 символов) и прошейте по USB");
+    Log.println("Обновление из Arduino IDE выключено: задайте OTA_PASSWORD (от 8 символов) и прошейте по USB");
     return;
   }
   String host = String("waiter-stol") + TABLE_NUMBER;
@@ -990,17 +1109,17 @@ void otaLanSetup() {
     micStop();
     ws.disconnect();
     prefs.putInt("ota_try", -1);
-    Serial.println("Обновление из Arduino IDE: принимаю прошивку...");
+    Log.println("Обновление из Arduino IDE: принимаю прошивку...");
   });
-  ArduinoOTA.onEnd([]() { Serial.println("Прошивка принята, перезагружаюсь"); });
+  ArduinoOTA.onEnd([]() { Log.println("Прошивка принята, перезагружаюсь"); });
   ArduinoOTA.onError([](ota_error_t e) {
     prefs.remove("ota_try");
-    Serial.printf("Обновление из Arduino IDE не удалось (ошибка %d%s), работаю на прежней\n", (int)e,
+    Log.printf("Обновление из Arduino IDE не удалось (ошибка %d%s), работаю на прежней\n", (int)e,
                   e == OTA_AUTH_ERROR ? ": неверный пароль" : "");
   });
   ArduinoOTA.begin();
   otaLanOn = true;
-  Serial.printf("Обновление из Arduino IDE: порт «%s» (%s), с паролем\n", host.c_str(), WiFi.localIP().toString().c_str());
+  Log.printf("Обновление из Arduino IDE: порт «%s» (%s), с паролем\n", host.c_str(), WiFi.localIP().toString().c_str());
 }
 
 // Сервер прислал {"type":"ota","version":N,"md5":"..."}
@@ -1017,7 +1136,7 @@ void otaOffer(const char *p, size_t len) {
   const char *m = findIn(p, len, "\"md5\"");
   if (v <= FW_VERSION || !m) return;
   if (v == prefs.getInt("bad_ver", 0) && prefs.getInt("bad_n", 0) >= 2) {
-    Serial.printf("Сервер предлагает версию %d, но она уже дважды не прижилась: пропускаю\n", v);
+    Log.printf("Сервер предлагает версию %d, но она уже дважды не прижилась: пропускаю\n", v);
     return;
   }
   m += 5;
@@ -1027,13 +1146,13 @@ void otaOffer(const char *p, size_t len) {
   otaOfferMd5[32] = 0;
   otaOfferVer = v;
   otaRetryAt = 0;
-  Serial.printf("На сервере новая прошивка версии %d (у меня %d): поставлю, когда за столом будет тихо\n", v, FW_VERSION);
+  Log.printf("На сервере новая прошивка версии %d (у меня %d): поставлю, когда за столом будет тихо\n", v, FW_VERSION);
 }
 
 // Скачивает прошивку с сервера и перезагружается в неё. При неудаче остаёмся на текущей.
 void otaFromServer() {
   int ver = otaOfferVer;
-  Serial.printf("Обновление с сервера: версия %d -> %d, скачиваю...\n", FW_VERSION, ver);
+  Log.printf("Обновление с сервера: версия %d -> %d, скачиваю...\n", FW_VERSION, ver);
   micStop();
   ws.disconnect();                       // освобождаем память под второе защищённое соединение
   delay(100);
@@ -1048,13 +1167,13 @@ void otaFromServer() {
   lastPct = -1;
   httpUpdate.onProgress([](int done, int total) {
     int pct = total > 0 ? done * 100 / total : 0;
-    if (pct / 10 != lastPct / 10) Serial.printf("  скачано %d%%\n", pct);
+    if (pct / 10 != lastPct / 10) Log.printf("  скачано %d%%\n", pct);
     lastPct = pct;
   });
   // контрольную сумму сервер отдаёт в заголовке x-MD5: битый файл не запишется
   t_httpUpdate_return r = USE_SSL ? httpUpdate.update(tls, url) : httpUpdate.update(plain, url);
   if (r != HTTP_UPDATE_OK) {
-    Serial.printf("Обновление не удалось: %s. Работаю на прежней, попробую через %d мин\n",
+    Log.printf("Обновление не удалось: %s. Работаю на прежней, попробую через %d мин\n",
                   httpUpdate.getLastErrorString().c_str(), (int)(OTA_RETRY_MS / 60000));
     otaRetryAt = millis() + OTA_RETRY_MS;
     if (otaRetryAt == 0) otaRetryAt = 1;
@@ -1066,7 +1185,7 @@ void otaFromServer() {
   if (next && esp_ota_get_partition_description(next, &d) == ESP_OK)
     prefs.putString((String("srv_") + next->label).c_str(), elfId(&d));
   prefs.putInt("ota_try", ver);
-  Serial.println("Прошивка записана и проверена, перезагружаюсь в новую");
+  Log.println("Прошивка записана и проверена, перезагружаюсь в новую");
   delay(300);
   ESP.restart();
 }
@@ -1085,16 +1204,208 @@ void otaLoop() {
 // Иначе остаёмся на связи, чтобы плату можно было перепрошить по воздуху, не разбирая светильник.
 void serviceMode(const char *why) {
   if (otaTrial) otaRollbackNow(why);
-  Serial.printf("Аварийный режим (%s): жду обновления прошивки по Wi-Fi\n", why);
+  Log.printf("Аварийный режим (%s): жду обновления прошивки по Wi-Fi\n", why);
   if (WiFi.status() != WL_CONNECTED) wifiConnect();
   if (!otaLanOn) otaLanSetup();
+  if (!webOn) webSetup();
   if (!ws.isConnected()) wsConnect();
   for (;;) {
     ws.loop();
+    logPump();
+    statusPump();
+    if (webOn) web.handleClient();
+    if (gRemoteCmdNew) {           // в аварийном режиме звука нет: только состояние и перезагрузка
+      gRemoteCmdNew = false;
+      if (strncmp(gRemoteCmd, "/reboot", 7) == 0) ESP.restart();
+      printStatus();
+    }
     if (otaLanOn) ArduinoOTA.handle();
     if (otaOfferVer > FW_VERSION && (otaRetryAt == 0 || (int32_t)(millis() - otaRetryAt) >= 0)) otaFromServer();
     delay(10);
   }
+}
+
+// ---------- Панель «Платы»: состояние, журнал и команды без USB ----------
+// Основное: плата шлёт на сервер состояние (раз в 5 с) и все строки журнала; сервер показывает их на странице
+// https://сервер/devices и передаёт плате команды с этой страницы (те же, что в Serial Monitor).
+// Запасное: аварийная страница на самой плате http://адрес_платы/ (логин admin, пароль OTA_PASSWORD).
+const uint32_t STATUS_EVERY_MS = 5000;
+
+static void jsonStr(String &out, const char *s) {
+  out += '"';
+  for (; *s; s++) {
+    uint8_t c = (uint8_t)*s;
+    if (c == '"' || c == '\\') { out += '\\'; out += (char)c; }
+    else if (c < 0x20) { char b[8]; sprintf(b, "\\u%04x", c); out += b; }
+    else out += (char)c;
+  }
+  out += '"';
+}
+
+static const char *stateName() {
+  switch (state) {
+    case IDLE: return "ожидание";
+    case WAIT_READY: return "начало разговора";
+    case STREAMING: return "слушает гостя";
+    case WAIT_REPLY: return "ждёт ответ";
+  }
+  return "?";
+}
+
+String statusJson() {
+  String j = "{\"fw\":" + String(FW_VERSION) + ",\"trial\":" + (otaTrial ? "true" : "false");
+  j += ",\"up\":" + String(millis() / 1000);
+  j += ",\"reset\":"; jsonStr(j, gResetWhy);
+  j += ",\"state\":"; jsonStr(j, stateName());
+  j += ",\"convo\":" + String(convoActive ? "true" : "false");
+  j += ",\"rssi\":" + String(WiFi.RSSI());
+  j += ",\"ip\":\"" + WiFi.localIP().toString() + "\"";
+  j += ",\"server\":" + String(ws.isConnected() ? "true" : "false");
+  j += ",\"heap\":" + String(ESP.getFreeHeap()) + ",\"heap_min\":" + String(ESP.getMinFreeHeap());
+  j += ",\"psram\":" + String(ESP.getFreePsram());
+  j += ",\"temp\":" + String(temperatureRead(), 1);
+  j += ",\"vol\":" + String(playVolume) + ",\"mic_shift\":" + String(MIC_SHIFT) + ",\"mics\":" + String(MIC_COUNT);
+  j += ",\"button\":" + String(BUTTON_TYPE) + ",\"sens\":" + String(TOUCH_SENS, 2);
+  if (BUTTON_TYPE == 2) j += ",\"touch_base\":" + String(touchBase) + ",\"touch_now\":" + String(touchRead(BTN_PIN));
+  j += ",\"ota_lan\":" + String(otaLanOn ? "true" : "false") + ",\"web\":" + String(webOn ? "true" : "false");
+  if (otaOfferVer > FW_VERSION) j += ",\"ota_offer\":" + String(otaOfferVer);
+  j += "}";
+  return j;
+}
+
+void printStatus() {
+  Log.printf("Состояние: прошивка %d%s, работает %lu с, запуск: %s, %s\n", FW_VERSION, otaTrial ? " (на проверке)" : "",
+             (unsigned long)(millis() / 1000), gResetWhy, stateName());
+  Log.printf("  Wi-Fi %d дБм, %s, сервер: %s; память: %u (минимум %u), PSRAM %u; %.1f °C\n", WiFi.RSSI(),
+             WiFi.localIP().toString().c_str(), ws.isConnected() ? "есть" : "НЕТ", (unsigned)ESP.getFreeHeap(),
+             (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram(), temperatureRead());
+  Log.printf("  громкость %d%%, MIC_SHIFT %d, микрофонов %d, кнопка типа %d, сенсор x%.2f (без касания %u)\n",
+             playVolume, MIC_SHIFT, MIC_COUNT, BUTTON_TYPE, TOUCH_SENS, (unsigned)touchBase);
+}
+
+// Отправка на сервер новых строк журнала (не чаще 4 раз в секунду, до 20 строк за раз)
+void logPump() {
+  static uint32_t last = 0;
+  if (!ws.isConnected() || Log.sent >= Log.head || millis() - last < 250) return;
+  last = millis();
+  if (Log.head - Log.sent > (uint32_t)LOG_LINES) Log.sent = Log.head - LOG_LINES;   // старые уже затёрты
+  String j = "{\"type\":\"log\",\"from\":" + String(Log.sent) + ",\"lines\":[";
+  static char line[LOG_LINE_LEN];
+  uint32_t i = Log.sent;
+  int n = 0;
+  for (; i < Log.head && n < 20 && j.length() < 3500; i++, n++) {
+    if (!Log.get(i, line)) continue;
+    if (n) j += ',';
+    jsonStr(j, line);
+  }
+  j += "]}";
+  if (ws.sendTXT(j)) Log.sent = i;
+}
+
+void statusPump() {
+  static uint32_t last = 0;
+  if (!ws.isConnected() || millis() - last < STATUS_EVERY_MS) return;
+  last = millis();
+  String j = statusJson();
+  j = "{\"type\":\"status\"," + j.substring(1);
+  ws.sendTXT(j);
+}
+
+// Команда с панели или с аварийной страницы: выполняем в loop, как будто её набрали в Serial Monitor
+void runRemoteCmd() {
+  if (!gRemoteCmdNew) return;
+  String c = gRemoteCmd;
+  gRemoteCmdNew = false;
+  Log.printf("Команда с панели: %s\n", c.c_str());
+  if (!handleCommand(c)) sendTextQuestion(c);   // не команда: вопрос помощнику текстом
+}
+
+// Вызывается внутри длинных тестов (/mic, /touch): связь с сервером, журнал и страница не замирают
+void remotePoll() {
+  ws.loop();
+  logPump();
+  if (webOn) web.handleClient();
+}
+
+static const char WEB_PAGE[] PROGMEM = R"HTML(<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Плата стола</title>
+<style>body{font:15px/1.4 system-ui,sans-serif;margin:0;padding:12px;background:#f6f5f1;color:#1d1d1b}
+@media(prefers-color-scheme:dark){body{background:#151514;color:#efeee9}pre,.c{background:#1f1f1d!important}}
+h1{font-size:18px;margin:0 0 8px}.c{background:#fff;border-radius:10px;padding:10px;margin-bottom:10px}
+pre{background:#fff;border-radius:10px;padding:10px;height:55vh;overflow:auto;white-space:pre-wrap;font-size:12px;margin:0}
+button,input{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #ccc;margin:2px}
+#st{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:4px;font-size:13px}</style></head><body>
+<h1>Плата стола <span id="t"></span> <small>(аварийная страница: основная на сервере, /devices)</small></h1>
+<div class="c" id="st">…</div>
+<div class="c"><button onclick="c('/status')">Состояние</button><button onclick="c('/tone')">Тест динамика</button>
+<button onclick="c('/mic 20')">Тест микрофонов 20 с</button><button onclick="c('/touch')">Тест сенсора</button>
+<button onclick="c('/stop')">Стоп</button><button onclick="if(confirm('Перезагрузить плату?'))c('/reboot')">Перезагрузить</button><br>
+<input id="cmd" placeholder="/vol 70, /sens 1.2, /micshift 15 или вопрос" size="34"><button onclick="c(cmd.value)">Отправить</button></div>
+<pre id="log"></pre>
+<script>
+let from=0;const L=document.getElementById('log');
+const names={fw:'прошивка',up:'работает, с',reset:'запуск',state:'сейчас',rssi:'Wi-Fi, дБм',server:'сервер',heap:'память',
+heap_min:'память мин.',psram:'PSRAM',temp:'°C',vol:'громкость',mic_shift:'MIC_SHIFT',sens:'сенсор x',touch_base:'сенсор ноль',touch_now:'сенсор сейчас'};
+async function c(x){if(!x)return;await fetch('/api/cmd?c='+encodeURIComponent(x));}
+async function tick(){try{
+ const s=await (await fetch('/api/status')).json();let h='';
+ for(const k in names)if(k in s)h+='<div><b>'+names[k]+':</b> '+s[k]+'</div>';document.getElementById('st').innerHTML=h;
+ const r=await (await fetch('/api/log?from='+from)).json();
+ if(r.lines.length){const end=L.scrollTop+L.clientHeight>=L.scrollHeight-20;L.textContent+=r.lines.join('\n')+'\n';from=r.next;if(end)L.scrollTop=L.scrollHeight;}
+}catch(e){}setTimeout(tick,1500);}
+tick();
+</script></body></html>)HTML";
+
+static bool webAuth() {
+  if (web.authenticate("admin", OTA_PASSWORD)) return true;
+  web.requestAuthentication(BASIC_AUTH, "waiter");
+  return false;
+}
+
+void webSetup() {
+  if (strlen(OTA_PASSWORD) < 8) {
+    Log.println("Аварийная страница на плате выключена: нет OTA_PASSWORD");
+    return;
+  }
+  web.on("/", []() { if (webAuth()) web.send_P(200, "text/html; charset=utf-8", WEB_PAGE); });
+  web.on("/api/status", []() { if (webAuth()) web.send(200, "application/json", statusJson()); });
+  web.on("/api/log", []() {
+    if (!webAuth()) return;
+    uint32_t from = web.arg("from").toInt();
+    if (Log.head > (uint32_t)LOG_LINES && from < Log.head - LOG_LINES) from = Log.head - LOG_LINES;
+    String j = "{\"lines\":[";
+    static char line[LOG_LINE_LEN];
+    uint32_t i = from;
+    for (int n = 0; i < Log.head && n < 100; i++, n++) {
+      if (!Log.get(i, line)) continue;
+      if (n) j += ',';
+      jsonStr(j, line);
+    }
+    j += "],\"next\":" + String(i) + "}";
+    web.send(200, "application/json", j);
+  });
+  web.on("/api/cmd", []() {
+    if (!webAuth()) return;
+    String c = web.arg("c");
+    c.trim();
+    if (c == "/stop") gStopReq = true;
+    else if (c.length() && c.length() < sizeof(gRemoteCmd) && !gRemoteCmdNew) {
+      strcpy(gRemoteCmd, c.c_str());
+      gRemoteCmdNew = true;
+    }
+    web.send(200, "text/plain", "ok");
+  });
+  web.begin();
+  webOn = true;
+  Log.printf("Аварийная страница на плате: http://%s/ (логин admin, пароль OTA_PASSWORD)\n", WiFi.localIP().toString().c_str());
+}
+
+// Каждый проход loop
+void panelLoop() {
+  logPump();
+  statusPump();
+  if (webOn) web.handleClient();
+  runRemoteCmd();
 }
 
 // ---------- Arduino ----------
@@ -1114,27 +1425,28 @@ void printResetReason() {
     case ESP_RST_USB:      why = "USB"; break;
     default:               why = "другая"; break;
   }
-  Serial.printf("Причина запуска: %s (код %d)\n", why, (int)r);
+  Log.printf("Причина запуска: %s (код %d)\n", why, (int)r);
+  gResetWhy = why;
 }
 
 bool skipNextBeep = false;
 
 // Подключение к Wi-Fi: ждём, пока не подключимся
 void wifiConnect() {
-  Serial.printf("Подключаюсь к Wi-Fi «%s»", WIFI_SSID);
+  Log.printf("Подключаюсь к Wi-Fi «%s»", WIFI_SSID);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED) {
     delay(300);
-    Serial.print(".");
+    Log.print(".");
     if (millis() - t0 > 30000) {
-      Serial.println("\nНе удаётся подключиться к Wi-Fi: проверьте имя сети, пароль и что сеть 2,4 ГГц.");
+      Log.println("\nНе удаётся подключиться к Wi-Fi: проверьте имя сети, пароль и что сеть 2,4 ГГц.");
       t0 = millis();
     }
   }
-  Serial.print("\nWi-Fi подключён: ");
-  Serial.println(WiFi.localIP());
+  Log.print("\nWi-Fi подключён: ");
+  Log.println(WiFi.localIP());
 }
 
 void wsConnect() {
@@ -1149,6 +1461,7 @@ void wsConnect() {
 
 void setup() {
   Serial.begin(115200);
+  Log.begin();
   delay(500);
   printResetReason();
   prefs.begin("waiter", false);
@@ -1156,28 +1469,32 @@ void setup() {
   loadSettings();
   btnSetup();
   playVolume = prefs.getInt("vol", playVolume);
+  TOUCH_SENS = prefs.getFloat("sens", TOUCH_SENS);     // меняются с панели: /sens, /micshift
+  MIC_SHIFT = prefs.getInt("mshift", MIC_SHIFT);
   if (playVolume > 100) playVolume = 100;   // выше 100% звук обрезается и усилитель берёт лишний ток (была перезагрузка)
-  Serial.printf("Громкость ответа: %d%% (сменить: /vol N)\n", playVolume);
+  Log.printf("Громкость ответа: %d%% (сменить: /vol N)\n", playVolume);
 
   rxBuf = (uint8_t *)ps_malloc(RX_BUF_BYTES);
   if (!rxBuf) {
-    Serial.println("Нет PSRAM: выберите PSRAM = OPI PSRAM в меню Tools");
+    Log.println("Нет PSRAM: выберите PSRAM = OPI PSRAM в меню Tools");
     serviceMode("нет PSRAM");
   }
   if (!setupAfe()) {
-    Serial.println("Обработка звука не запустилась, проверьте настройки платы (см. начало файла)");
+    Log.println("Обработка звука не запустилась, проверьте настройки платы (см. начало файла)");
     serviceMode("не запустилась обработка звука");
   }
 
   wifiConnect();
   otaLanSetup();
+  webSetup();
   wsConnect();
-  Serial.println("Готово. Нажмите кнопку или напишите вопрос в Serial Monitor.");
+  Log.println("Готово. Нажмите кнопку или напишите вопрос в Serial Monitor.");
 }
 
 void loop() {
   ws.loop();
   handleSerial();
+  panelLoop();
   otaLoop();
 
   if (gPlayReady) {
@@ -1188,7 +1505,7 @@ void loop() {
     stateSince = millis();   // время проигрывания не считаем ожиданием ответа: иначе длинный ответ = «не пришёл вовремя»
     if (r == PLAY_BUTTON || r == PLAY_VOICE) {
       if (inReply) {
-        Serial.println(r == PLAY_VOICE ? "Гость перебил голосом, слушаю" : "Ответ прерван кнопкой, слушаю");
+        Log.println(r == PLAY_VOICE ? "Гость перебил голосом, слушаю" : "Ответ прерван кнопкой, слушаю");
         if (r == PLAY_BUTTON) waitRelease();
         ws.sendTXT("{\"type\":\"cancel\"}");
         uint32_t t = millis();
@@ -1222,7 +1539,7 @@ void loop() {
       if (gReady && !gPlayReady) {
         setState(STREAMING);
       } else if (gError || gDone || millis() - stateSince > READY_TIMEOUT_MS) {
-        Serial.println("Сервер не ответил на начало разговора");
+        Log.println("Сервер не ответил на начало разговора");
         beep(300, 250);
         convoActive = false;
         setState(IDLE);
@@ -1247,15 +1564,15 @@ void loop() {
       } else if (convoActive && gTurnEnd) {
         if (gNextListen) sendFollowup();
         else {
-          Serial.println("Разговор завершён, жду нажатия кнопки");
+          Log.println("Разговор завершён, жду нажатия кнопки");
           convoActive = false;
           setState(IDLE);
         }
       } else if (!convoActive && gDone) {
-        Serial.println("Ответ получен");
+        Log.println("Ответ получен");
         setState(IDLE);
       } else if (millis() - stateSince > REPLY_TIMEOUT_MS) {
-        Serial.println("Ответ не пришёл вовремя");
+        Log.println("Ответ не пришёл вовремя");
         beep(300, 250);
         convoActive = false;
         setState(IDLE);
