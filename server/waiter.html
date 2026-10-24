@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Официант: заявки и столы</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
+    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e; --new: #fff4e0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
+      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d; --new: #2e2819;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 14px 16px; display: flex; align-items: center; justify-content: space-between;
+           border-bottom: 1px solid var(--line); font-weight: 600; position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); display: inline-block; }
+  .dot.on { background: var(--accent); }
+  main { padding: 16px; max-width: 640px; margin: 0 auto; display: grid; gap: 16px; }
+  h2 { font-size: 15px; margin: 0 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
+           color: var(--text); padding: 10px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border: 0; font-weight: 600; }
+  #sound { display: none; width: 100%; }
+  #requests { display: grid; gap: 10px; }
+  .req { display: grid; gap: 6px; }
+  .req.fresh { background: var(--new); }
+  .req-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .req-table { font-size: 20px; font-weight: 700; }
+  .req-kind { font-weight: 600; }
+  .req-kind.call_waiter, .req-kind.bill { color: var(--warn); }
+  .req-text { white-space: pre-wrap; }
+  .req-text.alert { color: var(--bad); font-weight: 600; }
+  .req-guest, .muted { color: var(--muted); font-size: 14px; }
+  .empty { color: var(--muted); text-align: center; padding: 18px; }
+  #tables { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 10px; }
+  .tbl { display: grid; gap: 6px; justify-items: center; padding: 10px 6px; text-align: center; }
+  .tbl b { font-size: 22px; }
+  .tbl .st { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 4px; }
+  .tbl button { padding: 8px 8px; font-size: 13px; width: 100%; }
+  .tbl button.confirm { background: var(--warn); color: #fff; border: 0; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  input[type=number] { width: 4.5em; font: inherit; padding: 8px; border-radius: 8px; border: 1px solid var(--line);
+                       background: var(--bg); color: var(--text); }
+  #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 608px; margin: 0 auto; padding: 12px 14px;
+           border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 3; }
+</style>
+</head>
+<body>
+<header>Официант <span><span id="count" class="muted"></span> <span id="conn" class="dot" title="связь с сервером"></span></span></header>
+<main>
+  <div id="keybox" class="card row" style="display:none">
+    <span id="keymsg" style="flex-basis:100%;color:var(--bad)">Нужен пароль</span>
+    <input id="keyinput" type="password" placeholder="Пароль" autocomplete="current-password" style="flex:1;min-width:0;font:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
+    <button id="keysave" type="button">Войти</button>
+  </div>
+  <button id="sound" class="primary">Включить звук заявок</button>
+
+  <section>
+    <h2>Заявки гостей</h2>
+    <div id="requests"><div class="empty">Новых заявок нет</div></div>
+  </section>
+
+  <section>
+    <h2>Столы</h2>
+    <div class="card row muted" style="margin-bottom:10px">
+      <span style="flex:1">«Посадить гостей»: память стола очищается, устройство здоровается и рассказывает о себе.</span>
+      <label>Столов <input id="ntables" type="number" min="1" max="60" value="10"></label>
+    </div>
+    <div id="tables"></div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const KIND = { call_waiter: "Вызов официанта", bill: "Счёт", order: "Заказ", service: "Просьба" };
+let ws = null;
+let online = new Set();
+let requests = [];
+let audioCtx = null, soundOn = false;
+
+function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function load(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
+function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+function toast(t) {
+  const el = $("toast"); el.textContent = t; el.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => el.style.display = "none", 4500);
+}
+
+// ---------- звук и вибрация новой заявки ----------
+function ding() {
+  if (navigator.vibrate) { try { navigator.vibrate([200, 100, 200]); } catch (e) {} }
+  if (!soundOn || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  [880, 1320].forEach((f, i) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = f; o.connect(g); g.connect(audioCtx.destination);
+    g.gain.setValueAtTime(0.0001, t + i * 0.18);
+    g.gain.exponentialRampToValueAtTime(0.3, t + i * 0.18 + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + i * 0.18 + 0.16);
+    o.start(t + i * 0.18); o.stop(t + i * 0.18 + 0.17);
+  });
+}
+function enableSound() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    audioCtx.resume(); soundOn = true; $("sound").style.display = "none";
+  } catch (e) {}
+}
+$("sound").style.display = "block";
+$("sound").addEventListener("click", () => { enableSound(); ding(); });
+document.addEventListener("click", enableSound, { once: true });
+
+// ---------- заявки ----------
+function renderRequests() {
+  const box = $("requests");
+  box.innerHTML = "";
+  const n = requests.length, m10 = n % 10, m100 = n % 100;
+  const word = (m10 === 1 && m100 !== 11) ? "заявка" : (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) ? "заявки" : "заявок";
+  $("count").textContent = n ? n + " " + word : "";
+  if (!requests.length) { box.innerHTML = '<div class="empty">Новых заявок нет</div>'; return; }
+  requests.slice().reverse().forEach((r) => {
+    const c = document.createElement("div");
+    c.className = "card req" + (r.fresh ? " fresh" : "");
+    const top = document.createElement("div"); top.className = "req-top";
+    const tb = document.createElement("span"); tb.className = "req-table"; tb.textContent = "Стол " + r.table;
+    const tm = document.createElement("span"); tm.className = "muted"; tm.textContent = r.time;
+    top.append(tb, tm);
+    const kind = document.createElement("div"); kind.className = "req-kind " + r.kind; kind.textContent = KIND[r.kind] || r.kind;
+    const txt = document.createElement("div"); txt.className = "req-text" + (/ВНИМАНИЕ/.test(r.text) ? " alert" : "");
+    txt.textContent = r.text.replace(/^заказ:\s*/, "");
+    const g = document.createElement("div"); g.className = "req-guest"; g.textContent = r.guest ? "Гость сказал: «" + r.guest + "»" : "";
+    const b = document.createElement("button"); b.className = "primary"; b.textContent = "Выполнено";
+    b.addEventListener("click", () => send({ type: "request_done", id: r.id }));
+    c.append(top, kind, txt);
+    if (r.guest) c.append(g);
+    c.append(b);
+    box.append(c);
+  });
+}
+
+// ---------- столы ----------
+function renderTables() {
+  const n = Math.max(1, Math.min(60, parseInt($("ntables").value, 10) || 10));
+  const box = $("tables");
+  box.innerHTML = "";
+  for (let i = 1; i <= n; i++) {
+    const c = document.createElement("div"); c.className = "card tbl";
+    const b = document.createElement("b"); b.textContent = i;
+    const st = document.createElement("span"); st.className = "st";
+    const d = document.createElement("span"); d.className = "dot" + (online.has(String(i)) ? " on" : "");
+    st.append(d, document.createTextNode(online.has(String(i)) ? "устройство" : "нет связи"));
+    const btn = document.createElement("button"); btn.textContent = "Посадить гостей";
+    btn.addEventListener("click", () => {
+      if (!btn.classList.contains("confirm")) {          // второе нажатие = подтверждение
+        btn.classList.add("confirm"); btn.textContent = "Точно? Нажмите ещё";
+        setTimeout(() => { btn.classList.remove("confirm"); btn.textContent = "Посадить гостей"; }, 3000);
+        return;
+      }
+      btn.classList.remove("confirm"); btn.textContent = "Посадить гостей";
+      send({ type: "seat", table: i });
+    });
+    c.append(b, st, btn);
+    box.append(c);
+  }
+}
+$("ntables").value = load("ntables", "10");
+$("ntables").addEventListener("change", () => { store("ntables", $("ntables").value); renderTables(); });
+
+
+// ---------- пароль ----------
+// Ссылку вида  https://сервер/?key=ПАРОЛЬ  достаточно открыть один раз: пароль запомнится, а из адреса исчезнет.
+function initKey(name) {
+  try {
+    const u = new URL(location.href);
+    const k = u.searchParams.get("key");
+    if (k) {
+      store(name, k);
+      u.searchParams.delete("key");
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+    }
+  } catch (e) {}
+  return load(name, "");
+}
+function wsUrl(key) {
+  const proto = location.protocol === "https:" ? "wss://" : "ws://";
+  return proto + location.host + "/" + (key ? "?token=" + encodeURIComponent(key) : "");
+}
+function askKey(msg) {
+  $("keybox").style.display = "flex";
+  $("keymsg").textContent = msg || "Нужен пароль";
+}
+
+let KEY = initKey("wkey");
+
+// ---------- связь ----------
+function connect() {
+  ws = new WebSocket(wsUrl(KEY));
+  ws.onopen = () => { $("conn").classList.add("on"); send({ type: "hello", role: "waiter" }); };
+  ws.onclose = (e) => {
+    $("conn").classList.remove("on");
+    if (e.code === 4001) { askKey(KEY ? "Пароль не подошёл" : "Нужен пароль официанта"); return; }
+    setTimeout(connect, 2000);
+  };
+  ws.onmessage = (e) => {
+    if (typeof e.data !== "string") return;
+    let m; try { m = JSON.parse(e.data); } catch (err) { return; }
+    if (m.type === "waiter_init") {
+      requests = m.requests || []; online = new Set((m.tables || []).map(String));
+      renderRequests(); renderTables();
+    } else if (m.type === "request") {
+      requests.push(Object.assign({ fresh: true }, m));
+      renderRequests(); ding();
+      setTimeout(() => { const r = requests.find((x) => x.id === m.id); if (r) { r.fresh = false; renderRequests(); } }, 30000);
+    } else if (m.type === "request_done") {
+      requests = requests.filter((r) => r.id !== m.id); renderRequests();
+    } else if (m.type === "devices") {
+      online = new Set((m.tables || []).map(String)); renderTables();
+    } else if (m.type === "error" && m.where === "auth") {
+      askKey(/неверный/.test(m.message) ? "Пароль не подошёл" : "Это пароль устройства, нужен пароль официанта");
+    } else if (m.type === "seat_done") {
+      toast("Стол " + m.table + ": гости посажены, память очищена. " +
+            (m.announced ? "Устройство поздоровалось." : "Приветствия не было: " + m.reason + "."));
+    }
+  };
+}
+renderRequests(); renderTables(); $("keysave").addEventListener("click", () => {
+  KEY = $("keyinput").value.trim();
+  store("wkey", KEY);
+  $("keybox").style.display = "none";
+  try { if (ws) { ws.onclose = null; ws.close(); } } catch (e) {}
+  connect();
+});
+connect();
+</script>
+</body>
+</html>

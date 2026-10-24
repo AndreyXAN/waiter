@@ -1,0 +1,11 @@
+[Unit]
+Description=Pomoshnik oficianta: check GitHub for updates every minute
+
+[Timer]
+OnActiveSec=1min
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

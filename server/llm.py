@@ -1,0 +1,208 @@
+"""
+Языковая модель (YandexGPT через Yandex AI Studio) в роли «переводчика» и «редактора».
+Факты она не поставляет: все цены, составы и аллергены по-прежнему берутся из таблицы меню.
+
+Две задачи:
+  1. rewrite():  непонятную фразу гостя («сколько с меня», «дайте две пасты») переписать
+                 в простой вопрос с точными названиями блюд. Дальше этот вопрос обрабатывают
+                 обычные правила, то есть ответ всё равно собирается из базы.
+  2. rephrase(): (необязательно) сделать готовый ответ естественнее для речи. Результат проверяется:
+                 любые числа и названия блюд должны совпадать с исходным ответом, иначе остаётся шаблон.
+
+Настройки (переменные окружения):
+    LLM=1               включить языковую модель (по умолчанию выключена)
+    YC_FOLDER_ID        идентификатор каталога Yandex Cloud (виден в консоли рядом с названием каталога)
+    LLM_MODEL           модель, по умолчанию yandexgpt-lite/latest (дешевле); для качества: yandexgpt/latest
+    LLM_UNDERSTAND=1    переписывать непонятные фразы (по умолчанию включено)
+    LLM_REPHRASE=0      оформлять ответы (по умолчанию выключено: +1 секунда к ответу)
+Сервисному аккаунту нужна роль ai.languageModels.user.
+"""
+
+import asyncio
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+
+ENDPOINT = "https://ai.api.cloud.yandex.net/v1/chat/completions"
+TIMEOUT_S = 8
+# самый длинный ответ модели, который озвучиваем (символов). ~160 символов = 8-10 секунд речи.
+# Длиннее: остаётся короткий шаблон из меню. Меняется строкой REPLY_MAX_CHARS=... в /etc/waiter/env
+REPLY_MAX_CHARS = int(os.environ.get("REPLY_MAX_CHARS", "160"))
+
+REWRITE_SYSTEM = """Ты помощник гостя в ресторане. Твоя единственная задача: переписать реплику гостя в ОДНУ короткую простую фразу, которую поймёт программа поиска по меню.
+Используй точные названия блюд из списка. Допустимые виды фраз:
+- «Что входит в <блюдо>?», «Сколько стоит <блюдо>?», «Сколько грамм в <блюдо>?», «Как готовится <блюдо>?», «Расскажи историю про <блюдо>»
+- «Есть ли в <блюдо> <продукт>?»
+- «Посоветуйте <раздел>», «Что есть из <раздел>?», «Что у вас самое популярное?», «Посоветуйте что-нибудь вегетарианское», «Что у вас самое острое?»
+- «Есть ли у вас <блюдо>?»
+- «Позовите официанта», «Можно счёт?»
+- «Принесите <блюдо>», «Хотим два <блюдо> и один <блюдо>», «Принесите воды», «Поменяйте приборы»
+Если реплика не про меню, заказ или обслуживание, ответь одним словом: НЕТ.
+Если гость ссылается на прошлый разговор («а второе?», «а то, что вы советовали?», «как тот суп»), подставь точное название блюда из разговора.
+«Позовите официанта» пиши, только если гость сам просит позвать официанта или человека. Просьбу повторить, «да», «можешь», шутки и всё непонятное переписывай как НЕТ.
+Ничего не придумывай и не отвечай гостю. Выводи только переписанную фразу.
+
+Примеры:
+«а что-нибудь горячее на первое» -> Что есть из супов?
+«сколько с меня» -> Можно счёт?
+«дайте две пасты» -> Хотим два Паста карбонара
+«у вас там мясо без костей бывает» -> Посоветуйте мясное
+«какая завтра погода» -> НЕТ
+«да можешь» -> НЕТ
+«повтори что ты сказала» -> НЕТ
+(в разговоре советовали Чизкейк Нью-Йорк и Тирамису) «а второй из них сколько?» -> Сколько стоит Тирамису?"""
+
+REPHRASE_SYSTEM = """Ты голосовой помощник в ресторане. Перескажи ответ естественно и дружелюбно по-русски, в одном-двух коротких предложениях, для озвучки: без списков, без символов, без смайликов.
+Используй ТОЛЬКО факты из блока ФАКТЫ. Не добавляй от себя блюда, цены, ингредиенты, советы и обещания. Все числа и названия блюд сохрани как есть. Если в фактах чего-то нет, не упоминай это."""
+
+
+WAITER_SYSTEM = """Ты опытный, доброжелательный официант хорошего ресторана. Гость задал вопрос, ниже ГОТОВЫЙ ОТВЕТ и КАРТОЧКИ БЛЮД из меню ресторана.
+Перескажи ответ так, как сказал бы живой официант у стола: тепло, с удовольствием, немного «вкусно», но без пафоса и сюсюканья.
+Правила:
+- Говори от лица ресторана: «у нас», «мы готовим», «наш шеф». Обращайся на «вы».
+- 1-2 коротких предложения, всего не больше 25 слов: гость слушает ответ за столом, длинный рассказ его утомит. Без списков, кавычек, скобок, смайликов и восклицательных знаков подряд.
+- Если блюд несколько, назови только названия и цены, без способа приготовления и истории. Подробности гость спросит сам.
+- Факты о блюде (состав, цена, вес, способ приготовления, история) бери ТОЛЬКО из карточек. Не добавляй ингредиенты, соусы, гарниры, цены и блюда, которых там нет.
+- Если блюдо одно, можно одну живую деталь: чем блюдо хорошо, каким получается на вкус, когда его приятно взять, с чем из ЭТИХ ЖЕ карточек сочетается. Можно один общеизвестный факт о происхождении такого блюда, если уверен в нём.
+- Цены и вес назови точно, как в ответе. Если в ГОТОВОМ ОТВЕТЕ перечислен состав, назови все ингредиенты.
+- Не говори об аллергенах, о том, чего в блюде нет, не обещай скидок и сроков.
+- Можно закончить коротким вопросом («Принести вам?»), но не каждый раз.
+Выведи только текст ответа."""
+
+WAITER_BANNED = ("аллерг", "без глютен", "не содерж", "скидк", "бесплатн", "минут", "гарантир")
+
+
+class YandexLLM:
+    def __init__(self, api_key, folder_id, model="yandexgpt-lite/latest"):
+        self.api_key = api_key
+        self.folder_id = folder_id
+        self.model = model
+
+    # ---- низкоуровневый вызов ----
+    def _call_sync(self, system, user, max_tokens, temperature):
+        body = json.dumps({
+            "model": f"gpt://{self.folder_id}/{self.model}",
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }).encode("utf-8")
+        req = urllib.request.Request(ENDPOINT, data=body, method="POST", headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Api-Key {self.api_key}",
+            "OpenAI-Project": self.folder_id,
+            "x-data-logging-enabled": "false",
+        })
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return data["choices"][0]["message"]["content"].strip()
+
+    async def complete(self, system, user, max_tokens=120, temperature=0.1, log=print):
+        """Возвращает текст или None при любой ошибке (тогда сервер продолжает без модели)."""
+        try:
+            return await asyncio.to_thread(self._call_sync, system, user, max_tokens, temperature)
+        except urllib.error.HTTPError as err:
+            detail = ""
+            try:
+                detail = err.read().decode("utf-8", "replace")[:300]
+            except Exception:
+                pass
+            hint = ""
+            if err.code in (401, 403):
+                hint = " (проверьте ключ и роль ai.languageModels.user у сервисного аккаунта)"
+            elif err.code == 404 or err.code == 400:
+                hint = f" (проверьте YC_FOLDER_ID и LLM_MODEL, сейчас {self.model})"
+            log(f"ОШИБКА языковой модели: HTTP {err.code}{hint} {detail}")
+        except Exception as err:
+            log(f"ОШИБКА языковой модели: {err}")
+        return None
+
+    # ---- задачи ----
+    async def rewrite(self, utterance, dishes, categories, last_dish_name="", log=print, history=None):
+        menu = "Блюда: " + "; ".join(d.name for d in dishes) + "\nРазделы: " + ", ".join(categories)
+        ctx = ""
+        if history:
+            lines = []
+            for h in history:
+                lines.append(f"Гость: {h['guest']}")
+                lines.append(f"Помощник: {h['reply'][:160]}")
+            ctx += "\n\nРазговор за этим столом до сих пор (используй, чтобы понять, о чём речь):\n" + "\n".join(lines)
+        if last_dish_name:
+            ctx += f"\nПоследнее обсуждаемое блюдо: {last_dish_name}"
+        out = await self.complete(REWRITE_SYSTEM, f"{menu}{ctx}\n\nРеплика гостя: {utterance}", 60, 0.0, log)
+        if not out:
+            return None
+        out = out.strip().strip("«»\"'").split("\n")[0].strip()
+        if not out or out.upper().startswith("НЕТ") or len(out) > 140:
+            return None
+        return out
+
+    async def rephrase(self, question, facts, dish_names, log=print):
+        out = await self.complete(REPHRASE_SYSTEM, f"Вопрос гостя: {question}\nФАКТЫ: {facts}", 160, 0.3, log)
+        if out and check_rephrase(facts, out, dish_names):
+            return out
+        if out:
+            log(f"   оформление отклонено проверкой, оставляю шаблон: {out!r}")
+        return None
+
+
+    async def waiter(self, question, answer, cards, dish_names, log=print, must=()):
+        """Ответ «как официант». cards: текст карточек блюд из меню. None, если проверка не прошла."""
+        user = f"Вопрос гостя: {question}\nГОТОВЫЙ ОТВЕТ: {answer}\nКАРТОЧКИ БЛЮД:\n{cards}"
+        out = await self.complete(WAITER_SYSTEM, user, 120, 0.6, log)
+        if not out:
+            return None
+        out = " ".join(out.replace("«", "").replace("»", "").split())
+        why = check_waiter(answer, cards, out, dish_names, must)
+        if why:
+            log(f"   ответ официанта отклонён ({why}), оставляю шаблон: {out!r}")
+            return None
+        return out
+
+
+def check_waiter(answer, cards, out, dish_names, must=()):
+    """Пустая строка, если текст модели можно озвучить; иначе причина отказа."""
+    if len(out) > spoken_limit(answer):
+        return "слишком длинно"
+    low = out.lower().replace("ё", "е")
+    if any(b in low for b in WAITER_BANNED):
+        return "запрещённая тема"
+    need, allowed, got = set(_numbers(answer)), set(_numbers(answer + " " + cards)), set(_numbers(out))
+    if not need <= got:
+        return "потеряна цена или вес"
+    if not got <= allowed:
+        return "лишние числа"
+    src = (answer + " " + cards).lower().replace("ё", "е")
+    for name in dish_names:
+        n = name.lower().replace("ё", "е")
+        if n in low and n not in src:
+            return "чужое блюдо"
+    for item in must:   # состав: каждый ингредиент должен прозвучать (по началу первого слова)
+        stem = item.lower().replace("ё", "е").split()[0][:4]
+        if stem not in low:
+            return f"пропущен ингредиент {item}"
+    return ""
+
+
+def spoken_limit(answer):
+    """Предел длины ответа модели. Если сам шаблон длинный (например, весь состав блюда), даём чуть больше него."""
+    return max(REPLY_MAX_CHARS, len(answer) + 40)
+
+
+def _numbers(text):
+    return sorted(re.findall(r"\d+", text))
+
+
+def check_rephrase(facts, out, dish_names):
+    """Принимаем текст модели, только если в нём те же числа и нет «чужих» блюд."""
+    if not out or len(out) > spoken_limit(facts) or "\n" in out.strip():
+        return False
+    if _numbers(facts) != _numbers(out):
+        return False
+    low_out, low_facts = out.lower().replace("ё", "е"), facts.lower().replace("ё", "е")
+    for name in dish_names:
+        n = name.lower().replace("ё", "е")
+        if n in low_out and n not in low_facts:
+            return False
+    return True

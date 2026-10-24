@@ -1,0 +1,493 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Помощник: тест с телефона</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
+    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e;
+    --guest: #eef2f0; --bot: #fff4e0;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
+      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d;
+      --guest: #252a28; --bot: #2e2819;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 14px 16px; display: flex; align-items: center; justify-content: space-between;
+           border-bottom: 1px solid var(--line); font-weight: 600; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--bad); display: inline-block; }
+  .dot.on { background: var(--accent); }
+  main { padding: 16px; max-width: 560px; margin: 0 auto; display: grid; gap: 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  label { color: var(--muted); font-size: 14px; }
+  input[type=number] { width: 4.5em; }
+  input[type=text], input[type=number] { font: inherit; padding: 10px; border-radius: 8px;
+         border: 1px solid var(--line); background: var(--bg); color: var(--text); }
+  #q { flex: 1; min-width: 0; }
+  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
+           color: var(--text); padding: 10px 14px; cursor: pointer; }
+  #talk { width: 100%; padding: 22px 14px; font-size: 20px; font-weight: 600; border: 0;
+          background: var(--accent); color: var(--accent-text); border-radius: 14px; }
+  #talk[disabled] { opacity: .55; }
+  #talk.listening { outline: 4px solid var(--warn); }
+  #status { min-height: 1.4em; color: var(--muted); text-align: center; }
+  #notice { display: none; color: var(--warn); font-size: 14px; }
+  #chips { display: flex; flex-wrap: wrap; gap: 8px; }
+  #chips button { padding: 6px 10px; font-size: 14px; border-radius: 999px; }
+  #log { display: grid; gap: 8px; }
+  .msg { padding: 10px 12px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; }
+  .msg small { display: block; color: var(--muted); margin-bottom: 2px; }
+  .guest { background: var(--guest); }
+  .bot { background: var(--bot); }
+  .action { border: 1px dashed var(--accent); border-radius: 10px; padding: 6px 10px; font-size: 14px; }
+  .err { color: var(--bad); }
+  .meta { color: var(--muted); font-size: 12px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<header>Помощник официанта: тест <span id="conn" class="dot" title="связь с сервером"></span></header>
+<main>
+  <div id="keybox" class="card row" style="display:none">
+    <span id="keymsg" style="flex-basis:100%;color:var(--bad)">Нужен пароль</span>
+    <input id="keyinput" type="password" placeholder="Пароль" autocomplete="current-password" style="flex:1;min-width:0;font:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
+    <button id="keysave" type="button">Войти</button>
+  </div>
+  <div class="card row">
+    <label>Стол <input id="table" type="number" min="1" value="5"></label>
+    <label><input id="greet" type="checkbox" checked> приветствие</label>
+    <label><input id="convo" type="checkbox" checked> разговор (слушать после ответа)</label>
+  </div>
+  <div class="card row">
+    <span id="memory" class="meta" style="flex:1">Память стола: пусто</span>
+    <button id="histbtn" type="button">История</button>
+    <button id="newguests" type="button">Посадить гостей</button>
+  </div>
+
+  <button id="talk">Нажмите и задайте вопрос</button>
+  <div id="status">Подключаюсь к серверу...</div>
+  <div id="notice"></div>
+
+  <form id="textform" class="card row">
+    <input id="q" type="text" placeholder="Или напишите вопрос" autocomplete="off">
+    <button type="submit">Отправить</button>
+  </form>
+
+  <div id="chips"></div>
+  <div id="log"></div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+
+const SAMPLES = ["Из чего тар-тар?", "Сколько стоит рибай?", "Какое вино к тар-тару?",
+  "У меня аллергия на орехи, что нельзя?", "Посоветуйте что-нибудь вегетарианское", "Что у вас из роллов?",
+  "Позовите официанта", "Принесите две карбонары", "Можно счёт?", "Расскажи про том ям"];
+
+let ws = null;
+let state = "idle";            // idle | waitready | listening | waitreply
+let micStream = null, capCtx = null, capNode = null, capSrc = null, capGain = null;
+let playCtx = null, playChain = Promise.resolve();
+let rxChunks = [], rxRate = 16000;
+let replyGot = false, listenTimer = null, dialogTimer = null;
+let acc = [], rsPos = 0;
+let convoMode = false;
+let gen = 0;             // номер «поколения» диалога: после остановки кнопкой старые события игнорируются
+let curSrc = null;       // что сейчас играет
+const TALK_LABEL = "Нажмите и задайте вопрос";
+
+function setStatus(t) { $("status").textContent = t; }
+function setConn(on) { $("conn").classList.toggle("on", on); }
+function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+function load(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
+
+// ---------- сообщения на экране ----------
+function addMsg(cls, who, text) {
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  const s = document.createElement("small"); s.textContent = who;
+  d.appendChild(s); d.appendChild(document.createTextNode(text));
+  $("log").prepend(d);
+  return d;
+}
+function addLine(cls, text) {
+  const d = document.createElement("div");
+  d.className = cls; d.textContent = text; $("log").prepend(d);
+}
+
+
+// ---------- пароль ----------
+// Ссылку вида  https://сервер/?key=ПАРОЛЬ  достаточно открыть один раз: пароль запомнится, а из адреса исчезнет.
+function initKey(name) {
+  try {
+    const u = new URL(location.href);
+    const k = u.searchParams.get("key");
+    if (k) {
+      store(name, k);
+      u.searchParams.delete("key");
+      history.replaceState(null, "", u.pathname + u.search + u.hash);
+    }
+  } catch (e) {}
+  return load(name, "");
+}
+function wsUrl(key) {
+  const proto = location.protocol === "https:" ? "wss://" : "ws://";
+  return proto + location.host + "/" + (key ? "?token=" + encodeURIComponent(key) : "");
+}
+function askKey(msg) {
+  $("keybox").style.display = "flex";
+  $("keymsg").textContent = msg || "Нужен пароль";
+}
+
+let KEY = initKey("key");
+
+// ---------- связь ----------
+function connect() {
+  ws = new WebSocket(wsUrl(KEY));
+  ws.binaryType = "arraybuffer";
+  ws.onopen = () => {
+    setConn(true);
+    send({ type: "hello", role: "device", table: parseInt($("table").value, 10) || 0 });
+    if (state === "idle") setStatus("Готово. Нажмите кнопку или выберите вопрос.");
+  };
+  ws.onclose = (e) => {
+    setConn(false);
+    if (e.code === 4001) { askKey(KEY ? "Пароль не подошёл" : "Нужен пароль"); setStatus("Введите пароль"); return; }
+    setStatus("Нет связи с сервером, переподключаюсь..."); setTimeout(connect, 2000);
+  };
+  ws.onmessage = onMessage;
+}
+
+function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+
+function onMessage(e) {
+  if (e.data instanceof ArrayBuffer) { rxChunks.push(e.data); return; }
+  let m; try { m = JSON.parse(e.data); } catch (err) { return; }
+  switch (m.type) {
+    case "ready":
+      if (state === "waitready") playChain.then(startCapture);
+      break;
+    case "partial":
+      if (state === "listening") setStatus("… " + m.text);
+      break;
+    case "final":
+      setStatus("Распознано: " + m.text);
+      stopCapture(true);
+      if (state === "listening") state = "waitreply";
+      break;
+    case "reply": onReply(m); break;
+    case "audio_start": rxChunks = []; rxRate = m.rate || 16000; break;
+    case "audio_end": onAudioEnd(); break;
+    case "say":
+      addMsg("bot", "Помощник", m.text);
+      break;
+    case "silence":
+      stopCapture(true);
+      if (state === "listening") state = "waitreply";
+      setStatus("Тишина...");
+      break;
+    case "turn_end": {
+      if (!convoMode) break;
+      const g = gen;
+      playChain.then(() => {
+        if (g !== gen) return;                 // разговор уже остановили кнопкой
+        if (m.next === "listen" && convoMode) followUp();
+        else finishDialog();
+      });
+      break;
+    }
+    case "announce":
+      $("log").innerHTML = "";
+      addMsg("bot", "Помощник: приветствие новых гостей", m.text);
+      setStatus("Новые гости: помощник здоровается");
+      break;
+    case "announce_end":
+      if (state === "idle") playChain.then(() => { if (state === "idle") setStatus("Готово. Нажмите кнопку или выберите вопрос."); });
+      break;
+    case "seat_done":
+      $("memory").textContent = "Память стола " + m.table + ": очищена (гости посажены)";
+      if (!m.announced) addLine("meta", "Приветствия не было: " + m.reason);
+      break;
+    case "new_guests_done":
+      $("memory").textContent = "Память стола " + m.table + ": очищена (гости посажены)";
+      break;
+    case "history":
+      addLine("meta", "История стола " + m.table + " (" + m.items.length + "):\n" +
+        m.items.map((h) => h.time + "  Гость: " + h.guest + "\n          Помощник: " + h.reply).join("\n"));
+      break;
+    case "error":
+      if (m.where === "auth" && /неверный/.test(m.message)) { askKey("Пароль не подошёл"); break; }
+      addLine("err", "Ошибка сервера [" + (m.where || "?") + "]: " + m.message);
+      stopCapture();
+      if (m.where !== "tts") finishDialog();
+      break;
+  }
+}
+
+function onReply(m) {
+  replyGot = true;
+  stopCapture(true);
+  if (state !== "idle") state = "waitreply";
+  if (m.heard) addMsg("guest", "Гость (стол " + $("table").value + ")", m.heard);
+  const bot = addMsg("bot", "Помощник  [" + m.intent + "]", m.text);
+  (m.actions || []).forEach((a) => {
+    if (a.type === "suggest_waiter") return;
+    const t = document.createElement("div");
+    t.className = "action";
+    t.textContent = "Заявка официанту, стол " + a.table + ": " + a.type + (a.text ? " — " + a.text : "");
+    bot.appendChild(t);
+  });
+  if (m.memory) {
+    let t = "Память стола: реплик " + m.memory.turns;
+    if (m.memory.allergens && m.memory.allergens.length) t += ", аллергии: " + m.memory.allergens.join(", ");
+    if (m.memory.orders) t += ", заказов: " + m.memory.orders;
+    $("memory").textContent = t;
+  }
+  if (m.via) {
+    const v = document.createElement("div"); v.className = "meta";
+    v.textContent = "языковая модель: " + (m.via.indexOf("rewrite") >= 0 ? "поняла фразу гостя" : "") +
+      (m.via.indexOf("rephrase") >= 0 ? " оформила ответ" : ""); bot.appendChild(v);
+  }
+  const tm = m.timing_ms || {};
+  if (tm.stt) {
+    const x = document.createElement("div"); x.className = "meta";
+    x.textContent = "распознавание: " + tm.stt + " мс после конца фразы"; bot.appendChild(x);
+  }
+  if (m.ask_review) addLine("meta", "(после счёта помощник предлагает оставить отзыв)");
+  if (!m.audio && !convoMode) finishDialog();
+}
+
+function onAudioEnd() {
+  if (rxChunks.length) {
+    let total = 0; rxChunks.forEach((c) => total += c.byteLength);
+    const all = new Uint8Array(total); let o = 0;
+    rxChunks.forEach((c) => { all.set(new Uint8Array(c), o); o += c.byteLength; });
+    const rate = rxRate, g = gen;
+    playChain = playChain.then(() => (g === gen ? playPcm(all.buffer, rate) : null));
+    rxChunks = [];
+  }
+  if (replyGot && !convoMode) playChain.then(finishDialog);
+}
+
+// ---------- воспроизведение ----------
+function getPlayCtx() {
+  if (!playCtx) playCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (playCtx.state === "suspended") playCtx.resume();
+  return playCtx;
+}
+
+function playPcm(buf, rate) {
+  return new Promise((resolve) => {
+    try {
+      const i16 = new Int16Array(buf, 0, buf.byteLength >> 1);
+      const f32 = new Float32Array(i16.length);
+      for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+      const ctx = getPlayCtx();
+      const ab = ctx.createBuffer(1, f32.length, rate);
+      ab.copyToChannel(f32, 0);
+      const src = ctx.createBufferSource();
+      src.buffer = ab; src.connect(ctx.destination);
+      src.onended = () => { if (curSrc === src) curSrc = null; resolve(); };
+      curSrc = src;
+      src.start();
+    } catch (err) { addLine("err", "Не удалось проиграть звук: " + err.message); resolve(); }
+  });
+}
+
+function stopPlayback() {
+  gen++;
+  playChain = Promise.resolve();
+  rxChunks = [];
+  if (curSrc) { try { curSrc.onended = null; curSrc.stop(); } catch (e) {} curSrc = null; }
+}
+
+// Кнопка во время разговора: идёт ответ -> прервать и слушать; слушаем -> закончить разговор
+function interrupt() {
+  if (curSrc && convoMode) {
+    stopPlayback();
+    stopCapture(true);
+    send({ type: "cancel" });
+    addLine("meta", "Ответ прерван кнопкой, слушаю...");
+    followUp();
+  } else {
+    stopPlayback();
+    send({ type: "cancel", end: true });
+    addLine("meta", "Разговор завершён кнопкой.");
+    finishDialog();
+  }
+}
+
+// ---------- микрофон ----------
+function pushSamples(f32) {
+  const sr = capCtx.sampleRate;
+  if (sr === 16000) {
+    for (let i = 0; i < f32.length; i++) acc.push(f32[i]);
+  } else {                                   // простое понижение частоты до 16 кГц
+    const ratio = sr / 16000;
+    while (rsPos < f32.length) { acc.push(f32[Math.floor(rsPos)]); rsPos += ratio; }
+    rsPos -= f32.length;
+  }
+  while (acc.length >= 1600) {
+    const part = acc.splice(0, 1600);
+    const i16 = new Int16Array(1600);
+    for (let i = 0; i < 1600; i++) {
+      const v = Math.max(-1, Math.min(1, part[i]));
+      i16[i] = v < 0 ? v * 32768 : v * 32767;
+    }
+    if (ws && ws.readyState === 1) ws.send(i16.buffer);
+  }
+}
+
+async function startCapture() {
+  if (state !== "waitready") return;
+  state = "listening";
+  $("talk").classList.add("listening");
+  setStatus("Говорите...");
+  acc = []; rsPos = 0;
+  try {
+    if (!micStream) {
+      micStream = await navigator.mediaDevices.getUserMedia(
+        { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    }
+    try { capCtx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 }); }
+    catch (e) { capCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+    await capCtx.resume();
+    capSrc = capCtx.createMediaStreamSource(micStream);
+    capGain = capCtx.createGain(); capGain.gain.value = 0;
+    try {
+      const code = "class P extends AudioWorkletProcessor{process(i){const c=i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor('pcm-cap',P);";
+      const url = URL.createObjectURL(new Blob([code], { type: "application/javascript" }));
+      await capCtx.audioWorklet.addModule(url);
+      capNode = new AudioWorkletNode(capCtx, "pcm-cap");
+      capNode.port.onmessage = (e) => { if (state === "listening") pushSamples(e.data); };
+    } catch (werr) {                       // запасной вариант для старых браузеров
+      capNode = capCtx.createScriptProcessor(4096, 1, 1);
+      capNode.onaudioprocess = (e) => { if (state === "listening") pushSamples(new Float32Array(e.inputBuffer.getChannelData(0))); };
+    }
+    capSrc.connect(capNode); capNode.connect(capGain); capGain.connect(capCtx.destination);
+  } catch (err) {
+    addLine("err", "Микрофон не запустился: " + err.message);
+    send({ type: "end" });
+    finishDialog();
+    return;
+  }
+  listenTimer = setTimeout(() => {
+    if (state === "listening") { send({ type: "end" }); stopCapture(); state = "waitreply"; setStatus("Жду ответ..."); }
+  }, 10000);
+}
+
+function stopCapture(keepMic) {
+  clearTimeout(listenTimer);
+  $("talk").classList.remove("listening");
+  try { if (capNode) { if (capNode.port) capNode.port.onmessage = null; capNode.onaudioprocess = null; capNode.disconnect(); } } catch (e) {}
+  try { if (capSrc) capSrc.disconnect(); } catch (e) {}
+  try { if (capCtx) capCtx.close(); } catch (e) {}
+  capNode = capSrc = capCtx = capGain = null;
+  if (micStream && !keepMic) { micStream.getTracks().forEach((t) => t.stop()); micStream = null; }
+}
+
+// ---------- диалог ----------
+function resetDialog() {
+  replyGot = false; rxChunks = []; acc = [];
+  clearTimeout(dialogTimer);
+  dialogTimer = setTimeout(() => {
+    if (state !== "idle") { addLine("err", "Сервер не ответил вовремя."); finishDialog(); }
+  }, 40000);
+}
+
+function finishDialog() {
+  clearTimeout(dialogTimer);
+  convoMode = false;
+  stopCapture();
+  state = "idle";
+  $("talk").disabled = false;
+  $("talk").textContent = TALK_LABEL;
+  setStatus("Готово. Нажмите кнопку или выберите вопрос.");
+}
+
+async function startTalk() {
+  if (state !== "idle") { interrupt(); return; }
+  stopPlayback();                                // нажали во время приветствия: замолкаем
+  if (!ws || ws.readyState !== 1) { setStatus("Нет связи с сервером"); return; }
+  getPlayCtx();                                  // разрешаем звук (нужно нажатие пользователя)
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia(
+      { audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+  } catch (err) {
+    addLine("err", "Нет доступа к микрофону: " + err.message);
+    return;
+  }
+  resetDialog();
+  convoMode = $("convo").checked;
+  state = "waitready";
+  $("talk").textContent = "Остановить";
+  setStatus($("greet").checked ? "Слушайте приветствие..." : "Соединяюсь...");
+  send({ type: "start", table: parseInt($("table").value, 10) || 0, rate: 16000, greet: $("greet").checked,
+         conversation: convoMode });
+}
+
+// продолжение разговора: после ответа снова слушаем гостя
+function followUp() {
+  if (state === "idle") return;
+  resetDialog();
+  state = "waitready";
+  setStatus("Слушаю, можете продолжить...");
+  send({ type: "start", followup: true, rate: 16000, table: parseInt($("table").value, 10) || 0 });
+}
+
+function askText(q) {
+  q = (q || "").trim();
+  if (!q || state !== "idle") return;
+  getPlayCtx();
+  resetDialog();
+  state = "waitreply";
+  setStatus("Жду ответ...");
+  send({ type: "text", text: q, table: parseInt($("table").value, 10) || 0 });
+}
+
+// ---------- запуск ----------
+$("table").value = load("table", "5");
+$("table").addEventListener("change", () => store("table", $("table").value));
+$("talk").addEventListener("click", startTalk);
+$("newguests").addEventListener("click", () => {
+  if (state !== "idle") return;
+  send({ type: "seat", table: parseInt($("table").value, 10) || 0 });
+});
+$("table").addEventListener("change", () => send({ type: "hello", role: "device", table: parseInt($("table").value, 10) || 0 }));
+$("histbtn").addEventListener("click", () => send({ type: "history", table: parseInt($("table").value, 10) || 0 }));
+$("textform").addEventListener("submit", (e) => { e.preventDefault(); askText($("q").value); $("q").value = ""; });
+SAMPLES.forEach((s) => {
+  const b = document.createElement("button"); b.type = "button"; b.textContent = s;
+  b.addEventListener("click", () => askText(s));
+  $("chips").appendChild(b);
+});
+
+if (!window.isSecureContext || !navigator.mediaDevices || !window.AudioWorklet) {
+  $("talk").disabled = true;
+  $("talk").textContent = "Микрофон недоступен на этой странице";
+  const n = $("notice");
+  n.style.display = "block";
+  n.textContent = "Телефон разрешает микрофон только на защищённых (https) страницах. Вопросы текстом работают. " +
+    "Чтобы включить микрофон: в Chrome откройте chrome://flags/#unsafely-treat-insecure-origin-as-secure, " +
+    "впишите адрес этой страницы (" + location.origin + "), выберите Enabled и перезапустите Chrome. " +
+    "Либо откройте сервер через https-туннель (см. README).";
+}
+$("keysave").addEventListener("click", () => {
+  KEY = $("keyinput").value.trim();
+  store("key", KEY);
+  $("keybox").style.display = "none";
+  try { if (ws) { ws.onclose = null; ws.close(); } } catch (e) {}
+  connect();
+});
+connect();
+</script>
+</body>
+</html>

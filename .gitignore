@@ -1,0 +1,16 @@
+# секреты и данные сервера НИКОГДА не кладём в репозиторий
+env
+*.env
+.env*
+*.pem
+*.key
+*_key
+*_key.pub
+secrets*
+table_sessions.json
+usage.json
+tts_cache/
+unheard/
+__pycache__/
+*.pyc
+venv/

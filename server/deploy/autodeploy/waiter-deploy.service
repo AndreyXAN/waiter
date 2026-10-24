@@ -1,0 +1,9 @@
+[Unit]
+Description=Pomoshnik oficianta: autodeploy from GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/waiter-deploy
+TimeoutStartSec=600
