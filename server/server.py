@@ -60,7 +60,7 @@ import grpc
 import websockets
 
 from llm import YandexLLM, spoken_limit
-from menu_logic import Assistant, load_menu, load_venue, welcome_text
+from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
 TTS_ENDPOINT = "tts.api.cloud.yandex.net:443"
@@ -744,6 +744,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
             asked_waiter = any(h in heard.lower() for h in WAITER_HINTS)
             if r2.intent == "call_waiter" and not asked_waiter:
                 log("   языковая модель хотела позвать официанта, но гость об этом не просил: не зову")
+            elif r2.intent in ("order", "order_clarify") and not has_word(tokens(heard), *REQUEST_VERBS):
+                log("   языковая модель сделала из вопроса заказ, но гость не заказывал: не передаю")
             elif r2.intent not in ("out_of_scope", "unclear", "not_in_menu", "clarify"):
                 reply, via = r2, "llm_rewrite"
                 state.clear()
