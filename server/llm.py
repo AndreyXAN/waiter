@@ -100,7 +100,8 @@ CHAT_BANNED = ("аллерг", "глютен", "скидк", "бесплатн",
                "отправил", "принесу", "закажу", "заказала", "оформил", "безопас", "обработк", "калори", "полезно для", "польза для",
                "ассистент", "не робот", "живой человек", "я человек")
 # напитков, кроме вин, в меню нет: модель не должна их придумывать (по началу слова)
-CHAT_BANNED_WORDS = ("лимонад", "морс", "сок", "соки", "чай", "чая", "кофе", "коктейл", "газиров", "минерал", "компот")
+CHAT_BANNED_WORDS = ("лимонад", "морс", "сок", "соки", "чай", "чая", "кофе", "коктейл", "газиров", "минерал", "компот",
+                     "вода", "воды", "воду", "водой", "водичк")
 PRICE_WORDS = ("сколько", "стои", "цен", "дорог", "дешев", "дешёв", "бюджет", "грамм", "вес", "рубл", "порци")
 
 WAITER_BANNED = ("аллерг", "без глютен", "не содерж", "скидк", "бесплатн", "минут", "гарантир")
@@ -329,9 +330,10 @@ def check_chat(question, draft, cards, out, dish_names, card_names):
     low = " " + out.lower().replace("ё", "е")
     if any(b in low for b in CHAT_BANNED) or re.search(r"\b(по)?зову\b", low):
         return "запрещённая тема или обещание действия"
-    src_low = (draft + " " + cards).lower().replace("ё", "е")
+    src_low = (draft + " " + cards + " " + " ".join(dish_names)).lower().replace("ё", "е")
     for w in re.findall(r"[а-я]+", low):
-        if any(w == b or (len(b) > 4 and w.startswith(b)) for b in CHAT_BANNED_WORDS) and w not in src_low:
+        hit = [b for b in CHAT_BANNED_WORDS if w == b or (len(b) > 4 and w.startswith(b))]
+        if hit and not any(b in src_low for b in hit):   # «компоте» можно, если компот есть в меню
             return f"напиток не из меню: {w}"
     got = set(_numbers(out))
     if not got <= set(_numbers(draft + " " + cards)):

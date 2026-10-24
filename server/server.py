@@ -36,6 +36,9 @@
     ADMIN_TOKEN     пароль страницы «Платы» https://сервер/devices: состояние и журнал плат, тесты, настройки,
                     перезагрузка. Не задан = страница только для чтения по LOGS_TOKEN (без команд)
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
+    LLM_CHAT        разговорная Катя для всех столов: giga-ultra (по умолчанию), pro51, alice... (см. CHAT_MODELS);
+                    off = старая схема. Нужен GIGACHAT_AUTH_KEY для giga-*. Ошибка или занятость модели = старая схема.
+                    Токены: https://сервер/logs?key=КЛЮЧ&usage=1
     REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
                     подробности в feedback.py
     FIRMWARE_FILE   файл прошивки для плат на столах, по умолчанию firmware/firmware.bin рядом с server.py.
@@ -154,12 +157,18 @@ REPHRASE_INTENTS = {"price", "weight", "recommend", "availability", "dish_info"}
 # ответы, которые официант-модель пересказывает живым языком (про аллергены и заказы: только шаблон, без фантазий)
 WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "price", "weight", "availability"}
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
-# «разговорная» Катя: пока только для проверки на столах «тест-…» (поле "chat" в тестовом сообщении)
+# «разговорная» Катя: модели по ключу (LLM_CHAT для гостей, поле "chat" на тестовых столах)
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
                "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b",
                "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max",
                "giga-ultra": "GigaChat-3-Ultra"}
-giga = None   # GigaChat для сравнения: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
+giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
+# разговорная Катя для всех столов: ключ из CHAT_MODELS; off = старая схема (правила + пересказ моделью)
+CHAT_LIVE = os.environ.get("LLM_CHAT", "giga-ultra").strip().lower()
+CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько токенов потрачено (бесплатный запас GigaChat)
+CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
+_chat_busy = {}          # модель -> идёт запрос (у бесплатного GigaChat один запрос за раз)
+_chat_off_until = [0.0]
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
 SAVE_UNHEARD = int(os.environ.get("SAVE_UNHEARD", "20"))   # сколько последних таких фраз хранить; 0 = не хранить
 DIALOG_DIR = os.path.join(DATA_DIR, "dialogs")        # журнал разговоров: один файл .jsonl на день, только текст
@@ -191,6 +200,38 @@ def dialog_log(table, kind, **fields):
         log("Не удалось записать журнал разговоров:", err)
 
 
+def chat_usage_load():
+    try:
+        with open(CHAT_USAGE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def chat_usage_add(model_key, usage, error=""):
+    """Счётчик для разговорной схемы: всего и по дням. Читается через /logs?usage=1."""
+    u = chat_usage_load()
+    m = u.setdefault(model_key, {"since": time.strftime("%Y-%m-%d"), "tokens": 0, "calls": 0, "errors": 0, "days": {}})
+    day = m["days"].setdefault(time.strftime("%Y-%m-%d"), {"tokens": 0, "calls": 0, "errors": 0})
+    tok = int((usage or {}).get("total_tokens") or 0)
+    for x in (m, day):
+        x["tokens"] += tok
+        x["calls"] += 1
+        x["errors"] += 1 if error else 0
+    if error:
+        m["last_error"] = f"{time.strftime('%Y-%m-%d %H:%M')} {error[:200]}"
+    else:
+        m["last_ok"] = time.strftime("%Y-%m-%d %H:%M")
+    for d in sorted(m["days"])[:-60]:
+        del m["days"][d]
+    try:
+        with open(CHAT_USAGE_FILE + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(u, f, ensure_ascii=False, indent=1)
+        os.replace(CHAT_USAGE_FILE + ".tmp", CHAT_USAGE_FILE)
+    except OSError as err:
+        log("Не удалось записать счётчик токенов:", err)
+
+
 def logs_response(path, headers):
     """GET /logs?key=КЛЮЧ[&days=N][&table=5][&format=json]: журнал разговоров, только чтение.
     Ключ можно передать и заголовком X-Logs-Key или Authorization: Bearer КЛЮЧ."""
@@ -203,6 +244,10 @@ def logs_response(path, headers):
         days = max(1, min(int((q.get("days") or ["1"])[0]), max(DIALOG_DAYS, 1)))
     except ValueError:
         days = 1
+    if (q.get("usage") or [""])[0]:
+        u = dict(chat_usage_load(), live=CHAT_LIVE, paused_until=time.strftime("%Y-%m-%d %H:%M",
+                 time.localtime(_chat_off_until[0])) if _chat_off_until[0] > time.time() else "")
+        return HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(u, ensure_ascii=False, indent=1).encode()
     table = (q.get("table") or [""])[0]
     want = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400)) for i in range(days - 1, -1, -1)]
     rows = []
@@ -766,17 +811,32 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
     brain = llm
     if model_key.startswith("giga"):
-        if not giga:
-            return reply, f"chat_{model_key}_error", {"error": "нет GIGACHAT_AUTH_KEY в /etc/waiter/env"}
         brain = giga
+    if not brain:
+        return None, f"chat_{model_key}_error", {"error": "модель не подключена (ключ в /etc/waiter/env)"}
+    one_at_a_time = model_key.startswith("giga")
+    if one_at_a_time and _chat_busy.get(model):
+        return None, f"chat_{model_key}_busy", {"error": "модель занята другим столом"}
+    _chat_busy[model] = one_at_a_time
     brain.last_error = ""
-    res = await brain.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log)
+    try:
+        res = await brain.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log)
+    finally:
+        _chat_busy[model] = False
     if not res:
-        return reply, f"chat_{model_key}_error", {"error": brain.last_error}
+        err = brain.last_error or "нет ответа"
+        chat_usage_add(model_key, {}, err)
+        if re.match(r"HTTP (401|402|403)", err):   # закончились токены или ключ не годен: не дёргаем модель час
+            _chat_off_until[0] = time.time() + CHAT_PAUSE_S
+            log(f"ВНИМАНИЕ: разговорная модель {model_key} недоступна ({err[:80]}): час работаем по старой схеме")
+        return None, f"chat_{model_key}_error", {"error": err}
     usage, do = res.get("usage", {}), res["do"]
+    chat_usage_add(model_key, usage)
     via = f"chat_{model_key}_{do}"
     if do == "draft":
         return reply, via, usage
+    if do == "say" and getattr(reply, "verbatim", False):
+        return reply, via + "_kept", usage   # готовая фраза ресторана («Подача») говорится дословно
     if do == "say":
         text = trim_spoken(" ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split()))
         why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
@@ -838,14 +898,24 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         reply = type("R", (), {})()
         reply.intent, reply.text, reply.actions, reply.ask_review = "repeat", last_said, [], False
     else:
-        before = copy.deepcopy(state) if chat else None
+        reply = None
+    # проверка может выбрать модель полем chat ("off" = старая схема), гости получают CHAT_LIVE
+    chat_key = (chat if dry and chat else CHAT_LIVE)
+    if chat_key not in CHAT_MODELS or (not dry and _chat_off_until[0] > time.time()):
+        chat_key = ""
+    if reply is None:
+        before = copy.deepcopy(state) if chat_key else None
         reply = bot.answer(heard, state)
 
     usage = None
-    if llm and chat and dry and reply.intent != "repeat":
-        done = await chat_step(heard, reply, state, before, sess, chat)
-        if done:
+    chat_info = None
+    if chat_key and reply.intent != "repeat":
+        done = await chat_step(heard, reply, state, before, sess, chat_key)
+        if done and done[0] is None:
+            via, chat_info = done[1], done[2]   # модель не ответила: дальше обычная схема
+        elif done:
             reply, via, usage = done
+            chat_info = usage
     if usage is not None:
         pass    # разговорная схема уже ответила: старые шаги с моделью не нужны
     # языковая модель 1: непонятную фразу переписываем в простой вопрос, дальше отвечают обычные правила
@@ -907,7 +977,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     log(f"Помощник [{reply.intent}]: {reply.text}")
     dialog_log(table, "reply", guest=heard, intent=reply.intent, via=via, reply=reply.text, src=src,
                orders=[a["text"] for a in reply.actions if a["type"] != "suggest_waiter"] or None,
-               stt_ms=stt_ms or None, logic_ms=logic_ms)
+               stt_ms=stt_ms or None, logic_ms=logic_ms,
+               chat_tokens=(chat_info or {}).get("total_tokens"), chat_error=(chat_info or {}).get("error"))
 
     will_speak = USE_TTS and yandex.enabled
     await send_json(ws, {
@@ -927,7 +998,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 tts_ms = int((time.time() - t2) * 1000)
             except grpc.aio.AioRpcError as err:
                 log("ОШИБКА озвучки (проверка):", explain_grpc_error(err))
-        await send_json(ws, {"type": "test_done", "logic_ms": logic_ms, "tts_ms": tts_ms, "via": via, "usage": usage})
+        await send_json(ws, {"type": "test_done", "logic_ms": logic_ms, "tts_ms": tts_ms, "via": via, "usage": chat_info})
         return
     spoken, tts_ms = await speak(ws, reply.text)
     if will_speak and not spoken:
@@ -1842,7 +1913,7 @@ async def main():
         try:
             giga = GigaChatLLM(os.environ["GIGACHAT_AUTH_KEY"], os.environ.get("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
                                os.environ.get("GIGACHAT_BASE"))
-            log("GigaChat подключён для сравнения на тестовых столах")
+            log(f"GigaChat подключён; разговорная схема для гостей: {CHAT_LIVE}")
         except Exception as err:
             log("ОШИБКА GigaChat:", err)
     if not yandex.enabled:
