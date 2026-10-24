@@ -794,6 +794,9 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False):
             continue
         if a["type"] == "review" and a.get("feedback"):
             save_feedback(table, a["feedback"], a.get("source", "spontaneous"))
+            if a.get("private"):
+                log(f"Отзыв о персонале (стол {table}) — только в отчёт собственнику")
+                continue
         if dry:
             continue
         log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {a['text']}")
