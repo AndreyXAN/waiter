@@ -32,6 +32,8 @@
     LLM_REPHRASE=1  дополнительно оформлять ответы естественнее (медленнее на секунду)
     LLM_WAITER=1    рассказывать о блюдах живо, как официант (по умолчанию включено; 0 = шаблоны)
     WAITER_VARIANTS сколько вариантов одного ответа запоминать, по умолчанию 3 (дальше без модели, мгновенно)
+    DIALOG_DAYS     сколько дней хранить журнал разговоров (только текст, без звука), по умолчанию 14; 0 = не вести
+    LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
     FIRMWARE_FILE   файл прошивки для плат на столах, по умолчанию firmware/firmware.bin рядом с server.py.
                     Платы со старой версией сами скачают его, когда за столом минуту тихо (см. firmware_info)
 """
@@ -129,6 +131,80 @@ WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
 SAVE_UNHEARD = int(os.environ.get("SAVE_UNHEARD", "20"))   # сколько последних таких фраз хранить; 0 = не хранить
+DIALOG_DIR = os.path.join(DATA_DIR, "dialogs")        # журнал разговоров: один файл .jsonl на день, только текст
+DIALOG_DAYS = int(os.environ.get("DIALOG_DAYS", "14"))   # сколько дней хранить; 0 = не вести журнал
+LOGS_TOKEN = os.environ.get("LOGS_TOKEN", "")           # ключ, по которому журнал можно прочитать через /logs
+LOGS_MAX_LINES = 3000                                   # больше строк за один запрос не отдаём
+_dialog_day = [""]
+
+
+def dialog_log(table, kind, **fields):
+    """Одна строка журнала: что сказал гость, что ответил помощник. Звук не пишется.
+    Файлы старше DIALOG_DAYS дней удаляются сами."""
+    if DIALOG_DAYS <= 0:
+        return
+    day = time.strftime("%Y-%m-%d")
+    rec = {"time": time.strftime("%H:%M:%S"), "table": str(table), "kind": kind}
+    rec.update({k: v for k, v in fields.items() if v not in (None, "")})
+    try:
+        os.makedirs(DIALOG_DIR, exist_ok=True)
+        with open(os.path.join(DIALOG_DIR, day + ".jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if _dialog_day[0] != day:
+            _dialog_day[0] = day
+            old = time.strftime("%Y-%m-%d", time.localtime(time.time() - DIALOG_DAYS * 86400))
+            for name in os.listdir(DIALOG_DIR):
+                if name.endswith(".jsonl") and name[:10] <= old:
+                    os.remove(os.path.join(DIALOG_DIR, name))
+    except OSError as err:
+        log("Не удалось записать журнал разговоров:", err)
+
+
+def logs_response(path, headers):
+    """GET /logs?key=КЛЮЧ[&days=N][&table=5][&format=json]: журнал разговоров, только чтение.
+    Ключ можно передать и заголовком X-Logs-Key или Authorization: Bearer КЛЮЧ."""
+    q = parse_qs(urlparse(path).query)
+    key = (q.get("key") or [""])[0] or headers.get("X-Logs-Key", "") or \
+        headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    if not LOGS_TOKEN or not hmac.compare_digest(key.encode(), LOGS_TOKEN.encode()):
+        return HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", "forbidden".encode()
+    try:
+        days = max(1, min(int((q.get("days") or ["1"])[0]), max(DIALOG_DAYS, 1)))
+    except ValueError:
+        days = 1
+    table = (q.get("table") or [""])[0]
+    want = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400)) for i in range(days - 1, -1, -1)]
+    rows = []
+    for day in want:
+        try:
+            with open(os.path.join(DIALOG_DIR, day + ".jsonl"), encoding="utf-8") as f:
+                for line in f:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not table or rec.get("table") == table:
+                        rows.append(dict(rec, day=day))
+        except OSError:
+            pass
+    rows = rows[-LOGS_MAX_LINES:]
+    if (q.get("format") or [""])[0] == "json":
+        return HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(rows, ensure_ascii=False).encode()
+    out = [f"Журнал разговоров за {days} дн. (время сервера), строк: {len(rows)}"]
+    day = ""
+    for r in rows:
+        if r["day"] != day:
+            day = r["day"]
+            out.append(f"\n=== {day}")
+        head = f"{r['time']} стол {r.get('table')}"
+        if r["kind"] == "reply":
+            how = "+".join(x for x in (r.get("intent"), r.get("via")) if x)
+            src = " (текстом)" if r.get("src") == "text" else ""
+            out.append(f"{head}  гость{src}: {r.get('guest', '')}")
+            out.append(f"{' ' * len(head)}  помощник [{how}]: {r.get('reply', '')}")
+        else:
+            out.append(f"{head}  [{r['kind']}] {r.get('note', '')} {r.get('reply', '')}".rstrip())
+    return HTTPStatus.OK, "text/plain; charset=utf-8", "\n".join(out).encode()
 
 
 def save_unheard(table, pcm, rate):
@@ -638,7 +714,7 @@ async def flush_order(table, why):
     return phrase + " Детали уточнит официант."
 
 
-async def reply_to(ws, table, heard, stt_ms):
+async def reply_to(ws, table, heard, stt_ms, src="voice"):
     t = time.time()
     sess = sessions.get(table)
     state = sess["state"]
@@ -697,6 +773,9 @@ async def reply_to(ws, table, heard, stt_ms):
         await new_request(table, a["type"], a["text"], heard)
     log(f"Гость (стол {table}): {heard!r}")
     log(f"Помощник [{reply.intent}]: {reply.text}")
+    dialog_log(table, "reply", guest=heard, intent=reply.intent, via=via, reply=reply.text, src=src,
+               orders=[a["text"] for a in reply.actions if a["type"] != "suggest_waiter"] or None,
+               stt_ms=stt_ms or None, logic_ms=logic_ms)
 
     will_speak = USE_TTS and yandex.enabled
     await send_json(ws, {
@@ -793,6 +872,8 @@ async def handle(ws, path=None):
             log(f"Стол {table}: речь была ({rx['bytes'] / 32000:.1f} с), но слов не распознано, "
                 + ("скорее шум: молча слушаю дальше" if short else "переспрашиваю")
                 + (f"; звук: {saved}" if saved else ""))
+            dialog_log(table, "unheard", note=f"речь {rx['bytes'] / 32000:.1f} с, слов не распознано"
+                       + (", похоже на шум" if short else ", переспросил"))
             await send_json(ws, {"type": "silence"})
             if short:
                 # короткий звук без слов (стук, эхо, шум зала): не перебиваем гостя «не расслышал»
@@ -820,6 +901,7 @@ async def handle(ws, path=None):
         if convo["turns"] > 0 and is_goodbye(heard) and not has_pending_order:
             log(f"Гость (стол {table}): {heard!r} -> прощание, засыпаю")
             sessions.add(table, heard, type("R", (), {"intent": "goodbye", "text": FAREWELL})())
+            dialog_log(table, "reply", guest=heard, intent="goodbye", reply=FAREWELL)
             await say_and_end(FAREWELL, "sleep")
             return
 
@@ -895,7 +977,7 @@ async def handle(ws, path=None):
                 # проверка без микрофона: готовый текст вместо звука
                 table = msg.get("table", table)
                 await register_device(table)
-                await reply_to(ws, table, str(msg.get("text", "")), 0)
+                await reply_to(ws, table, str(msg.get("text", "")), 0, src="text")
 
             elif kind == "hello":
                 # устройство на столе или приложение официанта представилось
@@ -1114,6 +1196,9 @@ def process_request(*args):
     extra = {}
     if path.split("?")[0] == "/firmware/firmware.bin":
         status, ctype, body, extra = firmware_response(path)
+    elif path.split("?")[0] == "/logs":
+        status, ctype, body = logs_response(path, headers)
+        extra = {"Cache-Control": "no-store"}
     else:
         path = path.split("?")[0]
         page = read_page(path)
@@ -1183,6 +1268,11 @@ async def main():
         log(f"Сервер слушает ws://{HOST}:{PORT}  (остановить: Ctrl+C)")
         firmware_info()
         asyncio.create_task(firmware_watch())
+        if DIALOG_DAYS <= 0:
+            log("Журнал разговоров выключен (DIALOG_DAYS=0)")
+        else:
+            log(f"Журнал разговоров: {DIALOG_DIR}, хранится {DIALOG_DAYS} дн.; чтение по /logs "
+                + ("открыто по ключу LOGS_TOKEN" if LOGS_TOKEN else "закрыто (нет LOGS_TOKEN)"))
         base = PUBLIC_URL or f"http://{local_ip()}:{PORT}"
         log(f"Страница стола (тест с телефона): {base}/")
         log(f"Приложение официанта:             {base}/waiter")
