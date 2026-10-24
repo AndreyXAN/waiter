@@ -1241,6 +1241,7 @@ async def main():
     bot = Assistant(dishes)
     log(f"Меню загружено: {len(dishes)} блюд из {MENU_FILE}")
     venue = load_venue(MENU_FILE)
+    bot.assistant_name = venue.get("assistant") or "помощник"
     log(f"Заведение: {venue.get('name') or '(не указано)'}, помощник: {venue.get('assistant')}, "
         f"спецпредложений: {len(venue.get('specials', []))}")
 
