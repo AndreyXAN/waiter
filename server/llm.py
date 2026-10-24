@@ -96,7 +96,7 @@ CHAT_SYSTEM = """Ты {name}, помощник официанта в ресто�
 - Можно закончить коротким вопросом, который помогает выбрать, но не каждый раз.
 Выведи только JSON."""
 
-CHAT_BANNED = ("аллерг", "глютен", "скидк", "бесплатн", "минут", "гарантир", "передал", "записал", "зову", "позову",
+CHAT_BANNED = ("аллерг", "глютен", "скидк", "бесплатн", "минут", "гарантир", "передал", "записал",
                "отправил", "принесу", "закажу", "заказала", "оформил", "безопас", "обработк", "калори", "полезно для", "польза для",
                "ассистент", "не робот", "живой человек", "я человек")
 # напитков, кроме вин, в меню нет: модель не должна их придумывать (по началу слова)
@@ -217,6 +217,13 @@ class YandexLLM:
             res = json.loads(m.group(0)) if m else None
         except ValueError:
             res = None
+        if not isinstance(res, dict):   # GigaChat иногда пишет JSON с ошибкой: достаём поля по одному
+            do = re.search(r'"do"\s*:?=?\s*"(\w+)"', out)
+            res = {"do": do.group(1)} if do else None
+            for key in ("text", "q", "dish"):
+                v = re.search(r'"%s"\s*:?=?\s*"(.*?)"\s*[,}]' % key, out, re.S) if res else None
+                if v:
+                    res[key] = v.group(1)
         if not isinstance(res, dict) or res.get("do") not in ("draft", "ask", "say", "cancel"):
             log(f"   разговор: непонятный ответ модели {out!r}")
             self.last_error = f"непонятный ответ: {out[:200]}"
@@ -316,8 +323,8 @@ def check_chat(question, draft, cards, out, dish_names, card_names):
     """Пустая строка, если свой ответ модели можно озвучить; иначе причина отказа."""
     if not out or len(out) > 230 or "\n" in out:
         return "слишком длинно"
-    low = out.lower().replace("ё", "е")
-    if any(b in low for b in CHAT_BANNED):
+    low = " " + out.lower().replace("ё", "е")
+    if any(b in low for b in CHAT_BANNED) or re.search(r"\b(по)?зову\b", low):
         return "запрещённая тема или обещание действия"
     src_low = (draft + " " + cards).lower().replace("ё", "е")
     for w in re.findall(r"[а-я]+", low):
