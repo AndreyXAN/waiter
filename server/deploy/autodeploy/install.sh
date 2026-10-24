@@ -29,7 +29,7 @@ say "1/5 Программы"
 command -v git >/dev/null 2>&1 || { apt-get update -y -q; DEBIAN_FRONTEND=noninteractive apt-get install -y -q git; }
 
 say "2/5 Ключ для чтения репозитория"
-mkdir -p /root/.ssh "$STATE/public"; chmod 700 /root/.ssh "$STATE"; chmod 755 "$STATE/public"
+mkdir -p /root/.ssh "$STATE/public"; chmod 700 /root/.ssh; chmod 711 "$STATE"; chmod 755 "$STATE/public"   # 711: Caddy отдаёт public/deploy-status.txt
 if [ ! -f "$KEY" ]; then
   ssh-keygen -q -t ed25519 -N "" -C "waiter-server-deploy (read-only)" -f "$KEY"
 fi

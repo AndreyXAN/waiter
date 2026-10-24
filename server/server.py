@@ -34,6 +34,8 @@
     WAITER_VARIANTS сколько вариантов одного ответа запоминать, по умолчанию 3 (дальше без модели, мгновенно)
     DIALOG_DAYS     сколько дней хранить журнал разговоров (только текст, без звука), по умолчанию 14; 0 = не вести
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
+    REPORT_TOKEN, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
+                    подробности в feedback.py
     FIRMWARE_FILE   файл прошивки для плат на столах, по умолчанию firmware/firmware.bin рядом с server.py.
                     Платы со старой версией сами скачают его, когда за столом минуту тихо (см. firmware_info)
 """
@@ -59,6 +61,22 @@ from urllib.parse import parse_qs, urlparse
 import grpc
 import websockets
 
+try:
+    import feedback                  # отзывы гостей: хранение и ежедневный отчёт собственнику
+    from feedback import save_feedback
+except ImportError:
+    # старое автообновление ставит только известные ему файлы: пока feedback.py не доехал, отзывы просто пишутся
+    feedback = None
+
+    def save_feedback(table, text, source):
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "table": str(table), "text": text, "source": source}
+        try:
+            folder = os.path.join(os.path.dirname(os.path.abspath(SESSIONS_FILE)), "feedback")
+            os.makedirs(folder, exist_ok=True)
+            with open(os.path.join(folder, time.strftime("%Y-%m-%d") + ".jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except OSError as err:
+            log("Не удалось сохранить отзыв:", err)
 from llm import YandexLLM, spoken_limit
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS
 
@@ -138,21 +156,6 @@ DIALOG_DAYS = int(os.environ.get("DIALOG_DAYS", "14"))   # сколько дне
 LOGS_TOKEN = os.environ.get("LOGS_TOKEN", "")           # ключ, по которому журнал можно прочитать через /logs
 LOGS_MAX_LINES = 3000                                   # больше строк за один запрос не отдаём
 _dialog_day = [""]
-
-
-FEEDBACK_DIR = os.path.join(DATA_DIR, "feedback")      # отзывы гостей: один файл .jsonl на день
-
-
-def save_feedback(table, text, source):
-    """Отзыв гостя как сказан + номер стола. source: after_bill | after_waiter | spontaneous.
-    Столы «тест-…» тоже пишутся, но в отчёт собственнику не идут."""
-    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "table": str(table), "text": text, "source": source}
-    try:
-        os.makedirs(FEEDBACK_DIR, exist_ok=True)
-        with open(os.path.join(FEEDBACK_DIR, time.strftime("%Y-%m-%d") + ".jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    except OSError as err:
-        log("Не удалось сохранить отзыв:", err)
 
 
 def dialog_log(table, kind, **fields):
@@ -1251,6 +1254,8 @@ def process_request(*args):
     elif path.split("?")[0] == "/logs":
         status, ctype, body = logs_response(path, headers)
         extra = {"Cache-Control": "no-store"}
+    elif path.split("?")[0] == "/report" and feedback:
+        return report_request(a, path, headers, new_api)
     else:
         path = path.split("?")[0]
         page = read_page(path)
@@ -1271,6 +1276,26 @@ def process_request(*args):
             resp.headers[h] = v
         return resp
     return status, [("Content-Type", ctype), ("Content-Length", str(len(body)))] + list(extra.items()), body
+
+
+def report_request(conn, path, headers, new_api):
+    """/report: отчёт по отзывам. Ответ собирается асинхронно (разбор может звать языковую модель)."""
+    async def make():
+        status, ctype, body = await feedback.report_response(
+            path, headers, [d.name for d in bot.dishes] if bot else [], llm, LOGS_TOKEN, log=log)
+        if new_api:
+            resp = conn.respond(HTTPStatus(status), "")
+            resp.body = body
+            for h in ("Content-Type", "Content-Length"):
+                if h in resp.headers:
+                    del resp.headers[h]
+            resp.headers["Content-Type"] = ctype
+            resp.headers["Content-Length"] = str(len(body))
+            resp.headers["Cache-Control"] = "no-store"
+            return resp
+        return HTTPStatus(status), [("Content-Type", ctype), ("Content-Length", str(len(body))),
+                                    ("Cache-Control", "no-store")], body
+    return make()
 
 
 def local_ip():
@@ -1321,6 +1346,18 @@ async def main():
         log(f"Сервер слушает ws://{HOST}:{PORT}  (остановить: Ctrl+C)")
         firmware_info()
         asyncio.create_task(firmware_watch())
+        if feedback is None:
+            log("ВНИМАНИЕ: нет feedback.py: отзывы пишутся, но отчёта и Telegram нет "
+                "(переустановите автообновление, см. README «Отзывы гостей»)")
+        else:
+            dish_names = lambda: [d.name for d in bot.dishes]
+            asyncio.create_task(feedback.daily_loop(dish_names, lambda: llm, log=log))
+            asyncio.create_task(feedback.telegram_loop(dish_names, lambda: llm, log=log))
+            log(f"Отзывы гостей: {feedback.FEEDBACK_DIR}; отчёт по /report "
+                + ("открыт по ключу REPORT_TOKEN" if feedback.REPORT_TOKEN else "только по LOGS_TOKEN (нет REPORT_TOKEN)")
+                + f", в Telegram в {feedback.REPORT_HOUR}:00 "
+                + (f"включён, получателей {len(feedback.tg_chats())}" if feedback.tg_enabled()
+                   else "выключен (нет TELEGRAM_BOT_TOKEN)"))
         if DIALOG_DAYS <= 0:
             log("Журнал разговоров выключен (DIALOG_DAYS=0)")
         else:

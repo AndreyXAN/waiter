@@ -21,7 +21,7 @@ PUB=$STATE/public
 BACKUPS=$STATE/backups
 KEY=/root/.ssh/waiter_deploy_key
 KNOWN=$STATE/known_hosts
-FILES="server.py menu_logic.py llm.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html"
+FILES="server.py menu_logic.py llm.py feedback.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html"
 FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
 
 [ -f "$CONF" ] || { echo "Нет $CONF. Сначала: sudo bash deploy/autodeploy/install.sh"; exit 1; }
@@ -131,6 +131,12 @@ systemctl restart waiter
 if healthy; then
   echo "$NEW" > "$STATE/deployed"
   rm -f "$STATE/rejected"
+  # сам этот скрипт тоже обновляется из репозитория (только после удачной установки и если он без ошибок)
+  NEWSELF="$REPO/server/deploy/autodeploy/waiter-deploy.sh"
+  if [ -f "$NEWSELF" ] && ! cmp -s "$NEWSELF" /usr/local/sbin/waiter-deploy && bash -n "$NEWSELF"; then
+    install -m 755 "$NEWSELF" /usr/local/sbin/waiter-deploy.new && mv -f /usr/local/sbin/waiter-deploy.new /usr/local/sbin/waiter-deploy
+    logger -t waiter-deploy "скрипт автообновления обновлён из репозитория"
+  fi
   status OK "$SHORT" "$MSG"
   exit 0
 fi
