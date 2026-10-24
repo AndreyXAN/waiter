@@ -164,6 +164,15 @@ REAL = [
 ]
 
 real_ok = real_total = 0
+
+# пожелание по времени суток (в Москве), «Приятного аппетита» не трогаем
+from menu_logic import time_wish
+for wish, hour, want in [("Приятного вечера!", 13, "Хорошего дня!"), ("Приятного вечера!", 20, "Приятного вечера!"),
+                         ("Приятного вечера!", 9, "Хорошего утра!"), ("Приятного аппетита!", 9, "Приятного аппетита!")]:
+    got = time_wish(wish, hour)
+    real_total += 1
+    real_ok += got == want
+    print(f"{'OK ' if got == want else 'ОШИБКА'} пожелание в {hour} ч: {got}")
 if os.path.exists(real_path):
     real = load_menu(real_path)
     rbot = Assistant(real)

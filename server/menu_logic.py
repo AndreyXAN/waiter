@@ -143,7 +143,31 @@ def load_venue(path):
     return venue
 
 
-def welcome_text(venue):
+def local_hour():
+    """Час по времени ресторана (VENUE_TZ, по умолчанию Москва): сервер в облаке живёт по UTC."""
+    import datetime
+    import os
+    try:
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo(os.environ.get("VENUE_TZ", "Europe/Moscow"))
+    except Exception:
+        tz = datetime.timezone(datetime.timedelta(hours=3))
+    return datetime.datetime.now(tz).hour
+
+
+def time_wish(wish, hour=None):
+    """«Приятного вечера!» днём звучит странно: пожелание про время суток подстраиваем под часы."""
+    if wish and not re.search(r"утр|дн[яе]|вечер|ноч", wish.lower()):
+        return wish     # «Приятного аппетита!» — в любое время
+    h = local_hour() if hour is None else hour
+    if 5 <= h < 12:
+        return "Хорошего утра!"
+    if 12 <= h < 17:
+        return "Хорошего дня!"
+    return "Приятного вечера!"
+
+
+def welcome_text(venue, hour=None):
     """Приветствие при посадке гостей: представиться, рассказать, как пользоваться, назвать спецпредложения."""
     place = f" в {venue['name']}" if venue.get("name") else ""
     t = (f"Здравствуйте! Добро пожаловать{place}. Меня зовут {venue.get('assistant') or 'помощник'}, "
@@ -155,7 +179,7 @@ def welcome_text(venue):
     if sp:
         t += " Сегодня у нас " + ("есть спецпредложение: " if len(sp) == 1 else "есть спецпредложения: ") + \
             "; ".join(sp) + "."
-    t += " " + (venue.get("wish") or "")
+    t += " " + time_wish(venue.get("wish") or "", hour)
     return t.strip()
 
 
