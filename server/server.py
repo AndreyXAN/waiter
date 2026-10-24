@@ -849,16 +849,21 @@ def same_word(q, nt):
     return k >= 4 and k >= len(nt) - 1 and len(q) - k <= 2
 
 
-def named_dish(heard, reply):
-    """Гость явно назвал блюдо, о котором ответили правила («сколько стоит рамен»), и не спрашивает «почему»."""
+def named_dishes(heard):
     toks = tokens(heard)
-    if has_word(toks, "почему", "зачем", "откуда"):
-        return False
     named = set()    # блюда, названные редким словом из названия («рамен», «мачете», «рибай»)
     for d in bot.dishes:
         for nt in bot.name_tokens.get(d.id, []):
             if bot.df.get(nt[:6], 9) <= 2 and any(same_word(q, nt) for q in toks):
                 named.add(d.id)
+    return named
+
+
+def named_dish(heard, reply):
+    """Гость явно назвал блюдо, о котором ответили правила («сколько стоит рамен»), и не спрашивает «почему»."""
+    if has_word(tokens(heard), "почему", "зачем", "откуда"):
+        return False
+    named = named_dishes(heard)
     # «между рибаем и мачете»: названо блюдо, о котором правила не ответили — пусть решает модель
     return bool(named) and named <= set(getattr(reply, "dish_ids", None) or [])
 
@@ -903,8 +908,9 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     via = f"chat_{model_key}_{do}"
     if do == "draft":
         return reply, via, usage
-    if do == "say" and getattr(reply, "verbatim", False):
-        return reply, via + "_kept", usage   # готовая фраза ресторана («Подача») говорится дословно
+    if do == "say" and getattr(reply, "verbatim", False) and \
+            not named_dishes(heard) - set(getattr(reply, "dish_ids", None) or []):
+        return reply, via + "_kept", usage   # фраза из «Подачи» дословно (кроме «между рибаем и мачете»)
     if do == "say":
         text = trim_spoken(" ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split()))
         why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
