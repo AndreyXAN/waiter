@@ -13,8 +13,8 @@
     YC_API_KEY    секрет API-ключа сервисного аккаунта (роли ai.speechkit-stt.user и ai.speechkit-tts.user)
     MENU_FILE     файл меню, по умолчанию menu.xlsx (меню ресторана; учебное меню для проверок — tests/menu_test.xlsx)
     HOST, PORT    адрес и порт, по умолчанию 0.0.0.0 и 8765
-    VOICE         голос озвучки, по умолчанию marina (ещё: alexander, kirill, julia ...)
-    VOICE_ROLE    амплуа голоса, например friendly (необязательно)
+    VOICE         голос озвучки, по умолчанию alena (выбор Андрея 2026-10-24; ещё: marina, dasha, lera, julia ...)
+    VOICE_ROLE    амплуа голоса, по умолчанию neutral (у alena ещё good)
     TTS_SPEED     скорость речи, 1.0 по умолчанию
     USE_TTS       0 = не озвучивать (только текст), по умолчанию 1
     TTS_RATE      частота озвучки, по умолчанию 16000 (как у микрофона и динамика на ESP32)
@@ -96,8 +96,8 @@ if os.path.basename(MENU_FILE) == "menu_test.xlsx" and \
         os.path.exists(os.path.join(os.path.dirname(MENU_FILE), "menu.xlsx")):
     # в старых настройках сервера указано учебное меню; рядом уже лежит настоящее — работаем по нему
     MENU_FILE = os.path.join(os.path.dirname(MENU_FILE), "menu.xlsx")
-VOICE = os.environ.get("VOICE", "marina")
-VOICE_ROLE = os.environ.get("VOICE_ROLE", "")
+VOICE = os.environ.get("VOICE", "alena")
+VOICE_ROLE = os.environ.get("VOICE_ROLE", "neutral")
 TTS_SPEED = os.environ.get("TTS_SPEED", "")
 USE_TTS = os.environ.get("USE_TTS", "1") != "0"
 TTS_RATE = int(os.environ.get("TTS_RATE", "16000"))
@@ -740,6 +740,7 @@ async def voice_sample(ws, msg):
         return
     log(f"Образец голоса {voice} {role} {speed}: {len(text)} симв.")
     await send_json(ws, {"type": "voice_sample", "voice": voice, "role": role, "speed": speed, "rate": TTS_RATE,
+                         "server_voice": VOICE, "server_role": VOICE_ROLE,
                          "pcm_b64": base64.b64encode(audio).decode("ascii")})
 
 
