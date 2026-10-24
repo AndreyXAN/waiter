@@ -130,7 +130,7 @@ class YandexLLM:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         self.last_usage = data.get("usage") or {}
-        return data["choices"][0]["message"]["content"].strip()
+        return (data["choices"][0]["message"].get("content") or "").strip()
 
     async def complete(self, system, user, max_tokens=120, temperature=0.1, log=print, model=None, timeout=TIMEOUT_S):
         """Возвращает текст или None при любой ошибке (тогда сервер продолжает без модели)."""
@@ -207,7 +207,8 @@ class YandexLLM:
                 f"РАЗГОВОР:\n" + ("\n".join(lines) or "(начало)") +
                 f"\n\nФРАЗА ГОСТЯ: {question}\nЧЕРНОВИК ({draft_intent}): {draft}")
         system = CHAT_SYSTEM.format(name=persona["name"], venue=persona["venue"] or "")
-        out = await self.complete(system, user, 200, 0.5, log, model=model, timeout=6)
+        # модели «с рассуждением» (qwen) сначала думают: им нужен больший запас токенов
+        out = await self.complete(system, user, 1500 if "qwen" in model else 200, 0.5, log, model=model, timeout=8)
         if not out:
             return None
         m = re.search(r"\{.*\}", out, re.S)
