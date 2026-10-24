@@ -170,11 +170,11 @@ CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько �
 CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
 # экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
 CHAT_ECO_ALWAYS = {"order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
-                   "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy", "contains",
+                   "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
                    "about", "sound_check", "tech", "venue", "no_drinks"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
-                 "wine_pairing", "compare"}
+                 "wine_pairing", "compare", "contains"}
 _chat_busy = {}          # модель -> идёт запрос (у бесплатного GigaChat один запрос за раз)
 _chat_off_until = [0.0]
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
@@ -841,15 +841,27 @@ def chat_cards(heard, reply, state, history):
     return out[:8]
 
 
+def named_dish(heard, reply):
+    """Гость явно назвал блюдо, о котором ответили правила («сколько стоит рамен»), и не спрашивает «почему»."""
+    toks = tokens(heard)
+    if has_word(toks, "почему", "зачем", "откуда"):
+        return False
+    for i in getattr(reply, "dish_ids", None) or []:
+        for nt in bot.name_tokens.get(i, []):
+            for q in toks:
+                if len(q) >= 3 and (q == nt or (len(q) >= 5 and len(nt) >= 5 and q[:5] == nt[:5])):
+                    return True
+    return False
+
+
 async def chat_step(heard, reply, state, before, sess, model_key):
     """Модель ведёт разговор. Возвращает (новый Reply, via, usage) или None: тогда работает обычная схема."""
     model = CHAT_MODELS.get(model_key)
     if not model:
         return None
     eco = model_key.startswith("eco")
-    if eco and (reply.intent in CHAT_ECO_ALWAYS or
-                (reply.intent in CHAT_ECO_DISH and
-                 {d.id for d in bot.best_dishes(tokens(heard))} & set(getattr(reply, "dish_ids", None) or []))):
+    # заказ, счёт, аллергия, отзыв: только правила (модель может потерять отзыв или список аллергенов)
+    if reply.intent in CHAT_ECO_ALWAYS or (eco and reply.intent in CHAT_ECO_DISH and named_dish(heard, reply)):
         return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     history = sess["history"][-(6 if eco else 8):]
     ids = chat_cards(heard, reply, state, history)[:5 if eco else 8]
