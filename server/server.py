@@ -36,7 +36,7 @@
     ADMIN_TOKEN     пароль страницы «Платы» https://сервер/devices: состояние и журнал плат, тесты, настройки,
                     перезагрузка. Не задан = страница только для чтения по LOGS_TOKEN (без команд)
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
-    LLM_CHAT        разговорная Катя для всех столов: pro51 (по умолчанию, YandexGPT Pro 5.1), giga-ultra, alice... (см. CHAT_MODELS);
+    LLM_CHAT        разговорная Катя для всех столов: eco51 (по умолчанию: Pro 5.1, но не зовём, если правила уверены), pro51, giga-ultra, alice... (см. CHAT_MODELS);
                     off = старая схема. Нужен GIGACHAT_AUTH_KEY для giga-*. Ошибка или занятость модели = старая схема.
                     Токены: https://сервер/logs?key=КЛЮЧ&usage=1
     REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
@@ -165,7 +165,7 @@ CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-r
                "giga-ultra": "GigaChat-3-Ultra"}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
 # разговорная Катя для всех столов: ключ из CHAT_MODELS; off = старая схема (правила + пересказ моделью)
-CHAT_LIVE = os.environ.get("LLM_CHAT", "pro51").strip().lower()
+CHAT_LIVE = os.environ.get("LLM_CHAT", "eco51").strip().lower()
 CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько токенов потрачено (бесплатный запас GigaChat)
 CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
 # экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
@@ -841,17 +841,26 @@ def chat_cards(heard, reply, state, history):
     return out[:8]
 
 
+def same_word(q, nt):
+    """«рибаем» = «рибай», «карбонары» = «карбонара», но «молодец» != «молом»: отличается только окончание."""
+    if q == nt:
+        return len(q) >= 3
+    k = len(os.path.commonprefix([q, nt]))
+    return k >= 4 and k >= len(nt) - 1 and len(q) - k <= 2
+
+
 def named_dish(heard, reply):
     """Гость явно назвал блюдо, о котором ответили правила («сколько стоит рамен»), и не спрашивает «почему»."""
     toks = tokens(heard)
     if has_word(toks, "почему", "зачем", "откуда"):
         return False
-    for i in getattr(reply, "dish_ids", None) or []:
-        for nt in bot.name_tokens.get(i, []):
-            for q in toks:
-                if len(q) >= 3 and (q == nt or (len(q) >= 5 and len(nt) >= 5 and q[:5] == nt[:5])):
-                    return True
-    return False
+    named = set()    # блюда, названные редким словом из названия («рамен», «мачете», «рибай»)
+    for d in bot.dishes:
+        for nt in bot.name_tokens.get(d.id, []):
+            if bot.df.get(nt[:6], 9) <= 2 and any(same_word(q, nt) for q in toks):
+                named.add(d.id)
+    # «между рибаем и мачете»: названо блюдо, о котором правила не ответили — пусть решает модель
+    return bool(named) and named <= set(getattr(reply, "dish_ids", None) or [])
 
 
 async def chat_step(heard, reply, state, before, sess, model_key):
