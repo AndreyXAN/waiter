@@ -231,17 +231,6 @@ def few_names(names, limit=8):
     return ", ".join(names[:limit]) + f" и ещё {len(names) - limit}"
 
 
-def portion_price(d):
-    """«Порция 210 граммов, 950 рублей.» / «780 рублей за 100 граммов сырого веса, порция от 300 граммов.»"""
-    if d.price_per:
-        t = price_words(d) + (f", порция {say_volume(d.volume)}" if d.volume else "")
-    elif d.volume:
-        t = f"порция {say_volume(d.volume)}, {rub(d.price)}"
-    else:
-        t = rub(d.price)
-    return t[:1].upper() + t[1:] + "."
-
-
 def price_words(d):
     """«780 рублей» или «780 рублей за 100 граммов сырого веса» (если цена не за порцию)."""
     return rub(d.price) + (f" за {say_volume(d.price_per)}" if d.price_per else "")
@@ -859,11 +848,12 @@ class Assistant:
 
     @staticmethod
     def pitch(dish):
-        """Фраза официанта о блюде (колонка «История» = лист «Подача») и цена."""
+        """Фраза официанта о блюде (колонка «История» = лист «Подача»). Цену и вес не называем:
+        гость спросит сам, если блюдо заинтересует (так решил Андрей 2026-10-24)."""
         s = dish.story.strip()
         if s and s[-1] not in ".!?":
             s += "."
-        return f"{s} {portion_price(dish)}"
+        return s
 
     def availability_text(self, dish):
         if dish.available:
