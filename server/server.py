@@ -741,6 +741,8 @@ def chat_cards(heard, reply, state, history):
     ids += [d.id for d, _ in bot.match_dishes(tokens(heard))[:3]]
     recent = " ".join(h.get("reply", "") for h in history[-2:]).lower()
     ids += [d.id for d in bot.dishes if d.name.lower() in recent]
+    if len(set(ids)) < 3:   # гость спрашивает «вообще» (свидание, необычное): даём модели фирменные блюда
+        ids += [d.id for d in bot.dishes if d.hit][:6]
     out = []
     for i in ids:
         if i in bot.by_id and i not in out:
