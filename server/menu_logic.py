@@ -667,6 +667,9 @@ class Assistant:
             return self.unclear(state)
 
         # --- 1. вызов официанта ---
+        if self.is_call_waiter(toks) and has_word(toks, "счет", "счета", "рассчит", "расчет", "расчит"):
+            # «позови официанта, пусть принесёт счёт»: гость сам выбрал официанта, метку не предлагаем
+            return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True), state)
         if self.is_call_waiter(toks):
             return self.with_review(Reply("call_waiter", "Сейчас позову официанта. Он скоро подойдёт.",
                                           [action("call_waiter", "вызов официанта")]), state, after_order=True)
@@ -1125,9 +1128,19 @@ class Assistant:
         note = text.strip()[:300]
         src = state.pop("review_source", "after_bill")
         if bad:
-            return Reply("review", "Мне очень жаль. Я передала ваши слова официанту, он подойдёт и постарается "
-                                   "всё исправить. Спасибо, что сказали честно.",
-                         [dict(action("review", f"НЕДОВОЛЕН: {note}"), feedback=note, source=src)])
+            act = [dict(action("review", f"НЕДОВОЛЕН: {note}"), feedback=note, source=src)]
+            if len([t for t in toks if t not in ("нет", "не", "а", "ну", "очень", "мне", "все", "вообще")]) <= 1 and \
+                    not state.get("review_detail"):
+                # «нет, не понравилось»: спросим, что именно, — иначе ресторану нечего исправлять
+                state["review_detail"] = True
+                state["pending"] = "review"
+                state["review_source"] = src
+                return Reply("review", "Мне очень жаль. Расскажите, пожалуйста, что именно было не так? Я передам.",
+                             act)
+            # жалоба на самого официанта: не обещаем, что исправлять придёт он же
+            fix = "к вам подойдут и постараются всё исправить" if has_word(toks, "официант", "обслуж", "персонал") \
+                else "к вам подойдёт официант и постарается всё исправить"
+            return Reply("review", f"Мне очень жаль. Я передала ваши слова, {fix}. Спасибо, что сказали честно.", act)
         if good:
             return Reply("review", "Спасибо, очень приятно! Передам команде, им будет радостно.",
                          [dict(action("review", f"доволен: {note}"), feedback=note, source=src)])
@@ -1177,6 +1190,9 @@ class Assistant:
                 me = "Я помощник официанта" if name == "помощник" else f"Я {name}, помощник официанта"
                 return Reply("hello", f"Здравствуйте! {me}, помогу с меню. Спросите про любое блюдо "
                                       "или скажите, что вы любите, и я подскажу, что выбрать.")
+        if has_word(toks, "поздорова", "приветств", "представ") and not self.best_dishes(toks):
+            return Reply("hello", f"Здравствуйте! {'Я помощник официанта' if name == 'помощник' else f'Я {name}, помощник официанта'}, "
+                                  "помогу с меню. Спросите про любое блюдо или скажите, что вы любите, и я подскажу, что выбрать.")
         if toks[0] in GREET_WORDS and len(toks) > 1:
             rest = list(toks[1:])
             while rest and rest[0] in GREET_FILLER | {name.lower()}:
