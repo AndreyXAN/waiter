@@ -225,6 +225,54 @@ class YandexLLM:
         return res
 
 
+class GigaChatLLM(YandexLLM):
+    """GigaChat (Сбер) для сравнения на тестовых столах. Тот же complete(), что у YandexLLM.
+    GIGACHAT_AUTH_KEY: ключ авторизации из личного кабинета developers.sber.ru (Authorization key).
+    GIGACHAT_SCOPE: GIGACHAT_API_PERS (физлицо) или GIGACHAT_API_CORP (юрлицо).
+    Сертификаты Сбера выданы Russian Trusted Root CA (Минцифры): доверяем ему только для запросов к GigaChat."""
+
+    OAUTH = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+
+    def __init__(self, auth_key, scope="GIGACHAT_API_PERS", base=None, cafile=None):
+        super().__init__(auth_key, "", "GigaChat-2")
+        import ssl
+        self.scope = scope
+        self.base = (base or "https://gigachat.devices.sberbank.ru/api/v1").rstrip("/")
+        cafile = cafile or os.path.join(os.path.dirname(os.path.abspath(__file__)), "certs", "russian_trusted_root_ca.crt")
+        self.ctx = ssl.create_default_context(cafile=cafile)
+        self.token, self.token_until = "", 0
+
+    def _token(self):
+        import time
+        import uuid
+        if self.token and time.time() < self.token_until - 60:
+            return self.token
+        req = urllib.request.Request(self.OAUTH, data=f"scope={self.scope}".encode(), method="POST", headers={
+            "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json",
+            "RqUID": str(uuid.uuid4()), "Authorization": f"Basic {self.api_key}"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT_S, context=self.ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        self.token = data["access_token"]
+        exp = data.get("expires_at", 0)
+        self.token_until = exp / 1000 if exp > 1e11 else (exp or time.time() + 1500)   # миллисекунды
+        return self.token
+
+    def _call_sync(self, system, user, max_tokens, temperature, model=None, timeout=TIMEOUT_S):
+        body = json.dumps({
+            "model": model or self.model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "max_tokens": max_tokens,
+            "temperature": max(temperature, 0.01),
+        }).encode("utf-8")
+        req = urllib.request.Request(self.base + "/chat/completions", data=body, method="POST", headers={
+            "Content-Type": "application/json", "Accept": "application/json",
+            "Authorization": f"Bearer {self._token()}"})
+        with urllib.request.urlopen(req, timeout=timeout, context=self.ctx) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        self.last_usage = data.get("usage") or {}
+        return (data["choices"][0]["message"].get("content") or "").strip()
+
+
 def check_chat(question, draft, cards, out, dish_names, card_names):
     """Пустая строка, если свой ответ модели можно озвучить; иначе причина отказа."""
     if not out or len(out) > 230 or "\n" in out:

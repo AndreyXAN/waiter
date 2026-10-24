@@ -79,7 +79,7 @@ except ImportError:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError as err:
             log("Не удалось сохранить отзыв:", err)
-from llm import YandexLLM, spoken_limit, check_chat, trim_spoken
+from llm import YandexLLM, GigaChatLLM, spoken_limit, check_chat, trim_spoken
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
@@ -156,7 +156,9 @@ WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
 # «разговорная» Катя: пока только для проверки на столах «тест-…» (поле "chat" в тестовом сообщении)
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
-               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b"}
+               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b",
+               "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max"}
+giga = None   # GigaChat для сравнения: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
 SAVE_UNHEARD = int(os.environ.get("SAVE_UNHEARD", "20"))   # сколько последних таких фраз хранить; 0 = не хранить
 DIALOG_DIR = os.path.join(DATA_DIR, "dialogs")        # журнал разговоров: один файл .jsonl на день, только текст
@@ -761,10 +763,15 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     cards = "\n".join(dish_card(bot.by_id[i]) for i in ids)
     draft = reply.text if reply.intent not in ("out_of_scope", "unclear") else f"{reply.text} (программа не поняла фразу)"
     persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
-    llm.last_error = ""
-    res = await llm.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log)
+    brain = llm
+    if model_key.startswith("giga"):
+        if not giga:
+            return reply, f"chat_{model_key}_error", {"error": "нет GIGACHAT_AUTH_KEY в /etc/waiter/env"}
+        brain = giga
+    brain.last_error = ""
+    res = await brain.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log)
     if not res:
-        return reply, f"chat_{model_key}_error", {"error": llm.last_error}
+        return reply, f"chat_{model_key}_error", {"error": brain.last_error}
     usage, do = res.get("usage", {}), res["do"]
     via = f"chat_{model_key}_{do}"
     if do == "draft":
@@ -1821,7 +1828,7 @@ async def main():
         yandex = Yandex()
     except ImportError as err:
         sys.exit(f"Не установлена библиотека: {err}\nВыполните: py -3.13 -m pip install yandexcloud websockets openpyxl")
-    global llm
+    global llm, giga
     if USE_LLM:
         if not (API_KEY and FOLDER_ID):
             log("ВНИМАНИЕ: LLM=1, но не заданы YC_API_KEY и YC_FOLDER_ID: языковая модель выключена.")
@@ -1830,6 +1837,13 @@ async def main():
             log(f"Языковая модель: {LLM_MODEL}; понимание фраз: {'вкл' if LLM_UNDERSTAND else 'выкл'}, "
                 f"ответы как у официанта: {'вкл' if LLM_WAITER else 'выкл'}, "
                 f"старое оформление ответов: {'вкл' if LLM_REPHRASE else 'выкл'}")
+    if os.environ.get("GIGACHAT_AUTH_KEY"):
+        try:
+            giga = GigaChatLLM(os.environ["GIGACHAT_AUTH_KEY"], os.environ.get("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
+                               os.environ.get("GIGACHAT_BASE"))
+            log("GigaChat подключён для сравнения на тестовых столах")
+        except Exception as err:
+            log("ОШИБКА GigaChat:", err)
     if not yandex.enabled:
         log("ВНИМАНИЕ: YC_API_KEY не задан. Работает только режим текста (--text / --chat в test_client.py), "
             "без распознавания и озвучки.")
