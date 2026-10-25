@@ -171,7 +171,7 @@ CHAT_PAUSE_S = 3600      # модель сказала «кончились то
 # экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
 CHAT_ECO_ALWAYS = {"order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
-                   "about", "sound_check", "tech", "venue", "no_drinks"}
+                   "about", "sound_check", "tech", "venue", "no_drinks", "service"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
@@ -629,6 +629,9 @@ llm = None
 # Память столов: живёт, пока официант не отметит новых гостей
 # --------------------------------------------------------------------------
 
+SEAT_IDLE = 3 * 3600   # столько секунд тишины за столом = новые гости
+
+
 class TableSessions:
     """Для каждого стола: состояние диалога (последнее блюдо, аллергии, заказы) и история реплик.
     Сохраняется в файл, поэтому переживает перезапуск сервера. Голос не хранится, только текст."""
@@ -644,6 +647,11 @@ class TableSessions:
 
     def get(self, table):
         key = str(table)
+        old = self.data.get(key)
+        if old and time.time() - old.get("last_ts", time.time()) > SEAT_IDLE:
+            # стол молчал несколько часов: это уже другие гости, даже если официант не отметил посадку
+            # (иначе «отзыв уже спрашивали» и заказы остаются от вчерашних гостей)
+            self.data.pop(key, None)
         if key not in self.data:
             self.data[key] = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "state": {}, "history": []}
         return self.data[key]
@@ -652,6 +660,7 @@ class TableSessions:
         sess = self.get(table)
         sess["history"].append({"time": time.strftime("%H:%M:%S"), "guest": heard,
                                 "intent": reply.intent, "reply": reply.text})
+        sess["last_ts"] = time.time()
         self.save()
 
     def reset(self, table):
