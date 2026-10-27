@@ -144,6 +144,7 @@ function renderRequests() {
     b.addEventListener("click", () => send({ type: "request_done", id: r.id }));
     c.append(top, kind, txt);
     if (r.guest) c.append(g);
+    if (r.taken_by) { const tk = document.createElement("div"); tk.className = "req-guest"; tk.textContent = "Принял: " + r.taken_by; c.append(tk); }
     c.append(b);
     box.append(c);
   });
@@ -222,6 +223,8 @@ function connect() {
       requests.push(Object.assign({ fresh: true }, m));
       renderRequests(); ding();
       setTimeout(() => { const r = requests.find((x) => x.id === m.id); if (r) { r.fresh = false; renderRequests(); } }, 30000);
+    } else if (m.type === "request_taken") {
+      const r = requests.find((x) => x.id === m.id); if (r) { r.taken_by = m.by; renderRequests(); }
     } else if (m.type === "request_done") {
       requests = requests.filter((r) => r.id !== m.id); renderRequests();
     } else if (m.type === "devices") {

@@ -1,0 +1,55 @@
+package ru.waiter.watch
+
+import android.app.Activity
+import android.os.Bundle
+import android.text.InputType
+import android.widget.EditText
+import android.widget.ScrollView
+import android.widget.Toast
+
+/**
+ * Адрес сервера, пароль официанта и имя. Вводится один раз.
+ * Можно не печатать на часах, а передать с компьютера:
+ *   adb shell am start -n ru.waiter.watch/.SettingsActivity --es key ПАРОЛЬ --es name Имя [--es server https://...]
+ */
+class SettingsActivity : Activity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val cfg = Prefs(this)
+
+        val fromAdb = intent.getStringExtra("key")
+        if (fromAdb != null) {
+            cfg.key = fromAdb
+            intent.getStringExtra("name")?.let { cfg.name = it }
+            intent.getStringExtra("server")?.let { cfg.server = it }
+            WaiterService.start(this, WaiterService.ACTION_RECONNECT)
+            Toast.makeText(this, "Настройки сохранены", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
+
+        val col = Ui.column(this)
+        fun field(label: String, value: String, type: Int): EditText {
+            col.addView(Ui.text(this, label, 12f, Ui.MUTED))
+            return EditText(this).apply { setText(value); inputType = type; textSize = 15f; isSingleLine = true }
+                .also { col.addView(it) }
+        }
+        col.addView(Ui.text(this, "Настройки", 18f, bold = true, center = true))
+        val name = field("Ваше имя", cfg.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
+        val key = field("Пароль официанта", cfg.key, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        val server = field("Сервер", cfg.server, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
+        col.addView(Ui.button(this, "Сохранить", Ui.GREEN) {
+            cfg.name = name.text.toString()
+            cfg.key = key.text.toString()
+            cfg.server = server.text.toString().ifBlank { Prefs.DEFAULT_SERVER }
+            if (cfg.key.isEmpty()) {
+                Toast.makeText(this, "Нужен пароль официанта", Toast.LENGTH_SHORT).show()
+            } else {
+                WaiterService.start(this, WaiterService.ACTION_RECONNECT)
+                finish()
+            }
+        })
+        setContentView(ScrollView(this).apply { addView(col) })
+    }
+}
