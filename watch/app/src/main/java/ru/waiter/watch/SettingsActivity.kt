@@ -1,6 +1,7 @@
 package ru.waiter.watch
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
 import android.widget.EditText
@@ -17,17 +18,7 @@ class SettingsActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val cfg = Prefs(this)
-
-        val fromAdb = intent.getStringExtra("key")
-        if (fromAdb != null) {
-            cfg.key = fromAdb
-            intent.getStringExtra("name")?.let { cfg.name = it }
-            intent.getStringExtra("server")?.let { cfg.server = it }
-            WaiterService.start(this, WaiterService.ACTION_RECONNECT)
-            Toast.makeText(this, "Настройки сохранены", Toast.LENGTH_SHORT).show()
-            finish()
-            return
-        }
+        if (saveFromAdb(intent)) return
 
         val col = Ui.column(this)
         fun field(label: String, value: String, type: Int): EditText {
@@ -53,5 +44,24 @@ class SettingsActivity : Activity() {
             }
         })
         setContentView(ScrollView(this).apply { addView(col) })
+    }
+
+    // экран настроек уже открыт, а с компьютера пришли новые: берём их, а не ждём onCreate
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        saveFromAdb(intent)
+    }
+
+    private fun saveFromAdb(i: Intent): Boolean {
+        val key = i.getStringExtra("key")?.trim() ?: return false
+        val cfg = Prefs(this)
+        if (key.isNotEmpty()) cfg.key = key
+        i.getStringExtra("name")?.let { cfg.name = it }
+        i.getStringExtra("server")?.let { cfg.server = it }
+        WaiterService.start(this, WaiterService.ACTION_RECONNECT)
+        Toast.makeText(this, if (key.isEmpty()) "Пароль пустой, не сохранён" else "Настройки сохранены",
+            Toast.LENGTH_SHORT).show()
+        finish()
+        return true
     }
 }
