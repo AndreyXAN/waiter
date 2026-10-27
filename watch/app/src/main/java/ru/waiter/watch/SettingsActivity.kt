@@ -37,11 +37,13 @@ class SettingsActivity : Activity() {
         }
         col.addView(Ui.text(this, "Настройки", 18f, bold = true, center = true))
         val name = field("Ваше имя", cfg.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
-        val key = field("Пароль официанта", cfg.key, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        // пароль не показываем и не подставляем: на часах его легко случайно стереть; пустое поле = прежний пароль
+        val key = field(if (cfg.key.isEmpty()) "Пароль официанта" else "Новый пароль (пусто = не менять)", "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         val server = field("Сервер", cfg.server, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         col.addView(Ui.button(this, "Сохранить", Ui.GREEN) {
             cfg.name = name.text.toString()
-            cfg.key = key.text.toString()
+            if (key.text.isNotBlank()) cfg.key = key.text.toString()
             cfg.server = server.text.toString().ifBlank { Prefs.DEFAULT_SERVER }
             if (cfg.key.isEmpty()) {
                 Toast.makeText(this, "Нужен пароль официанта", Toast.LENGTH_SHORT).show()
