@@ -171,7 +171,8 @@ CHAT_PAUSE_S = 3600      # модель сказала «кончились то
 # экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
 CHAT_ECO_ALWAYS = {"order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
-                   "about", "sound_check", "tech", "venue", "no_drinks", "service"}
+                   "about", "sound_check", "tech", "venue", "no_drinks", "service",
+                   "complaint", "relay_ask", "tips", "modify"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
@@ -930,6 +931,9 @@ async def chat_step(heard, reply, state, before, sess, model_key):
             return (bot.out_of_scope(state) if reply.intent not in WAITER_INTENTS else reply), via + "_rejected", usage
         r = type("R", (), {})()
         r.intent, r.text, r.actions, r.ask_review, r.dish_ids = "chat", text, [], False, ids
+        if state.get("pending") == "suggest_waiter" and "официант" not in text.lower():
+            # черновик спрашивал «Позвать официанта?», а модель ответила по-своему: «да» дальше — не вызов
+            state.pop("pending", None)
         return r, via, usage
     if do == "cancel":
         if reply.intent == "order_cancel":
