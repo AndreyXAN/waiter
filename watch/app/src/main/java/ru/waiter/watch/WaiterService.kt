@@ -213,7 +213,12 @@ class WaiterService : Service() {
             }
             "error" -> if (m.optString("where") == "auth") {
                 authFailed = true
-                Store.setStatus(false, "Нужен пароль официанта")
+                val msg = m.optString("message")
+                Store.setStatus(false, when {
+                    msg.contains("попыток") -> "Много неверных паролей, подождите 15 минут"
+                    msg.contains("неверный") -> "Пароль не подошёл"
+                    else -> "Это не пароль официанта"
+                })
                 gen++
                 ws?.cancel()
             }
