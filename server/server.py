@@ -108,7 +108,7 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")      # панель «Платы
 AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
-WAITER_ONLY = {"seat", "new_guests", "request_done", "history"}
+WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history"}
 
 
 def connection_path(ws, path=None):
@@ -1524,6 +1524,15 @@ async def handle(ws, path=None):
                     open_requests.remove(r)
                     log(f"Заявка {rid} (стол {r['table']}) выполнена")
                 await broadcast_waiters({"type": "request_done", "id": rid})
+
+            elif kind == "request_take":
+                # официант нажал «Принял» (на часах): остальные видят, что заявка уже не их
+                rid = msg.get("id")
+                who = str(msg.get("name") or "официант").strip()[:40] or "официант"
+                for r in [r for r in open_requests if r["id"] == rid]:
+                    r["taken_by"] = who
+                    log(f"Заявку {rid} (стол {r['table']}) принял: {who}")
+                await broadcast_waiters({"type": "request_taken", "id": rid, "by": who})
 
             elif kind == "history":
                 t_h = msg.get("table", table)
