@@ -22,6 +22,7 @@
     TTS_CACHE_DIR, USAGE_FILE  папка озвученных ответов и файл учёта расходов (по умолчанию рядом с памятью столов)
     DEVICE_TOKEN  пароль устройств на столах (и тестовой страницы стола)
     WAITER_TOKEN  пароль приложения официанта (даёт и права устройства)
+    AUTH_MAX_FAILS, AUTH_LOCK_S  защита от подбора пароля: после 5 неверных попыток адрес ждёт 900 с
                   Если пароли заданы, клиент подключается по адресу  ws(s)://сервер/?token=ПАРОЛЬ.
                   Без паролей сервер открыт всем: так можно только дома, в своей сети.
     SERVER_TOKEN  старая настройка: один пароль сразу для всех
@@ -109,6 +110,45 @@ AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
 WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history"}
+
+
+# Защита от подбора короткого пароля: после AUTH_MAX_FAILS неверных попыток с одного адреса
+# этот адрес AUTH_LOCK_S секунд не может войти ни с каким коротким паролем (даже верным).
+# Пустой и длинный (от 12 знаков) неверный пароль не считаются: у всего зала один внешний адрес,
+# и плата со старым паролем устройства не должна запирать официантов.
+AUTH_MAX_FAILS = int(os.environ.get("AUTH_MAX_FAILS", "5"))
+AUTH_LOCK_S = int(os.environ.get("AUTH_LOCK_S", "900"))
+_auth_fails = {}    # адрес -> [число неудач, время первой неудачи или начала блокировки]
+
+
+def client_ip(headers, peer=None):
+    """Адрес клиента: за Caddy настоящий адрес последним в X-Forwarded-For, иначе адрес соединения."""
+    fwd = (headers.get("X-Forwarded-For", "") if headers else "") or ""
+    if fwd.strip():
+        return fwd.split(",")[-1].strip()
+    return str(peer[0]) if isinstance(peer, (tuple, list)) and peer else str(peer or "?")
+
+
+def checked_rights(path, ip):
+    """token_rights с защитой от подбора. Возвращает (права или None, адрес заблокирован)."""
+    tok = (parse_qs(urlparse(path).query).get("token") or [""])[0]
+    short = 0 < len(tok) < 12
+    now = time.time()
+    rec = _auth_fails.get(ip)
+    if rec and now - rec[1] > AUTH_LOCK_S:
+        _auth_fails.pop(ip, None)
+        rec = None
+    if short and rec and rec[0] >= AUTH_MAX_FAILS:
+        return None, True
+    rights = token_rights(path)
+    if rights is None and short:
+        if rec is None:
+            rec = _auth_fails[ip] = [0, now]
+        rec[0] += 1
+        if rec[0] >= AUTH_MAX_FAILS:
+            rec[1] = now
+            log(f"ВНИМАНИЕ: {rec[0]} неверных паролей с адреса {ip}: не пускаю его {AUTH_LOCK_S // 60} мин")
+    return rights, False
 
 
 def connection_path(ws, path=None):
@@ -1209,11 +1249,14 @@ def devices_api_response(path, headers):
 
 async def handle(ws, path=None):
     peer = getattr(ws, "remote_address", None)
-    rights = token_rights(connection_path(ws, path))
+    req = getattr(ws, "request", None)
+    ip = client_ip(getattr(req, "headers", None) or getattr(ws, "request_headers", None), peer)
+    rights, locked = checked_rights(connection_path(ws, path), ip)
     if rights is None:
-        log("Отклонено подключение с неверным паролем", peer)
+        log("Отклонено подключение с неверным паролем" + (" (адрес заблокирован за подбор)" if locked else ""), ip)
         try:
-            await send_json(ws, {"type": "error", "where": "auth", "message": "неверный пароль"})
+            await send_json(ws, {"type": "error", "where": "auth", "message": "неверный пароль"
+                                 + (": слишком много попыток, подождите 15 минут" if locked else "")})
             await ws.close(4001, "auth")
         except Exception:
             pass
@@ -1889,9 +1932,9 @@ async def firmware_watch():
         last = ver
 
 
-def firmware_response(path):
+def firmware_response(path, ip="?"):
     """Ответ на GET /firmware/firmware.bin?token=ПАРОЛЬ_УСТРОЙСТВА: (статус, тип, тело, доп. заголовки)."""
-    if token_rights(path) is None:
+    if checked_rights(path, ip)[0] is None:
         return HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"forbidden", {}
     info = firmware_info()
     if not info:
@@ -1913,7 +1956,8 @@ def process_request(*args):
         return None
     extra = {}
     if path.split("?")[0] == "/firmware/firmware.bin":
-        status, ctype, body, extra = firmware_response(path)
+        status, ctype, body, extra = firmware_response(
+            path, client_ip(headers, getattr(a, "remote_address", None) if new_api else None))
     elif path.split("?")[0] in ("/devices", "/devices/"):
         status, ctype, body = HTTPStatus.OK, "text/html; charset=utf-8", DEVICES_PAGE.encode()
         extra = {"Cache-Control": "no-store"}
