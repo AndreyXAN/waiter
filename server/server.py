@@ -92,7 +92,7 @@ except ImportError:
             log("Не удалось сохранить отзыв:", err)
 from llm import YandexLLM, GigaChatLLM, spoken_limit, check_chat, trim_spoken
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
-    TTS_PAUSE
+    TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
 TTS_ENDPOINT = "tts.api.cloud.yandex.net:443"
@@ -169,7 +169,7 @@ WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
 # «разговорная» Катя: модели по ключу (LLM_CHAT для гостей, поле "chat" на тестовых столах)
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
-               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b", "eco51": "yandexgpt-5.1", "deepseek": "deepseek-v4.1-flash",
+               "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b", "eco51": "yandexgpt-5.1", "free51": "yandexgpt-5.1", "deepseek": "deepseek-v4.1-flash",
                "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max",
                "giga-ultra": "GigaChat-3-Ultra"}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
@@ -185,6 +185,10 @@ CHAT_ECO_ALWAYS = {"cart_order", "order", "order_cancel", "order_dup", "order_cl
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
+# свободный разговор (ключи free*): модель ведёт разговор сама, правила оформляют заказ и проверяют аллергены;
+# эти ответы правил остаются как есть, модель не зовём
+FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
+             "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat"}
 _chat_busy = {}          # модель -> идёт запрос (у бесплатного GigaChat один запрос за раз)
 _chat_off_until = [0.0]
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
@@ -1437,6 +1441,163 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     return r2, via, usage
 
 
+def free_menu_text():
+    """Меню для свободного разговора: вина с сортом и цветом, чтобы модель могла их сравнить."""
+    groups = {}
+    for d in bot.dishes:
+        groups.setdefault(d.category, []).append(f"{d.name} ({d.composition})" if d.category == WINE_CATEGORY else d.name)
+    return "\n".join(f"{c}: " + "; ".join(n) for c, n in groups.items())
+
+
+def free_dish(name):
+    """Блюдо по названию от модели: точное или единственное подходящее («Филадельфия сет» без «40 штук»)."""
+    name = str(name or "").strip()
+    d = bot.by_name.get(name.lower()) or bot.by_name.get(name.replace("«", "").replace("»", "").lower())
+    if d:
+        return d
+    found = named_dishes(name)
+    if len(found) == 1:
+        return bot.by_id.get(next(iter(found)))
+    m = bot.match_dishes(tokens(name))[:2]
+    return m[0][0] if m and (len(m) == 1 or m[0][1] >= 1.5 * m[1][1]) else None
+
+
+def free_known(heard, before, sess):
+    """Блюда, которые гость может заказать словами «давай его»: названные сейчас, предложенные и из последних реплик."""
+    def said(text):
+        return set(named_dishes(text)) | {d.id for d in bot.dishes if d.name.lower() in text.lower()} | \
+            {d.id for d, _ in bot.match_dishes(tokens(text))[:3]}
+    known = said(heard) | set(before.get("suggested") or []) | {before.get("last_dish")}
+    for h in sess["history"][-4:]:
+        known |= said(h.get("reply", "")) | said(h.get("guest", ""))
+    return known
+
+
+async def free_step(heard, reply, state, before, sess, model_key):
+    """Свободный разговор: модель отвечает сама и говорит, что заказать; заказ и аллергены делают правила.
+    Возвращает (Reply, via, usage) или (None, via, info): тогда работает обычная схема."""
+    model = CHAT_MODELS.get(model_key)
+    toks = tokens(heard)
+    if reply.intent in FREE_KEEP:
+        return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
+    po = before.get("pending_order")
+    po_ids = {it["dish_id"] for it in po["items"]} if po else set()
+    other_dish = any(d.id not in po_ids for d, _ in bot.match_dishes(toks)[:1])
+    # короткий ответ на вопрос правил («средняя», «да», «нет») — правила знают, что спрашивали
+    if (po or before.get("pending")) and len(toks) <= 4 and not (po and other_dish) and \
+            reply.intent not in ("out_of_scope", "unclear", "clarify", "not_in_menu"):
+        return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
+    history = sess["history"][-6:]
+    ids = chat_cards(heard, reply, state, history)
+    ids += [i for i in getattr(reply, "dish_ids", None) or [] if i not in ids][:4]
+    cards = "\n".join(dish_card(bot.by_id[i]) for i in ids[:10])
+    ordered = ", ".join(f"{o['name']} × {o.get('qty', 1)}" for o in before.get("orders") or [])
+    persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
+    brain = giga if model_key.startswith("giga") else llm
+    if not brain:
+        return None, f"chat_{model_key}_error", {"error": "модель не подключена"}
+    brain.last_error = ""
+    res = await brain.free_chat(heard, reply.text, cards, free_menu_text(), ordered, history, persona, model, log)
+    if not res:
+        err = brain.last_error or "нет ответа"
+        chat_usage_add(model_key, {}, err)
+        return None, f"chat_{model_key}_error", {"error": err}
+    usage = res["usage"]
+    chat_usage_add(model_key, usage)
+    via = f"chat_{model_key}"
+    notes = []
+    state2 = copy.deepcopy(before)
+    if state.get("allergens"):
+        state2["allergens"] = list(state["allergens"])   # «у меня аллергия на орехи» правила уже запомнили
+    head, tail, actions, order_items = [], [], [], []
+    if po and other_dish:
+        # гость не ответил на «Прожарка?», а заговорил о другом: заказ уходит, детали уточнит официант
+        act, phrase = bot.finish_order(state2, "уточнить у гостя")
+        if act:
+            actions.append(act)
+            head.append(phrase + " Детали уточнит официант.")
+    elif po:
+        # «средняя, и вина к нему посоветуйте»: ответ на уточнение уже разобрали правила
+        state2 = copy.deepcopy(state)
+        head.append(reply.text)
+        actions += reply.actions
+    allergy, a_state = reply, state
+    if reply.intent != "allergy" and has_word(toks, "аллерг", "непереносим"):
+        # «аллергия на орехи, и закажи филадельфию»: правила могли ответить про заказ, аллергию разбираем отдельно
+        a_state = copy.deepcopy(before)
+        a_state.pop("pending_order", None)
+        allergy = bot.answer(heard, a_state)
+    if allergy.intent == "allergy":
+        head.append(allergy.text)   # про аллергены говорят только правила
+        actions += [a for a in allergy.actions if a["type"] == "suggest_waiter"]
+        state2["allergens"] = list(a_state.get("allergens") or [])
+        state2["pending"] = a_state.get("pending")
+    for name in res["cancel"]:
+        d = free_dish(name)
+        if d and any(o["dish_id"] == d.id for o in state2.get("orders") or []):
+            r = bot.answer(f"Не хочу {d.name}", state2)
+            if r.intent == "order_cancel":
+                head.append(r.text)
+                actions += r.actions
+    asked = has_word(toks, *REQUEST_VERBS) or bool(set(toks) & APPROVE_WORDS) or has_word(toks, "бер", "возьм", "оставь", "закажи")
+    known = free_known(heard, before, sess)
+    for o in res["order"]:
+        d = free_dish(o.get("dish"))
+        if not d:
+            notes.append(f"нет в меню: {o.get('dish')}")
+            continue
+        if not asked or d.id not in known:
+            notes.append(f"не просил: {d.name}")   # заказывать за гостя нельзя
+            continue
+        try:
+            qty = max(1, min(20, int(o.get("qty") or 1)))
+        except (TypeError, ValueError):
+            qty = 1
+        r = bot.answer(f"Принесите {qty} {d.name}" if qty > 1 else f"Принесите {d.name}", state2)
+        if r.intent == "order":
+            order_items.append(d.name + (f", {qty} порции" if qty > 1 else ""))
+            warn = [x for x in re.split(r"(?<=[.!?])\s+", r.text) if x.startswith(("Обратите", "Я предупредила"))]
+            tail += warn
+            actions += r.actions
+        elif r.intent == "order_clarify":
+            tail.append(r.text)   # «Прожарка: ...?» — вопрос в конце
+            actions += r.actions
+        else:
+            notes.append(f"правила не заказали {d.name}: {r.intent}")
+    say = trim_spoken(" ".join(res["say"].replace("«", "").replace("»", "").split()))
+    if say:
+        why = check_chat(heard, reply.text, cards, say, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
+        if why:
+            notes.append(f"отклонено ({why}): {say}")
+            say = ""
+    if not (head or order_items or tail or say):
+        # модель ничего годного не сказала: обычная схема
+        return None, via + "_rejected", dict(usage, rejected="; ".join(notes) or "пусто")
+    confirm = ("Записала и передала официанту: " + ", ".join(order_items) + ".") if order_items else ""
+    text = " ".join(x for x in head + [confirm, say] + tail if x)
+    r = type("R", (), {})()
+    r.intent = "free_order" if order_items or any(a["type"] in ("order", "cancel") for a in actions) else "chat"
+    r.text, r.ask_review = text, False
+    # одна заявка на заказ вместо нескольких
+    orders = [a for a in actions if a["type"] == "order"]
+    if len(orders) > 1:
+        merged = dict(orders[0], text="заказ: " + ", ".join(a["text"].split(": ", 1)[-1] for a in orders),
+                      items=[it for a in orders for it in a.get("items") or []])
+        actions = [a for a in actions if a["type"] != "order"] + [merged]
+    r.actions = actions
+    named = list(named_dishes(say)) if say else []
+    r.dish_ids = named or ids[:3]
+    if named:
+        state2["suggested"] = named
+        state2["last_dish"] = named[0]
+    state.clear()
+    state.update(state2)
+    if notes:
+        usage = dict(usage, rejected="; ".join(notes))
+    log(f"   свободный разговор: заказ {order_items}, отмена {res['cancel']}, заметки {notes}")
+    return r, via, usage
+
+
 async def flush_order(table, why):
     """Гость не ответил на уточнение (прожарка, молоко...): заказ всё равно уходит официанту.
     Возвращает фразу для гостя или пустую строку."""
@@ -1479,7 +1640,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     usage = None
     chat_info = None
     if chat_key and reply.intent != "repeat":
-        done = await chat_step(heard, reply, state, before, sess, chat_key)
+        step = free_step if chat_key.startswith("free") else chat_step
+        done = await step(heard, reply, state, before, sess, chat_key)
         if done and done[0] is None:
             via, chat_info = done[1], done[2]   # модель не ответила: дальше обычная схема
         elif done:
