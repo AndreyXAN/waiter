@@ -41,6 +41,11 @@
                     Токены: https://сервер/logs?key=КЛЮЧ&usage=1
     REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
                     подробности в feedback.py
+    CABINET_DB      база кабинета ресторанов (cabinet/), по умолчанию cabinet/cabinet.db рядом с памятью столов.
+                    Из неё: включённое меню и настройки каждого ресторана, ключи плат (?token=tbl_...), коды официантов.
+                    Нет базы — один ресторан, как раньше. Меню в кабинете не включено — меню из MENU_FILE.
+    CABINET_LEGACY_ID  ресторан, к которому относятся общие пароли DEVICE_TOKEN/WAITER_TOKEN и старые платы;
+                    по умолчанию первый созданный в кабинете
     FIRMWARE_FILE   файл прошивки для плат на столах, по умолчанию firmware/firmware.bin рядом с server.py.
                     Платы со старой версией сами скачают его, когда за столом минуту тихо (см. firmware_info)
 """
@@ -49,6 +54,7 @@ import array
 import asyncio
 import base64
 import collections
+import contextvars
 import copy
 import hashlib
 import hmac
@@ -58,6 +64,7 @@ import os
 import random
 import re
 import socket
+import sqlite3
 import sys
 import time
 import wave
@@ -622,7 +629,6 @@ def explain_grpc_error(err):
 # --------------------------------------------------------------------------
 
 yandex = None
-bot = None
 llm = None
 
 
@@ -678,26 +684,227 @@ class TableSessions:
             log("Не удалось сохранить память столов:", err)
 
 
+# --------------------------------------------------------------------------
+# Рестораны из кабинета (cabinet/): меню, ключи плат, коды официантов
+# --------------------------------------------------------------------------
+# Кабинет хранит всё в своей базе SQLite; сервер только читает её. Если кабинета нет, всё работает по-старому.
+# Стол внутри сервера называется ключом: у «старого» ресторана (тот, к которому относятся общие пароли
+# DEVICE_TOKEN и WAITER_TOKEN, — первый созданный в кабинете или CABINET_LEGACY_ID) это просто номер, «5»,
+# как раньше (память столов, журналы, панель «Платы» не меняются); у остальных ресторанов — «r2-5».
+# Официанту ключ не показывается: он видит и присылает номер стола своего ресторана.
+CABINET_DB = os.environ.get("CABINET_DB", os.path.join(DATA_DIR, "cabinet", "cabinet.db"))
+CABINET_LEGACY_ID = os.environ.get("CABINET_LEGACY_ID", "")
+CABINET_CACHE_S = 5          # так часто перечитываем, какое меню включено в кабинете
+TABLE_KEY_RE = re.compile(r"^r(\d+)-(.+)$")
+
+
+class Cabinet:
+    def __init__(self, path):
+        self.path = path
+        self._legacy = (0, None)
+
+    def q(self, sql, *args):
+        """Строки из базы кабинета; нет базы или ошибка — пустой список (сервер работает по-старому)."""
+        if not os.path.exists(self.path):
+            return []
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % self.path, uri=True, timeout=2)
+            try:
+                con.row_factory = sqlite3.Row
+                return [dict(r) for r in con.execute(sql, args).fetchall()]
+            finally:
+                con.close()
+        except sqlite3.Error as err:
+            log("Кабинет: не читается база", self.path, err)
+            return []
+
+    def legacy_rid(self):
+        """Ресторан, к которому относятся общие пароли и старые платы."""
+        if CABINET_LEGACY_ID.isdigit():
+            return int(CABINET_LEGACY_ID)
+        at, rid = self._legacy
+        if time.time() - at > CABINET_CACHE_S:
+            rows = self.q("SELECT MIN(id) AS id FROM restaurants")
+            rid = rows[0]["id"] if rows else None
+            self._legacy = (time.time(), rid)
+        return rid
+
+    def device(self, token):
+        rows = self.q("SELECT restaurant_id, number FROM tables WHERE device_key_hash = ?",
+                      hashlib.sha256(token.encode()).hexdigest())
+        return rows[0] if rows else None
+
+    def waiter(self, token):
+        code = "".join(ch for ch in token.upper() if ch.isalnum())
+        code = code[:4] + "-" + code[4:] if len(code) == 8 else code
+        rows = self.q("SELECT id, restaurant_id, name FROM waiters WHERE code_hash = ? AND active = 1",
+                      hashlib.sha256(code.encode()).hexdigest())
+        return rows[0] if rows else None
+
+    def restaurant(self, rid):
+        rows = self.q("SELECT r.*, m.file AS menu_file FROM restaurants r "
+                      "LEFT JOIN menus m ON m.restaurant_id = r.id AND m.active = 1 AND m.ok = 1 WHERE r.id = ?", rid)
+        return rows[0] if rows else None
+
+
+cabinet = Cabinet(CABINET_DB)
+current_rid = contextvars.ContextVar("current_rid", default=None)   # ресторан текущего подключения
+default_brain = None      # меню из MENU_FILE: если в кабинете меню не включено (или кабинета нет)
+_brains = {}              # ресторан -> {"at", "file", "mtime", "brain"}
+
+
+class Brain:
+    def __init__(self, bot_, venue_):
+        self.bot, self.venue = bot_, venue_
+
+
+def load_brain(path):
+    dishes = load_menu(path)
+    b = Assistant(dishes)
+    v = load_venue(path)
+    v["menu_name"] = v.get("name", "")     # название из листа «Заведение» главнее названия в кабинете
+    b.assistant_name = v.get("assistant") or "помощник"
+    return Brain(b, v)
+
+
+def brain_for(rid):
+    """Меню и заведение ресторана: включённое в кабинете меню, иначе прежнее (MENU_FILE)."""
+    if rid is None:
+        return default_brain
+    c = _brains.get(rid)
+    if c and time.time() - c["at"] < CABINET_CACHE_S:
+        return c["brain"]
+    r = cabinet.restaurant(rid)
+    path = os.path.join(os.path.dirname(CABINET_DB), "restaurants", str(int(rid)), r["menu_file"]) \
+        if r and r.get("menu_file") else ""
+    try:
+        mtime = os.path.getmtime(path) if path else 0
+    except OSError:
+        mtime, path = 0, ""
+    brain = c["brain"] if c and c["file"] == path and c["mtime"] == mtime else None
+    if brain is None and path:
+        try:
+            brain = load_brain(path)
+            log(f"Ресторан {rid}: меню из кабинета, {len(brain.bot.dishes)} блюд")
+        except Exception as err:      # проверенное кабинетом меню не должно падать, но Катя важнее
+            log(f"Ресторан {rid}: меню из кабинета не читается ({err}), работаю по прежнему меню")
+            path, brain = "", None
+    if brain is None:
+        brain = default_brain if rid == cabinet.legacy_rid() else Brain(Assistant([]), {})
+    elif r:
+        # настройки из кабинета (перечитываются вместе с меню): имя помощника, название, приветствие
+        if r.get("assistant"):
+            brain.bot.assistant_name = r["assistant"]
+            brain.venue["assistant"] = r["assistant"]
+        brain.venue["name"] = brain.venue.get("menu_name") or r.get("name") or ""
+        brain.venue["greeting"] = r.get("greeting") or ""
+    _brains[rid] = {"at": time.time(), "file": path, "mtime": mtime, "brain": brain}
+    return brain
+
+
+def current_brain():
+    rid = current_rid.get()
+    return brain_for(rid if rid is not None else cabinet.legacy_rid())
+
+
+class _CurrentBot:
+    """bot.xxx — помощник того ресторана, с которым идёт разговор (по подключению)."""
+    def __getattr__(self, name):
+        return getattr(current_brain().bot, name)
+
+
+bot = _CurrentBot()
+
+
+class _CurrentVenue:
+    def get(self, key, default=None):
+        return current_brain().venue.get(key, default)
+
+    def __getitem__(self, key):
+        return current_brain().venue[key]
+
+
+def seat_welcome():
+    v = current_brain().venue
+    return v.get("greeting") or welcome_text(v)
+
+
+def identify(path):
+    """Кто подключился: (права, ресторан, стол платы или None, имя официанта).
+    Ключ платы из кабинета — плата конкретного стола; код официанта — официант своего ресторана;
+    общие пароли (DEVICE_TOKEN, WAITER_TOKEN ...) — как раньше, «старый» ресторан."""
+    tok = (parse_qs(urlparse(path).query).get("token") or [""])[0].strip()
+    if tok and len(tok) <= 100:
+        d = cabinet.device(tok)
+        if d:
+            return "device", d["restaurant_id"], d["number"], ""
+        w = cabinet.waiter(tok)
+        if w:
+            return "waiter", w["restaurant_id"], None, w["name"]
+    rights = token_rights(path)
+    return rights, (cabinet.legacy_rid() if rights else None), None, ""
+
+
+def table_key(rid, number):
+    number = str(number)
+    if rid is None or rid == cabinet.legacy_rid():
+        return number
+    return f"r{rid}-{number}"
+
+
+def key_rid(key):
+    m = TABLE_KEY_RE.match(str(key))
+    return int(m.group(1)) if m else cabinet.legacy_rid()
+
+
+def key_number(key):
+    m = TABLE_KEY_RE.match(str(key))
+    return m.group(2) if m else str(key)
+
+
 sessions = None
-venue = {}
-devices = {}         # номер стола -> {"ws": соединение устройства, "convo": состояние разговора}
+venue = _CurrentVenue()
+devices = {}         # ключ стола -> {"ws": соединение устройства, "convo": состояние разговора}
 fw_by_ws = {}        # соединение устройства -> версия его прошивки
 waiters = set()      # соединения приложений официанта
-open_requests = []   # заявки, которые официант ещё не отметил выполненными
+waiter_rid = {}      # соединение официанта -> ресторан
+open_requests = []   # заявки, которые официант ещё не отметил выполненными (table — ключ стола)
 _req_counter = [0]
 
 
-async def broadcast_waiters(obj):
-    data = json.dumps(obj, ensure_ascii=False)
+def for_waiter(obj):
+    """То, что видит официант: номера столов своего ресторана вместо ключей."""
+    out = dict(obj)
+    if "table" in out:
+        out["table"] = key_number(out["table"])
+    if "tables" in out:
+        out["tables"] = [key_number(t) for t in out["tables"]]
+    return out
+
+
+async def broadcast_waiters(obj, rid):
+    """Сообщение официантам одного ресторана."""
+    data = json.dumps(for_waiter(obj), ensure_ascii=False)
     for w in list(waiters):
+        if waiter_rid.get(w) != rid:
+            continue
         try:
             await w.send(data)
         except Exception:
             waiters.discard(w)
 
 
+def tables_of(rid):
+    return sorted((k for k in devices if key_rid(k) == rid), key=lambda x: (len(x), x))
+
+
+def requests_of(rid):
+    return [for_waiter(r) for r in open_requests if key_rid(r["table"]) == rid]
+
+
 async def devices_changed():
-    await broadcast_waiters({"type": "devices", "tables": sorted(devices, key=lambda x: (len(x), x))})
+    for rid in set(waiter_rid.values()):
+        await broadcast_waiters({"type": "devices", "tables": tables_of(rid)}, rid)
 
 
 async def new_request(table, kind, text, guest=""):
@@ -705,7 +912,7 @@ async def new_request(table, kind, text, guest=""):
     req = {"id": _req_counter[0], "table": table, "kind": kind, "text": text, "guest": guest,
            "time": time.strftime("%H:%M:%S")}
     open_requests.append(req)
-    await broadcast_waiters(dict(req, type="request"))
+    await broadcast_waiters(dict(req, type="request"), key_rid(table))
 
 
 async def send_json(ws, obj):
@@ -1213,7 +1420,8 @@ def devices_api_response(path, headers):
 
 async def handle(ws, path=None):
     peer = getattr(ws, "remote_address", None)
-    rights = token_rights(connection_path(ws, path))
+    rights, rest, fixed_table, who = identify(connection_path(ws, path))
+    current_rid.set(rest)        # ресторан этого подключения: его меню, его столы, его официанты
     if rights is None:
         log("Отклонено подключение с неверным паролем", peer)
         try:
@@ -1222,7 +1430,8 @@ async def handle(ws, path=None):
         except Exception:
             pass
         return
-    log("Подключился клиент", peer)
+    log("Подключился клиент", peer, f"(ресторан {rest}, стол {fixed_table})" if fixed_table else
+        (f"(ресторан {rest}, официант {who})" if who else ""))
     table = "?"
     queue = None
     stt_task = None
@@ -1230,6 +1439,14 @@ async def handle(ws, path=None):
     rx = {"bytes": 0, "pcm": bytearray()}   # звук текущего хода (копия до 20 с, для разбора нераспознанного)
     role = {"v": ""}
     test_tables = set()                     # столы «тест-…» этой проверки (ключ журнала)
+
+    def my_table(v):
+        """Ключ стола по номеру из сообщения; плата с ключом из кабинета всегда за своим столом."""
+        if fixed_table is not None:
+            return table_key(rest, fixed_table)
+        if v is None or str(v) in ("?", "", "0", "None"):
+            return v
+        return table_key(rest, str(v)[:20])
 
     async def register_device(t):
         key = str(t)
@@ -1406,7 +1623,8 @@ async def handle(ws, path=None):
                 continue
 
             if kind == "start":
-                table = msg.get("table", table if msg.get("followup") else "?")
+                table = my_table(msg.get("table")) if "table" in msg or fixed_table is not None else \
+                    (table if msg.get("followup") else "?")
                 rate = int(msg.get("rate", 16000))
                 await register_device(table)
                 if not msg.get("followup"):
@@ -1432,7 +1650,7 @@ async def handle(ws, path=None):
 
             elif kind == "text":
                 # проверка без микрофона: готовый текст вместо звука
-                table = msg.get("table", table)
+                table = my_table(msg.get("table")) if "table" in msg or fixed_table is not None else table
                 await register_device(table)
                 await reply_to(ws, table, str(msg.get("text", "")), 0, src="text")
 
@@ -1441,11 +1659,12 @@ async def handle(ws, path=None):
                 role["v"] = msg.get("role", "")
                 if role["v"] == "waiter":
                     waiters.add(ws)
-                    await send_json(ws, {"type": "waiter_init", "requests": open_requests,
-                                         "tables": sorted(devices, key=lambda x: (len(x), x))})
-                    log("Подключилось приложение официанта")
+                    waiter_rid[ws] = rest
+                    await send_json(ws, {"type": "waiter_init", "requests": requests_of(rest),
+                                         "tables": [key_number(k) for k in tables_of(rest)], "name": who})
+                    log("Подключилось приложение официанта" + (f": {who}" if who else ""))
                 else:
-                    table = msg.get("table", table)
+                    table = my_table(msg.get("table")) if "table" in msg or fixed_table is not None else table
                     await register_device(table)
                     if "fw" in msg:
                         fw_by_ws[ws] = int(msg.get("fw") or 0)
@@ -1493,13 +1712,13 @@ async def handle(ws, path=None):
 
             elif kind in ("seat", "new_guests"):
                 # официант посадил новых гостей: память стола очищается, устройство здоровается
-                t_new = str(msg.get("table", table))
+                t_new = str(my_table(msg["table"]) if "table" in msg else table)
                 sessions.reset(t_new)
                 gone = [r for r in open_requests if str(r["table"]) == t_new]
                 for r in gone:
                     open_requests.remove(r)
-                    await broadcast_waiters({"type": "request_done", "id": r["id"]})
-                text = welcome_text(venue)
+                    await broadcast_waiters({"type": "request_done", "id": r["id"]}, rest)
+                text = seat_welcome()
                 dev = devices.get(t_new)
                 announced, reason = False, ""
                 if not dev:
@@ -1516,31 +1735,31 @@ async def handle(ws, path=None):
                 log(f"Стол {t_new}: посадили новых гостей, память очищена, приветствие: "
                     f"{'сказано' if announced else 'нет (' + reason + ')'}")
                 result = {"type": "seat_done", "table": t_new, "announced": announced, "reason": reason, "text": text}
-                await send_json(ws, result)
+                await send_json(ws, for_waiter(result))
                 if dev and dev["ws"] is not ws:
-                    await send_json(dev["ws"], {"type": "new_guests_done", "table": t_new})
+                    await send_json(dev["ws"], {"type": "new_guests_done", "table": key_number(t_new)})
                 if ws not in waiters:
-                    await broadcast_waiters(result)
+                    await broadcast_waiters(result, rest)
 
             elif kind == "request_done":
                 rid = msg.get("id")
-                for r in [r for r in open_requests if r["id"] == rid]:
+                for r in [r for r in open_requests if r["id"] == rid and key_rid(r["table"]) == rest]:
                     open_requests.remove(r)
                     log(f"Заявка {rid} (стол {r['table']}) выполнена")
-                await broadcast_waiters({"type": "request_done", "id": rid})
+                await broadcast_waiters({"type": "request_done", "id": rid}, rest)
 
             elif kind == "request_take":
                 # официант нажал «Принял» (на часах): остальные видят, что заявка уже не их
                 rid = msg.get("id")
-                who = str(msg.get("name") or "официант").strip()[:40] or "официант"
-                for r in [r for r in open_requests if r["id"] == rid]:
-                    r["taken_by"] = who
-                    log(f"Заявку {rid} (стол {r['table']}) принял: {who}")
-                await broadcast_waiters({"type": "request_taken", "id": rid, "by": who})
+                by = who or str(msg.get("name") or "официант").strip()[:40] or "официант"
+                for r in [r for r in open_requests if r["id"] == rid and key_rid(r["table"]) == rest]:
+                    r["taken_by"] = by
+                    log(f"Заявку {rid} (стол {r['table']}) принял: {by}")
+                await broadcast_waiters({"type": "request_taken", "id": rid, "by": by}, rest)
 
             elif kind == "history":
-                t_h = msg.get("table", table)
-                await send_json(ws, {"type": "history", "table": t_h, "items": sessions.get(t_h)["history"]})
+                t_h = my_table(msg["table"]) if "table" in msg else table
+                await send_json(ws, for_waiter({"type": "history", "table": t_h, "items": sessions.get(t_h)["history"]}))
 
             elif kind == "ping":
                 await send_json(ws, {"type": "pong"})
@@ -1552,6 +1771,7 @@ async def handle(ws, path=None):
         if stt_task and not stt_task.done():
             stt_task.cancel()
         waiters.discard(ws)
+        waiter_rid.pop(ws, None)
         admins.discard(ws)
         board = fw_by_ws.pop(ws, None) is not None
         gone = [k for k, v in devices.items() if v["ws"] is ws]
@@ -1895,7 +2115,7 @@ async def firmware_watch():
 
 def firmware_response(path):
     """Ответ на GET /firmware/firmware.bin?token=ПАРОЛЬ_УСТРОЙСТВА: (статус, тип, тело, доп. заголовки)."""
-    if token_rights(path) is None:
+    if identify(path)[0] is None:
         return HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"forbidden", {}
     info = firmware_info()
     if not info:
@@ -1983,17 +2203,23 @@ def local_ip():
 
 
 async def main():
-    global yandex, bot, sessions, venue
+    global yandex, sessions, default_brain
     sessions = TableSessions(SESSIONS_FILE)
     if sessions.data:
         log(f"Память столов загружена: {', '.join(sorted(sessions.data))} (сброс: «Новые гости»)")
-    dishes = load_menu(MENU_FILE)
-    bot = Assistant(dishes)
-    log(f"Меню загружено: {len(dishes)} блюд из {MENU_FILE}")
-    venue = load_venue(MENU_FILE)
-    bot.assistant_name = venue.get("assistant") or "помощник"
-    log(f"Заведение: {venue.get('name') or '(не указано)'}, помощник: {venue.get('assistant')}, "
-        f"спецпредложений: {len(venue.get('specials', []))}")
+    default_brain = load_brain(MENU_FILE)
+    v = default_brain.venue
+    log(f"Меню загружено: {len(default_brain.bot.dishes)} блюд из {MENU_FILE}")
+    log(f"Заведение: {v.get('name') or '(не указано)'}, помощник: {v.get('assistant')}, "
+        f"спецпредложений: {len(v.get('specials', []))}")
+    if os.path.exists(CABINET_DB):
+        legacy = cabinet.legacy_rid()
+        b = brain_for(legacy) if legacy is not None else None
+        log(f"Кабинет ресторанов: {CABINET_DB}; общие пароли относятся к ресторану {legacy}"
+            + (f", его меню из кабинета: {len(b.bot.dishes)} блюд" if b is not None and b is not default_brain else
+               ", меню в кабинете не включено: работаю по прежнему меню"))
+    else:
+        log(f"Кабинета ресторанов нет ({CABINET_DB}): один ресторан, как раньше")
 
     try:
         yandex = Yandex()
