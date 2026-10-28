@@ -1545,7 +1545,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 DEVLOG_DIR = os.path.join(DATA_DIR, "device_logs")     # журнал плат: один файл на день
 DEV_LOG_KEEP = 500                                     # столько последних строк каждой платы держим в памяти
 DEV_CMD_RE = re.compile(r"^/(status|tone|touch|say|fw|ota|stop|reboot|mic( \d{1,3})?|vol \d{1,3}"
-                        r"|sens \d(\.\d{1,3})?|micshift \d{1,2})$")
+                        r"|sens \d(\.\d{1,3})?|micshift \d{1,2}|selftest|noise|autovol (on|off)|volmin \d{1,3}"
+                        r"|noiseq -?\d{1,3}(\.\d)? -?\d{1,3}(\.\d)?)$")
 dev_info = {}        # номер стола -> {"online", "seen", "status", "status_at", "log": deque[(n, время, строка)], "n"}
 admins = set()       # открытые страницы «Платы»
 
@@ -2180,6 +2181,8 @@ DEVICES_PAGE = r'''<!doctype html>
       <div class="row">
         <button data-cmd="/status">Состояние</button>
         <button data-cmd="/tone">Тест динамика</button>
+        <button data-cmd="/selftest">Самопроверка</button>
+        <button data-cmd="/noise">Шум зала</button>
         <button data-cmd="/mic 20">Тест микрофонов 20 с</button>
         <button data-cmd="/touch">Тест сенсора</button>
         <button data-cmd="/say">Сказать фразу</button>
@@ -2188,8 +2191,10 @@ DEVICES_PAGE = r'''<!doctype html>
         <button data-cmd="/reboot" class="danger">Перезагрузить</button>
       </div>
       <div class="row">
-        <label>Громкость, % <input id="s_vol" class="num" type="number" min="5" max="100"></label>
+        <label>Громкость в шумном зале, % <input id="s_vol" class="num" type="number" min="5" max="100"></label>
         <button data-set="vol">Сохранить</button>
+        <label>в тихом, % <input id="s_volmin" class="num" type="number" min="5" max="100"></label>
+        <button data-set="volmin">Сохранить</button>
         <label>Сенсор, порог × <input id="s_sens" class="num" type="number" min="1.02" max="2" step="0.01"></label>
         <button data-set="sens">Сохранить</button>
         <label>MIC_SHIFT <input id="s_mic" class="num" type="number" min="10" max="20"></label>
@@ -2238,7 +2243,10 @@ const NAMES = [
   ["heap", "Свободная память", (v, s) => kb(v) + " (мин. " + kb(s.heap_min) + ")"],
   ["psram", "PSRAM свободно", kb],
   ["temp", "Температура чипа", (v) => v + " °C"],
-  ["vol", "Громкость", (v) => v + "%"],
+  ["vol_now", "Громкость сейчас", (v, s) => v + "%" + (s.autovol ? " (по шуму зала: " + s.vol_min + "–" + s.vol + "%)" : " (по шуму выключено)")],
+  ["noise", "Шум зала", (v, s) => v + " дБ (тихо " + s.noise_q + ", шумно " + s.noise_l + ")"],
+  ["selftest", "Самопроверка", (v) => /НЕТ|не дали/.test(v) ? '<span class="bad">' + esc(v) + "</span>" : esc(v)],
+  ["vol", "Громкость", (v, s) => v + "%" + (s.vol_now !== undefined ? " в шумном зале" : "")],
   ["mic_shift", "MIC_SHIFT", (v, s) => v + ", микрофонов " + s.mics],
   ["sens", "Сенсор", (v, s) => "×" + v + (s.touch_base !== undefined ? ", ноль " + s.touch_base + ", сейчас " + s.touch_now : "")],
 ];
@@ -2270,7 +2278,7 @@ function renderStatus() {
   $("dtitle").textContent = "Стол " + sel + (d.online ? "" : " — нет связи с " + ago(d.seen));
   $("dstatus").innerHTML = NAMES.filter(([k]) => k in s).map(([k, n, f]) => "<div><b>" + n + ":</b> " + f(s[k], s) + "</div>").join("") +
     '<div class="muted">обновлено ' + ago(d.status_at) + "</div>";
-  for (const [id, k] of [["s_vol", "vol"], ["s_sens", "sens"], ["s_mic", "mic_shift"]])
+  for (const [id, k] of [["s_vol", "vol"], ["s_volmin", "vol_min"], ["s_sens", "sens"], ["s_mic", "mic_shift"]])
     if (document.activeElement !== $(id) && s[k] !== undefined) $(id).value = s[k];
   for (const b of document.querySelectorAll("#detail button")) b.disabled = !canCmd || !d.online;
   $("ro").style.display = canCmd ? "none" : "block";
@@ -2295,7 +2303,7 @@ function sendCmd(c) {
 }
 for (const b of document.querySelectorAll("[data-cmd]")) b.onclick = () => sendCmd(b.dataset.cmd);
 for (const b of document.querySelectorAll("[data-set]")) b.onclick = () => {
-  const id = { vol: "s_vol", sens: "s_sens", micshift: "s_mic" }[b.dataset.set];
+  const id = { vol: "s_vol", volmin: "s_volmin", sens: "s_sens", micshift: "s_mic" }[b.dataset.set];
   sendCmd("/" + b.dataset.set + " " + $(id).value);
 };
 $("cmdsend").onclick = () => { sendCmd($("cmd").value); $("cmd").value = ""; };
