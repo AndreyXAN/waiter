@@ -189,6 +189,9 @@ CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cookin
 # эти ответы правил остаются как есть, модель не зовём
 FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
              "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat"}
+FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
+# Катя ничего не делает сама и не знает того, чего нет в меню
+FREE_BANNED = ("уточню", "сообщу", "добавим", "добавлю", "сделаем", "передам", "скажу официант", "предупрежу", "организуем")
 _chat_busy = {}          # модель -> идёт запрос (у бесплатного GigaChat один запрос за раз)
 _chat_off_until = [0.0]
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
@@ -1517,10 +1520,17 @@ async def free_step(heard, reply, state, before, sess, model_key):
             actions.append(act)
             head.append(phrase + " Детали уточнит официант.")
     elif po:
-        # «средняя, и вина к нему посоветуйте»: ответ на уточнение уже разобрали правила
-        state2 = copy.deepcopy(state)
-        head.append(reply.text)
-        actions += reply.actions
+        i, k = po["queue"][0]
+        if bot.match_choice(toks, bot.by_id[po["items"][i]["dish_id"]].options[k][1]) is not None:
+            # «средняя, и вина к нему посоветуйте»: ответ на уточнение уже разобрали правила
+            state2 = copy.deepcopy(state)
+            head.append(reply.text)
+            actions += reply.actions
+        else:
+            act, phrase = bot.finish_order(state2, "уточнить у гостя")
+            if act:
+                actions.append(act)
+                head.append(phrase + " Детали уточнит официант.")
     allergy, a_state = reply, state
     if reply.intent != "allergy" and has_word(toks, "аллерг", "непереносим"):
         # «аллергия на орехи, и закажи филадельфию»: правила могли ответить про заказ, аллергию разбираем отдельно
@@ -1539,7 +1549,8 @@ async def free_step(heard, reply, state, before, sess, model_key):
             if r.intent == "order_cancel":
                 head.append(r.text)
                 actions += r.actions
-    asked = has_word(toks, *REQUEST_VERBS) or bool(set(toks) & APPROVE_WORDS) or has_word(toks, "бер", "возьм", "оставь", "закажи")
+    asked = has_word(toks, *REQUEST_VERBS) or bool(set(toks) & APPROVE_WORDS) or \
+        has_word(toks, "бер", "возьм", "оставь", "закажи", "бокал", "бутыл", "хорошо", "ладно", "окей")
     known = free_known(heard, before, sess)
     for o in res["order"]:
         d = free_dish(o.get("dish"))
@@ -1567,12 +1578,23 @@ async def free_step(heard, reply, state, before, sess, model_key):
     say = trim_spoken(" ".join(res["say"].replace("«", "").replace("»", "").split()))
     if say:
         why = check_chat(heard, reply.text, cards, say, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
+        low = say.lower().replace("ё", "е")
+        if not why and any(w in low for w in FREE_BANNED):
+            why = "обещание, которого Катя не выполнит"
+        # «в Калифорнии нет орехов» — про аллергены говорят только правила
+        if not why and any(a.lower()[:4] in low for a in (state2.get("allergens") or []) + (state.get("allergens") or [])):
+            why = "про аллерген гостя"
         if why:
             notes.append(f"отклонено ({why}): {say}")
             say = ""
     if not (head or order_items or tail or say):
-        # модель ничего годного не сказала: обычная схема
-        return None, via + "_rejected", dict(usage, rejected="; ".join(notes) or "пусто")
+        usage = dict(usage, rejected="; ".join(notes) or "пусто")
+        if reply.intent in FREE_ORDERISH:
+            # «А дорадо большая?»: правила сочли это заказом, модель — нет; заказ за гостя не делаем
+            state.clear()
+            state.update(copy.deepcopy(before))
+            return bot.out_of_scope(state), via + "_rejected", usage
+        return None, via + "_rejected", usage   # модель ничего годного не сказала: обычная схема
     confirm = ("Записала и передала официанту: " + ", ".join(order_items) + ".") if order_items else ""
     text = " ".join(x for x in head + [confirm, say] + tail if x)
     r = type("R", (), {})()
