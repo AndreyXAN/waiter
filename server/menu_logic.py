@@ -191,7 +191,9 @@ def welcome_text(venue, hour=None):
 SPOKEN = {"картошка": "картофель", "картошки": "картофель", "картошку": "картофель", "картошкой": "картофель",
           "картофан": "картофель", "мороженко": "мороженое", "шампусик": "шампанское",
           "рено": "вино",   # Яндекс иногда слышит «вино» как «рено»
-          "уху": "уха", "ухи": "уха", "ухой": "уха"}   # слово короткое, по общему началу не находится
+          "уху": "уха", "ухи": "уха", "ухой": "уха",
+          "офицер": "официант", "офицера": "официанта", "офицеру": "официанту",   # так Яндекс слышит «официант»
+          "супчик": "суп", "супчика": "суп", "супчику": "суп", "супчиком": "суп", "супчики": "суп"}   # слово короткое, по общему началу не находится
 
 
 # разговорные названия из нескольких слов -> как в меню («пицца четыре сыра» = «Кватро Формаджи», а не «Сыр фри» × 4)
@@ -675,6 +677,12 @@ class Assistant:
 
         # ответ на предыдущее предложение позвать официанта
         pending = state.pop("pending", None)
+        if pending == "relay" and toks and self.is_call_waiter(toks) and \
+                all(t in THANKS_WORDS | THANKS_FILLER | YES_WORDS or has_word([t], "позов", "зови", "официант", "его", "просто")
+                    for t in toks):
+            # «Что передать?» — «спасибо, просто позови официанта»
+            return self.with_review(Reply("call_waiter", "Сейчас позову официанта. Он скоро подойдёт.",
+                                          [action("call_waiter", "вызов официанта")]), state, after_order=True)
         if pending == "relay" and toks and \
                 not all(t in NO_WORDS | {"ничего", "надо", "нужно", "уже", "все"} for t in toks):
             # «Что передать официанту?» → «чтобы принёс пива»
@@ -926,6 +934,9 @@ class Assistant:
         # «расскажи про первое / второе» — из последнего совета
         n_sugg = len(state.get("suggested") or [])
         pick_i = list_pick(toks, n_sugg) if not found and n_sugg else None
+        if pick_i is not None and cats and \
+                getattr(self.by_id.get(state["suggested"][pick_i]), "category", None) not in cats:
+            pick_i = None   # «хотел бы 1 вариант салата» после списка супов — не «первый суп»
         # «11», «а одиннадцатое?», «пиццу номер 11» сразу после перечисления — тоже про этот пункт
         bare_pick = pick_i is not None and len(toks) <= 4 and \
             all(t in LIST_PICK_FILLER or t in cat_tokens or list_pick([t], n_sugg) is not None for t in toks)
@@ -1340,6 +1351,9 @@ class Assistant:
             return None
         if not any(w in low for w in REVIEW_SELF) or not any(w in low for w in REVIEW_GOOD + REVIEW_BAD):
             return None
+        if has_word(toks, "официант", "администратор") and \
+                not any(w in low for w in REVIEW_GOOD + REVIEW_BAD if w != "спасибо"):
+            return None     # «спасибо, передай официанту» — просьба к официанту, а не отзыв
         state["review_source"] = "spontaneous"
         return self.review_reply(text, toks, state)
 
@@ -2014,7 +2028,7 @@ class Assistant:
     def _recommend(self, toks, dtoks, dish_toks, cats, found, anchor, dish, state):
         self._last_filtered = False
         recommend_verb = has_word(toks, "посовет", "порекоменд", "рекоменд", "подскаж", "взять", "закажем",
-                                  "предлож", "предлаг", "выбрат", "попробова")
+                                  "предлож", "предлаг", "выбрат", "попробова", "вариант")
         wants_hit = has_word(toks, "популярн", "хит", "любим", "заказыва", "вкусн", "фирмен", "необычн",
                              "особенн", "интересн") or \
             (has_word(toks, "лучш") and (recommend_verb or bool(found) or bool(cats) or
@@ -2143,7 +2157,8 @@ class Assistant:
             sel.sort(key=lambda d: not d.hit)
             # «пицца маргарита есть?»: названа позиция, которой в разделе нет
             unknown = [t for t in dish_toks if t not in STOP and len(t) >= 4 and t not in FILLERS and
-                       not has_word([t], *QUESTION_WORDS) and not has_word([t], "есть", "имеет", "посовет", "мяс", "меню",
+                       not has_word([t], *QUESTION_WORDS) and not has_word([t], "есть", "имеет", "посовет", "мяс", "меню", "хоч",
+                                                                         "хотел", "вариант",
                                                                          "расскаж", "покаж", "назов", "перечисл") and
                        not (cats == [WINE_CATEGORY] and has_word([t], *[p for p, _ in WINE_STYLES], "полусух"))]
             if unknown and not found and has_word(toks, "есть", "имеет", "бывает"):
