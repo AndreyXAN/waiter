@@ -44,7 +44,7 @@ import kotlin.random.Random
 enum class Mood { IDLE, LISTENING, THINKING, TALKING, HAPPY }
 
 /** Слои Кати. Координаты — в пикселях исходной картинки 1024×1536. */
-class KatyaSprites(context: Context) {
+class KatyaSprites(private val context: Context) {
     private fun load(name: String): ImageBitmap =
         context.assets.open("katya/$name").use { BitmapFactory.decodeStream(it) }.asImageBitmap()
 

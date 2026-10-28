@@ -117,7 +117,8 @@ fun KatyaScreen(vm: KatyaViewModel, onMic: () -> Unit) {
             .imePadding()
     ) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
-            val wide = maxWidth > maxHeight && maxWidth > 700.dp
+            val boxH = maxHeight
+            val wide = maxWidth > boxH && maxWidth > 700.dp
             if (wide) {
                 Row(Modifier.fillMaxSize()) {
                     KatyaStage(vm, onMic, Modifier.weight(0.42f).fillMaxHeight())
@@ -131,7 +132,7 @@ fun KatyaScreen(vm: KatyaViewModel, onMic: () -> Unit) {
             } else {
                 Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)) {
                     TopBar(vm)
-                    KatyaStage(vm, onMic, Modifier.fillMaxWidth().height(maxHeight * 0.40f))
+                    KatyaStage(vm, onMic, Modifier.fillMaxWidth().height(boxH * 0.40f))
                     ChatList(vm, Modifier.weight(1f))
                     QuickActions(vm)
                     InputBar(vm, onMic)
