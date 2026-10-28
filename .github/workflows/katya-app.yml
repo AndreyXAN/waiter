@@ -35,9 +35,15 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" > local.properties
       - name: Сборка APK
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew --no-daemon --stacktrace assembleDebug
+          ./gradlew --no-daemon assembleDebug 2>&1 | tee build.log
           cp app/build/outputs/apk/debug/app-debug.apk ../katya.apk
+      - name: Ошибки сборки (кратко)
+        if: failure()
+        run: |
+          MSG=$(grep -E "^e: |error:|What went wrong|Could not|> " build.log | grep -v "^> Task" | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Сборка Кати::${MSG}"
       - uses: actions/upload-artifact@v4
         with:
           name: katya-apk
