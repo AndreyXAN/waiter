@@ -91,7 +91,8 @@ except ImportError:
         except OSError as err:
             log("Не удалось сохранить отзыв:", err)
 from llm import YandexLLM, GigaChatLLM, spoken_limit, check_chat, trim_spoken
-from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup
+from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
+    TTS_PAUSE
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
 TTS_ENDPOINT = "tts.api.cloud.yandex.net:443"
@@ -154,6 +155,7 @@ WAITER_VARIANTS = int(os.environ.get("WAITER_VARIANTS", "3"))   # сколько
 HISTORY_FOR_LLM = int(os.environ.get("HISTORY_FOR_LLM", "15"))   # сколько последних реплик стола видит модель
 SESSIONS_FILE = os.environ.get("SESSIONS_FILE", "table_sessions.json")
 DATA_DIR = os.path.dirname(os.path.abspath(SESSIONS_FILE))
+TTS_MARKUP_MAX = 220      # длина одного запроса озвучки с паузами sil<[...]> (у Яндекса предел ~230)
 TTS_CACHE_DIR = os.environ.get("TTS_CACHE_DIR", os.path.join(DATA_DIR, "tts_cache"))
 USAGE_FILE = os.environ.get("USAGE_FILE", os.path.join(DATA_DIR, "usage.json"))
 # Платное распознавание включается только когда в звуке появилась речь.
@@ -559,7 +561,7 @@ class Yandex:
             return audio
         except OSError:
             pass
-        audio = await self._synth(text, VOICE, VOICE_ROLE, TTS_SPEED)
+        audio = await self._synth_parts(text)
         if len(self.tts_cache) < 200:
             self.tts_cache[text] = audio
         usage.tts(len(text), cached=False)
@@ -572,6 +574,23 @@ class Yandex:
         except OSError as err:
             log("Не удалось сохранить озвучку на диск:", err)
         return audio
+
+    async def _synth_parts(self, text):
+        """С разметкой пауз Яндекс берёт не больше ~230 символов (unsafe_mode тогда не помогает, «Too long text»):
+        длинное перечисление озвучиваем кусками по паузам и склеиваем, между кусками своя тишина."""
+        if len(text) <= TTS_MARKUP_MAX or TTS_PAUSE not in text:
+            return await self._synth(text, VOICE, VOICE_ROLE, TTS_SPEED)
+        chunks = []
+        for piece in text.split(TTS_PAUSE):
+            if chunks and len(chunks[-1]) + len(TTS_PAUSE) + len(piece) <= TTS_MARKUP_MAX:
+                chunks[-1] += TTS_PAUSE + piece
+            else:
+                chunks.append(piece)
+        gap = bytes(2 * int(TTS_RATE * 0.35))
+        out = []
+        for c in chunks:
+            out.append(await self._synth(c, VOICE, VOICE_ROLE, TTS_SPEED))
+        return gap.join(out)
 
     async def sample(self, text, voice, role="", speed=""):
         """Образец другого голоса для выбора (по ключу журнала): без сохранения на диск."""
