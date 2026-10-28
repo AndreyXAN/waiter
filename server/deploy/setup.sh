@@ -188,6 +188,10 @@ $DOMAIN {
         root * /var/lib/waiter-deploy/public
         file_server
     }
+    # кабинет ресторанов (служба waiter-cabinet, см. cabinet/deploy/install.sh)
+    handle /cabinet* {
+        reverse_proxy 127.0.0.1:8770
+    }
     handle {
         reverse_proxy 127.0.0.1:8765
     }

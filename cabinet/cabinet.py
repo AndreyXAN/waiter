@@ -1,0 +1,525 @@
+"""
+Кабинет ресторанов для ИИ-официанта: сайт, где у каждого ресторана свой личный кабинет.
+
+В кабинете: настройки ресторана, столы (и ключи плат на столах), официанты (и их личные коды входа),
+загрузка меню с проверкой, приглашения администраторов. Рестораны создаёт суперадминистратор (Андрей),
+владелец приходит по ссылке-приглашению. Открытой регистрации нет.
+
+Это отдельная служба (waiter-cabinet) рядом с сервером Кати: правки кабинета не перезапускают Катю.
+Работает за тем же Caddy по адресу https://сервер/cabinet/ .
+
+Запуск:
+    python3 cabinet.py                         сервер кабинета (по умолчанию 127.0.0.1:8770)
+    python3 cabinet.py invite-super ПОЧТА      ссылка-приглашение суперадминистратора (печатается в окне)
+
+Настройки через переменные окружения:
+    CABINET_HOST, CABINET_PORT  адрес и порт, по умолчанию 127.0.0.1 и 8770
+    CABINET_DATA                папка базы и меню, по умолчанию ./cabinet_data
+    PUBLIC_URL                  внешний адрес (https://...), для ссылок-приглашений
+    WAITER_SERVER_DIR           папка сервера Кати (menu_logic.py), по умолчанию ../server
+"""
+import json
+import os
+import re
+import sys
+import time
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+import menu_check
+from store import Store, check_password, norm_email
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+HOST = os.environ.get("CABINET_HOST", "127.0.0.1")
+PORT = int(os.environ.get("CABINET_PORT", "8770"))
+DATA = os.environ.get("CABINET_DATA", os.path.join(HERE, "cabinet_data"))
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
+PREFIX = "/cabinet"
+COOKIE = "cab_session"
+MAX_JSON = 64 * 1024
+MAX_MENU = 10 * 1024 * 1024
+VOICES = ["alena", "marina", "dasha", "lera", "julia", "jane", "omazh", "filipp", "ermil", "zahar"]
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+LOGIN_FAILS = {}            # ip или почта -> [время неудачных попыток]
+LOGIN_LIMIT = (10, 900)     # не больше 10 неудачных попыток за 15 минут
+
+store = None
+
+
+def log(*args):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), *args, flush=True)
+
+
+class ApiError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def need(cond, message, status=HTTPStatus.BAD_REQUEST):
+    if not cond:
+        raise ApiError(status, message)
+
+
+def text_field(body, name, maxlen=200, required=False):
+    v = body.get(name, "")
+    v = "" if v is None else str(v).strip()
+    need(len(v) <= maxlen, "Поле «%s» слишком длинное." % name)
+    if required:
+        need(v, "Заполните поле «%s»." % name)
+    return v
+
+
+def int_field(body, name, lo=0, hi=10000):
+    try:
+        v = int(body.get(name) or 0)
+    except (TypeError, ValueError):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "Поле «%s» должно быть числом." % name)
+    need(lo <= v <= hi, "Поле «%s»: число от %d до %d." % (name, lo, hi))
+    return v
+
+
+def rate_limited(keys):
+    t = time.time()
+    for k in keys:
+        LOGIN_FAILS[k] = [x for x in LOGIN_FAILS.get(k, []) if t - x < LOGIN_LIMIT[1]]
+        if len(LOGIN_FAILS[k]) >= LOGIN_LIMIT[0]:
+            return True
+    return False
+
+
+def note_fail(keys):
+    for k in keys:
+        LOGIN_FAILS.setdefault(k, []).append(time.time())
+
+
+def restaurant_dir(rid):
+    d = os.path.join(DATA, "restaurants", str(int(rid)))
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def public_restaurant(r, role):
+    return {k: r[k] for k in ("id", "name", "address", "hours", "assistant", "greeting", "voice")} | {"role": role}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "cabinet"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):     # обычный журнал http.server слишком подробный
+        pass
+
+    # ---------------------------------------------------------------- ответы
+
+    def send(self, status, body, ctype="application/json; charset=utf-8", headers=()):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode()
+        elif isinstance(body, str):
+            body = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")     # в адресе бывает приглашение
+        for h, v in headers:
+            self.send_header(h, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def client_ip(self):
+        fwd = self.headers.get("X-Forwarded-For", "")
+        return fwd.split(",")[-1].strip() if fwd else self.client_address[0]
+
+    def https(self):
+        return self.headers.get("X-Forwarded-Proto", "") == "https"
+
+    def base_url(self):
+        if PUBLIC_URL:
+            return PUBLIC_URL
+        return ("https://" if self.https() else "http://") + self.headers.get("Host", "%s:%d" % (HOST, PORT))
+
+    def session_cookie(self, token, max_age):
+        c = "%s=%s; Path=%s; HttpOnly; SameSite=Strict; Max-Age=%d" % (COOKIE, token, PREFIX, max_age)
+        return c + "; Secure" if self.https() else c
+
+    def session_token(self):
+        c = SimpleCookie()
+        try:
+            c.load(self.headers.get("Cookie", ""))
+        except Exception:
+            return ""
+        return c[COOKIE].value if COOKIE in c else ""
+
+    # ---------------------------------------------------------------- приём запросов
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_POST(self):
+        self.dispatch("POST")
+
+    def do_PUT(self):
+        self.dispatch("PUT")
+
+    def do_DELETE(self):
+        self.dispatch("DELETE")
+
+    def read_body(self, limit):
+        need(len(self.raw) <= limit, "Файл слишком большой (больше %d МБ)." % (limit // 1024 // 1024 or 1),
+             HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+        return self.raw
+
+    def json_body(self):
+        raw = self.read_body(MAX_JSON)
+        if not raw:
+            return {}
+        try:
+            body = json.loads(raw)
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "Неверный запрос.")
+        need(isinstance(body, dict), "Неверный запрос.")
+        return body
+
+    def dispatch(self, method):
+        url = urlparse(self.path)
+        path = url.path
+        self.raw = b""
+        try:
+            # тело читаем сразу целиком: иначе при ответе с ошибкой его остаток примется за следующий запрос
+            n = int(self.headers.get("Content-Length") or 0)
+            if n > MAX_MENU:
+                self.close_connection = True
+                raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Файл слишком большой (больше 10 МБ).")
+            self.raw = self.rfile.read(n) if n > 0 else b""
+            if method == "GET" and path in (PREFIX, PREFIX + "/", PREFIX + "/index.html"):
+                if path == PREFIX:
+                    return self.send(HTTPStatus.MOVED_PERMANENTLY, "", "text/plain", [("Location", PREFIX + "/")])
+                with open(os.path.join(HERE, "cabinet.html"), "rb") as f:
+                    return self.send(HTTPStatus.OK, f.read(), "text/html; charset=utf-8")
+            if method == "GET" and path == PREFIX + "/health":
+                return self.send(HTTPStatus.OK, {"ok": True})
+            if not path.startswith(PREFIX + "/api/"):
+                return self.send(HTTPStatus.NOT_FOUND, {"error": "Нет такой страницы."})
+            if method != "GET":
+                # защита от подделки запросов с чужих сайтов: такой заголовок чужая страница без нашего
+                # разрешения (CORS) поставить не может, а мы его никому не разрешаем
+                need(self.headers.get("X-Cabinet") == "1", "Запрос отклонён.", HTTPStatus.FORBIDDEN)
+            parts = [p for p in path[len(PREFIX + "/api/"):].split("/") if p]
+            self.query = parse_qs(url.query)
+            return self.api(method, parts)
+        except ApiError as e:
+            return self.send(e.status, {"error": e.message})
+        except Exception as e:     # ошибка в программе: в журнал подробно, пользователю коротко
+            log("ОШИБКА", method, path, repr(e))
+            import traceback
+            traceback.print_exc()
+            return self.send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Ошибка на сервере. Попробуйте ещё раз."})
+
+    # ---------------------------------------------------------------- API
+
+    def current_user(self):
+        u = store.session_user(self.session_token())
+        need(u, "Войдите в кабинет.", HTTPStatus.UNAUTHORIZED)
+        return u
+
+    def api(self, method, parts):
+        head = parts[0] if parts else ""
+        if head == "login" and method == "POST":
+            return self.api_login()
+        if head == "logout" and method == "POST":
+            store.end_session(self.session_token())
+            return self.send(HTTPStatus.OK, {"ok": True}, headers=[("Set-Cookie", self.session_cookie("", 0))])
+        if head == "invite" and len(parts) == 1 and method == "GET":
+            return self.api_invite_info()
+        if head == "invite" and parts[1:] == ["accept"] and method == "POST":
+            return self.api_invite_accept()
+        if head == "menu-template" and method == "GET":
+            return self.send(HTTPStatus.OK, menu_check.template_bytes(),
+                             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             [("Content-Disposition", "attachment; filename=\"menu_template.xlsx\"")])
+
+        user = self.current_user()
+        if head == "me" and method == "GET":
+            return self.send(HTTPStatus.OK, {
+                "user": {"id": user["id"], "email": user["email"], "name": user["name"], "is_super": bool(user["is_super"])},
+                "restaurants": [public_restaurant(r, r["role"] or "super") for r in store.restaurants_for(user)],
+                "voices": VOICES})
+        if head == "restaurants" and len(parts) == 1:
+            if method == "GET":
+                return self.send(HTTPStatus.OK, [public_restaurant(r, r["role"] or "super")
+                                                 for r in store.restaurants_for(user)])
+            if method == "POST":
+                return self.api_create_restaurant(user)
+        if head == "r" and len(parts) >= 2 and parts[1].isdigit():
+            rid = int(parts[1])
+            role = store.role_in(user, rid)
+            need(role and store.restaurant(rid), "Нет доступа к этому ресторану.", HTTPStatus.FORBIDDEN)
+            return self.api_restaurant(method, user, rid, role, parts[2:])
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def api_login(self):
+        body = self.json_body()
+        email = norm_email(text_field(body, "email", 200))
+        password = str(body.get("password") or "")
+        keys = ["ip:" + self.client_ip(), "email:" + email]
+        need(not rate_limited(keys), "Слишком много попыток. Подождите 15 минут.", HTTPStatus.TOO_MANY_REQUESTS)
+        u = store.login(email, password)
+        if not u:
+            note_fail(keys)
+            log("Вход: неверная почта или пароль", email, self.client_ip())
+            raise ApiError(HTTPStatus.UNAUTHORIZED, "Неверная почта или пароль.")
+        token = store.new_session(u["id"])
+        log("Вход:", email)
+        return self.send(HTTPStatus.OK, {"ok": True},
+                         headers=[("Set-Cookie", self.session_cookie(token, 30 * 86400))])
+
+    def api_invite_info(self):
+        inv = store.invite((self.query.get("token") or [""])[0])
+        need(inv, "Приглашение не найдено или уже использовано. Попросите прислать новое.", HTTPStatus.NOT_FOUND)
+        return self.send(HTTPStatus.OK, {"email": inv["email"], "role": inv["role"],
+                                         "restaurant": inv["restaurant_name"] or "",
+                                         "user_exists": bool(store.user_by_email(inv["email"]))})
+
+    def api_invite_accept(self):
+        body = self.json_body()
+        token = str(body.get("token") or "")
+        inv = store.invite(token)
+        need(inv, "Приглашение не найдено или уже использовано. Попросите прислать новое.", HTTPStatus.NOT_FOUND)
+        password = str(body.get("password") or "")
+        existing = store.user_by_email(inv["email"])
+        keys = ["ip:" + self.client_ip(), "email:" + inv["email"]]
+        need(not rate_limited(keys), "Слишком много попыток. Подождите 15 минут.", HTTPStatus.TOO_MANY_REQUESTS)
+        if existing:
+            if not check_password(password, existing["pw_hash"]):
+                note_fail(keys)
+                raise ApiError(HTTPStatus.UNAUTHORIZED, "Неверный пароль. Это почта уже зарегистрирована: "
+                                                        "введите пароль от кабинета.")
+            name = existing["name"]
+        else:
+            name = text_field(body, "name", 100, required=True)
+            need(len(password) >= 8, "Пароль: не меньше 8 символов.")
+        u = store.accept_invite(token, name, password)
+        need(u, "Приглашение не найдено или уже использовано.", HTTPStatus.NOT_FOUND)
+        log("Приглашение принято:", inv["email"], inv["role"], inv["restaurant_name"] or "")
+        session = store.new_session(u["id"])
+        return self.send(HTTPStatus.OK, {"ok": True, "restaurant_id": inv["restaurant_id"]},
+                         headers=[("Set-Cookie", self.session_cookie(session, 30 * 86400))])
+
+    def invite_link(self, token):
+        return "%s%s/#invite=%s" % (self.base_url(), PREFIX, token)
+
+    def api_create_restaurant(self, user):
+        need(user["is_super"], "Создавать рестораны может только администратор сервиса.", HTTPStatus.FORBIDDEN)
+        body = self.json_body()
+        name = text_field(body, "name", 100, required=True)
+        email = norm_email(text_field(body, "owner_email", 200, required=True))
+        need(EMAIL_RE.match(email), "Проверьте почту владельца.")
+        rid = store.create_restaurant(name)
+        restaurant_dir(rid)
+        token = store.create_invite(email, "owner", rid, user["id"])
+        log("Создан ресторан", rid, name, "владелец", email)
+        return self.send(HTTPStatus.OK, {"id": rid, "invite_link": self.invite_link(token)})
+
+    def api_restaurant(self, method, user, rid, role, parts):
+        head = parts[0] if parts else ""
+        manage_people = role in ("owner", "super")
+        if not parts:
+            if method == "GET":
+                r = store.restaurant(rid)
+                active = [m for m in store.menus(rid) if m["active"]]
+                return self.send(HTTPStatus.OK, {
+                    "restaurant": public_restaurant(r, role),
+                    "members": store.members(rid),
+                    "invites": store.pending_invites(rid) if manage_people else [],
+                    "counts": {"tables": len(store.tables(rid)), "waiters": len(store.waiters(rid)),
+                               "dishes": active[0]["dishes"] if active else 0}})
+            if method == "PUT":
+                body = self.json_body()
+                fields = {}
+                for k, n in (("name", 100), ("address", 200), ("hours", 200), ("assistant", 40), ("greeting", 300)):
+                    if k in body:
+                        fields[k] = text_field(body, k, n, required=(k == "name"))
+                if "voice" in body:
+                    need(body["voice"] in VOICES, "Нет такого голоса.")
+                    fields["voice"] = body["voice"]
+                store.update_restaurant(rid, fields)
+                return self.send(HTTPStatus.OK, {"ok": True})
+
+        # ---------- люди: приглашения и администраторы
+        if head == "invites":
+            need(manage_people, "Приглашать может только владелец.", HTTPStatus.FORBIDDEN)
+            if method == "POST" and len(parts) == 1:
+                body = self.json_body()
+                email = norm_email(text_field(body, "email", 200, required=True))
+                need(EMAIL_RE.match(email), "Проверьте почту.")
+                inv_role = body.get("role") or "admin"
+                need(inv_role in ("admin", "owner"), "Неверная роль.")
+                token = store.create_invite(email, inv_role, rid, user["id"])
+                return self.send(HTTPStatus.OK, {"invite_link": self.invite_link(token)})
+            if method == "DELETE" and len(parts) == 2 and parts[1].isdigit():
+                store.run("DELETE FROM invites WHERE id = ? AND restaurant_id = ? AND used IS NULL", int(parts[1]), rid)
+                return self.send(HTTPStatus.OK, {"ok": True})
+        if head == "members" and method == "DELETE" and len(parts) == 2 and parts[1].isdigit():
+            uid = int(parts[1])
+            need(manage_people or uid == user["id"], "Удалять людей может только владелец.", HTTPStatus.FORBIDDEN)
+            res = store.remove_member(rid, uid)
+            need(res != "last_owner", "Это единственный владелец. Сначала пригласите другого владельца.")
+            return self.send(HTTPStatus.OK, {"ok": res == "ok"})
+
+        # ---------- столы
+        if head == "tables":
+            return self.api_tables(method, rid, parts[1:])
+        # ---------- официанты
+        if head == "waiters":
+            return self.api_waiters(method, rid, parts[1:])
+        # ---------- меню
+        if head == "menu":
+            return self.api_menu(method, user, rid, parts[1:])
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def api_tables(self, method, rid, parts):
+        if not parts:
+            if method == "GET":
+                return self.send(HTTPStatus.OK, store.tables(rid))
+            if method == "POST":
+                body = self.json_body()
+                number = text_field(body, "number", 10, required=True)
+                need(not store.one("SELECT 1 FROM tables WHERE restaurant_id = ? AND number = ?", rid, number),
+                     "Стол %s уже есть." % number)
+                need(len(store.tables(rid)) < 500, "Слишком много столов.")
+                tid = store.add_table(rid, number, text_field(body, "zone", 50), int_field(body, "seats", 0, 100))
+                return self.send(HTTPStatus.OK, {"id": tid})
+        if parts == ["count"] and method == "POST":
+            count = int_field(self.json_body(), "count", 1, 500)
+            return self.send(HTTPStatus.OK, {"added": store.set_table_count(rid, count)})
+        if parts and parts[0].isdigit():
+            tid = int(parts[0])
+            need(store.table(rid, tid), "Нет такого стола.", HTTPStatus.NOT_FOUND)
+            if len(parts) == 1 and method == "PUT":
+                body = self.json_body()
+                number = text_field(body, "number", 10, required=True)
+                other = store.one("SELECT id FROM tables WHERE restaurant_id = ? AND number = ?", rid, number)
+                need(not other or other["id"] == tid, "Стол %s уже есть." % number)
+                store.update_table(rid, tid, number, text_field(body, "zone", 50), int_field(body, "seats", 0, 100))
+                return self.send(HTTPStatus.OK, {"ok": True})
+            if len(parts) == 1 and method == "DELETE":
+                store.delete_table(rid, tid)
+                return self.send(HTTPStatus.OK, {"ok": True})
+            if parts[1:] == ["key"] and method == "POST":
+                return self.send(HTTPStatus.OK, {"device_key": store.new_table_key(rid, tid)})
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def waiter_fields(self, body):
+        ids = body.get("table_ids") or []
+        need(isinstance(ids, list) and all(isinstance(x, int) for x in ids), "Неверный список столов.")
+        return text_field(body, "name", 60, required=True), text_field(body, "phone", 30), ids
+
+    def api_waiters(self, method, rid, parts):
+        if not parts:
+            if method == "GET":
+                return self.send(HTTPStatus.OK, store.waiters(rid))
+            if method == "POST":
+                name, phone, ids = self.waiter_fields(self.json_body())
+                need(len(store.waiters(rid)) < 300, "Слишком много официантов.")
+                wid, code = store.add_waiter(rid, name, phone, ids)
+                return self.send(HTTPStatus.OK, {"id": wid, "code": code})
+        if parts and parts[0].isdigit():
+            wid = int(parts[0])
+            need(store.waiter(rid, wid), "Нет такого официанта.", HTTPStatus.NOT_FOUND)
+            if len(parts) == 1 and method == "PUT":
+                body = self.json_body()
+                name, phone, ids = self.waiter_fields(body)
+                store.update_waiter(rid, wid, name, phone, body.get("active", True), ids)
+                return self.send(HTTPStatus.OK, {"ok": True})
+            if len(parts) == 1 and method == "DELETE":
+                store.delete_waiter(rid, wid)
+                return self.send(HTTPStatus.OK, {"ok": True})
+            if parts[1:] == ["code"] and method == "POST":
+                return self.send(HTTPStatus.OK, {"code": store.new_waiter_code(rid, wid)})
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def api_menu(self, method, user, rid, parts):
+        if not parts:
+            if method == "GET":
+                return self.send(HTTPStatus.OK, store.menus(rid))
+            if method == "POST":
+                # файл приходит телом запроса как есть (без multipart), имя — в заголовке
+                data = self.read_body(MAX_MENU)
+                need(data, "Файл пустой.")
+                original = text_field({"n": self.headers.get("X-File-Name", "")}, "n", 300)
+                try:
+                    original = bytes(original, "latin-1").decode("utf-8")   # заголовки приходят в latin-1
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    pass
+                fname = "menu-%s-%d.xlsx" % (time.strftime("%Y%m%d-%H%M%S"), int(time.time() * 1000) % 1000)
+                path = os.path.join(restaurant_dir(rid), fname)
+                with open(path, "wb") as f:
+                    f.write(data)
+                rep = menu_check.check_menu(path)
+                mid = store.add_menu(rid, fname, original, rep["dishes"], rep["ok"], rep, user["id"])
+                log("Меню загружено: ресторан", rid, original, "блюд", rep["dishes"], "ok" if rep["ok"] else "ОШИБКИ")
+                return self.send(HTTPStatus.OK, {"id": mid, "report": rep})
+        if parts and parts[0].isdigit():
+            m = store.menu(rid, int(parts[0]))
+            need(m, "Нет такого меню.", HTTPStatus.NOT_FOUND)
+            path = os.path.join(restaurant_dir(rid), m["file"])
+            if parts[1:] == ["activate"] and method == "POST":
+                need(m["ok"], "В меню есть ошибки: такое меню включить нельзя.")
+                store.activate_menu(rid, m["id"])
+                log("Меню включено: ресторан", rid, m["original_name"])
+                return self.send(HTTPStatus.OK, {"ok": True})
+            if parts[1:] == ["ask"] and method == "POST":
+                need(m["ok"], "В меню есть ошибки.")
+                question = text_field(self.json_body(), "question", 300, required=True)
+                return self.send(HTTPStatus.OK, menu_check.ask_file(path, question))
+            if parts[1:] == ["file"] and method == "GET":
+                with open(path, "rb") as f:
+                    data = f.read()
+                return self.send(HTTPStatus.OK, data,
+                                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                 [("Content-Disposition", "attachment; filename=\"menu-%d.xlsx\"" % m["id"])])
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+
+def make_server(host=HOST, port=PORT, data=None):
+    global store, DATA
+    if data:
+        DATA = data
+    store = Store(os.path.join(DATA, "cabinet.db"))
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def main(argv):
+    global store
+    if len(argv) >= 2 and argv[0] == "invite-super":
+        email = norm_email(argv[1])
+        if not EMAIL_RE.match(email):
+            sys.exit("Укажите почту:  python3 cabinet.py invite-super почта@пример.ру")
+        store = Store(os.path.join(DATA, "cabinet.db"))
+        token = store.create_invite(email, "super")
+        base = PUBLIC_URL or "http://%s:%d" % (HOST, PORT)
+        print("Ссылка-приглашение администратора сервиса (действует 7 дней, одна на почту):")
+        print("%s%s/#invite=%s" % (base, PREFIX, token))
+        return
+    if argv:
+        sys.exit(__doc__)
+    srv = make_server()
+    log("Кабинет ресторанов: http://%s:%d%s/  база %s" % (HOST, PORT, PREFIX, store.path))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
