@@ -141,6 +141,26 @@ async def run(port, keys):
     r = await d1.wait("reply")
     check(r and "390" not in r["text"], "ресторан 1 отвечает по своему меню из кабинета: " + (r or {}).get("text", "")[:60])
 
+    # планшет с Катей (katya-app): блюдо в ответе для фото, «Нравится» копится в корзине,
+    # «всё, я сделал весь заказ» отправляет корзину официанту одной заявкой
+    await d1.send({"type": "text", "text": "Сколько стоит карбонара?"})
+    r = await d1.wait("reply")
+    ds = (r or {}).get("dishes") or []
+    check(bool(ds) and "арбонар" in ds[0]["name"], "в ответе блюдо для фото на планшете: " + str(ds[:1]))
+    await d1.send({"type": "cart", "items": [{"id": str(ds[0]["id"]) if ds else "0", "qty": 2}]})
+    await d1.send({"type": "text", "text": "Всё, я сделал весь заказ"})
+    r = await d1.wait("reply")
+    check(r and r["intent"] == "cart_order" and "× 2" in r["text"], "корзина планшета ушла: " + (r or {}).get("text", "")[:70])
+    q = await w1.wait("request")
+    check(q and q["table"] == "5" and q["kind"] == "order" and "арбонар" in q["text"], "официант получил заказ из корзины")
+    await d1.send({"type": "text", "text": "Всё, я сделал весь заказ"})
+    r = await d1.wait("reply")
+    check(r and r["intent"] != "cart_order", "пустая корзина второй раз не отправляется")
+    for _ in range(10):
+        await asyncio.sleep(0.05)
+    w1.got = [m for m in w1.got if m.get("type") != "request"]
+    wl.got = [m for m in wl.got if m.get("type") != "request"]
+
     # плата ресторана 2 по ключу: своё меню (учебное), своё имя помощника, свои официанты
     d2 = await connect(port, keys[2]["device"])
     await d2.send({"type": "text", "text": "Сколько стоит борщ?"})

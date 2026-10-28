@@ -8,6 +8,12 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -166,6 +172,15 @@ private fun KatyaStage(vm: KatyaViewModel, onMic: () -> Unit, modifier: Modifier
                 .padding(top = 8.dp)
                 .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { onMic() },
         )
+        // фото блюда, о котором говорит Катя: Нравится / Не нравится
+        AnimatedVisibility(
+            vm.showcase.isNotEmpty(),
+            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+            exit = fadeOut() + scaleOut(targetScale = 0.9f),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 8.dp, start = 12.dp, end = 12.dp),
+        ) {
+            DishShowcase(vm)
+        }
         // статус
         val status = when {
             vm.listening -> "🎙 Слушаю…"
@@ -212,12 +227,12 @@ private fun TopBar(vm: KatyaViewModel) {
         Spacer(Modifier.weight(1f))
         if (vm.serverMode) {
             Surface(shape = RoundedCornerShape(50), color = if (vm.serverConnected) Color(0xFFE3F2EA) else Color(0xFFFFE9E0)) {
-                Text(if (vm.serverConnected) "● На связи" else "○ Нет связи", fontSize = 14.sp,
-                    color = if (vm.serverConnected) Leaf else Terracotta, modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                Text(if (vm.serverConnected) "●" else "○", fontSize = 14.sp,
+                    color = if (vm.serverConnected) Leaf else Terracotta, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
             }
-        } else {
-            CartButton(vm)
+            Spacer(Modifier.width(8.dp))
         }
+        CartButton(vm)
     }
     if (askPin) PinDialog(vm.settings.staffPin, onDismiss = { askPin = false }) { askPin = false; vm.showSettings = true }
 }
@@ -272,6 +287,67 @@ private fun KatyaBubble(vm: KatyaViewModel, m: ChatMsg) {
         if (m.dishIds.isNotEmpty()) {
             LazyRow(Modifier.padding(start = 42.dp, top = 8.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 items(m.dishIds) { id -> vm.menu.byId[id]?.let { DishCard(it, vm) } }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DishShowcase(vm: KatyaViewModel) {
+    val d = vm.showcase.getOrNull(vm.showIndex) ?: return
+    val ctx = LocalContext.current
+    val img = remember(d.photo) { Photos.load(ctx, d.photo) }
+    val credit = remember(d.photo) { Photos.credit(ctx, d.photo) }
+    BoxWithConstraints(Modifier.widthIn(max = 360.dp).fillMaxWidth()) {
+        val imgH = minOf(maxWidth * 0.72f, 260.dp)
+        Surface(shape = RoundedCornerShape(22.dp), color = Card, shadowElevation = 10.dp) {
+            Column(Modifier.padding(10.dp)) {
+                Box {
+                    val shape = RoundedCornerShape(16.dp)
+                    if (img != null) {
+                        Image(img, contentDescription = d.name, contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxWidth().height(imgH).clip(shape))
+                    } else {
+                        Box(Modifier.fillMaxWidth().height(imgH).clip(shape).background(Sand), contentAlignment = Alignment.Center) {
+                            Text("🍽️", fontSize = 64.sp)
+                        }
+                    }
+                    if (vm.showcase.size > 1) {
+                        Surface(shape = RoundedCornerShape(50), color = Color.Black.copy(alpha = 0.5f),
+                            modifier = Modifier.align(Alignment.TopStart).padding(8.dp)) {
+                            Text("${vm.showIndex + 1} из ${vm.showcase.size}", color = Color.White, fontSize = 13.sp,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp))
+                        }
+                    }
+                    Box(
+                        Modifier.align(Alignment.TopEnd).padding(8.dp).size(34.dp).clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.5f)).clickable { vm.closeShowcase() },
+                        contentAlignment = Alignment.Center,
+                    ) { Text("✕", color = Color.White, fontSize = 16.sp) }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(d.name, fontWeight = FontWeight.SemiBold, color = Ink, fontSize = 17.sp, maxLines = 2,
+                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                    d.price?.takeIf { it > 0 }?.let {
+                        Spacer(Modifier.width(8.dp))
+                        Text(Fmt.price(it), fontWeight = FontWeight.Bold, color = Ink, fontSize = 16.sp)
+                    }
+                }
+                if (credit.isNotBlank()) {
+                    Text(credit, color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { vm.dislikeShown() }, modifier = Modifier.weight(1f).height(48.dp),
+                        shape = RoundedCornerShape(14.dp)) {
+                        Text("👎 Не нравится", fontSize = 15.sp, color = Ink)
+                    }
+                    Button(onClick = { vm.likeShown() }, modifier = Modifier.weight(1f).height(48.dp),
+                        shape = RoundedCornerShape(14.dp), colors = ButtonDefaults.buttonColors(containerColor = Leaf)) {
+                        Text("👍 Нравится", fontSize = 15.sp)
+                    }
+                }
             }
         }
     }
@@ -497,7 +573,7 @@ private fun CartDialog(vm: KatyaViewModel) {
                     TextButton(onClick = { vm.showCart = false }) { Text("Закрыть") }
                 }
                 Button(
-                    onClick = { vm.sendOrderFromUi() }, enabled = vm.cart.isNotEmpty(),
+                    onClick = { vm.sendCartFromUi() }, enabled = vm.cart.isNotEmpty(),
                     modifier = Modifier.fillMaxWidth().height(54.dp), shape = RoundedCornerShape(16.dp),
                 ) { Text("Отправить официанту", fontSize = 17.sp) }
             }

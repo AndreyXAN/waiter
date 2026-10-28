@@ -1,0 +1,392 @@
+{
+ "bacon": {
+  "artist": "Kelapstick",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Bbq_bacon_003.JPG"
+ },
+ "baked_camembert": {
+  "artist": "Andy Li",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Baked_Camembert_with_truffle_oil,_honey_%26_toast_-_Long_Man_Inn_2024-12-18.jpg"
+ },
+ "beef_salad": {
+  "artist": "Armineaghayan",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Warm_salad_with_beef.jpg"
+ },
+ "beer": {
+  "artist": "Bjarki Sigursveinsson",
+  "license": "Public domain",
+  "source": "https://commons.wikimedia.org/wiki/File:Lager_beer_in_glass.jpg"
+ },
+ "beet_salad": {
+  "artist": "Benreis",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Rote-Bete-Carpaccio_Berlin.jpg"
+ },
+ "borscht": {
+  "artist": "Juerg Vollmer from Zürich, Schweiz",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Borscht_with_bread.jpg"
+ },
+ "caesar": {
+  "artist": "Banej",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Caesar_Salad_from_Tony_Roma_Restaurant-_March_2024_02.jpg"
+ },
+ "caesar_shrimp": {
+  "artist": "Daderot",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Caesar_salad_with_shrimp_-_San_Francisco.jpg"
+ },
+ "calzone": {
+  "artist": "Deryck Chan",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Wikimania_2016_Deryck_day_0_-_07_calzone.jpg"
+ },
+ "carbonara": {
+  "artist": "Javier Somoza",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Espaguetis_carbonara.jpg"
+ },
+ "carpaccio": {
+  "artist": "Benoît Prieur",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Carpaccio_de_b%C5%93uf,_restaurant_Danieli_(Vienne,_Autriche).jpg"
+ },
+ "charcuterie": {
+  "artist": "Daderot",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Charcuterie_board_-_Massachusetts.jpg"
+ },
+ "cheesecake": {
+  "artist": "Muago",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:New_York_cheesecake_3.jpg"
+ },
+ "chicken_strips": {
+  "artist": "Dan Brian Gerona from Cebu City, Philippines",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Lutong_Bahay_-_Chicken_Strips_with_%22Chinese%22_Sauce.jpg"
+ },
+ "chicken_thigh": {
+  "artist": "TurnOnTheNight",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Grilled_Chicken_Thigh_at_2026_BIFC_20260905151916.jpg"
+ },
+ "chicken_vegetables": {
+  "artist": "HaJunkiyada",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Liat_Portal_for_Foodie_Disorder_-_Grilled_Chicken_with_Roasted_Vegetables.jpg"
+ },
+ "chocolate_cake": {
+  "artist": "Daria YakovlevaMinor edits made by Subsidiary account",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Piece_of_chocolate_cake_on_a_white_plate_decorated_with_chocolate_sauce.jpg"
+ },
+ "ciabatta": {
+  "artist": "Vincent Talleu",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Ciabatta_cut.JPG"
+ },
+ "coffee": {
+  "artist": "Ioacc1234red",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Cappuccino-cup_20230110_104012.jpg"
+ },
+ "cucumber_salad": {
+  "artist": "Benoît Prieur",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Pine_and_Crane_DTLA_-_smashed_cucumber_salad.jpg"
+ },
+ "dessert": {
+  "artist": "E4024",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Mixed_dessert_plate.jpg"
+ },
+ "focaccia": {
+  "artist": "Fred Benenson",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Focaccia_with_Crumb.jpg"
+ },
+ "fried_cheese": {
+  "artist": "Thank You (23 Millions+) views from Los Angeles, USA",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Fried_Mozzarella_Cheese_Sticks_(52632338418).jpg"
+ },
+ "fries": {
+  "artist": "Acabashi",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Plate_of_chips_at_the_Chalet_Cafe,_Cowfold,_West_Sussex,_England.jpg"
+ },
+ "gelato": {
+  "artist": "a.pasquier from bellingham, washington",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Vanilla_bean_ice_cream_(3086700978).jpg"
+ },
+ "greek_salad": {
+  "artist": "https://www.flickr.com/photos/zone41/",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Greek_Salad_Choriatiki.jpg"
+ },
+ "green_tea": {
+  "artist": "JIP",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Jasmine_tea_at_Bangkok_9.jpg"
+ },
+ "grilled_mushrooms": {
+  "artist": "Juan Emilio Prades Bel",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Brocheta_de_Setas,_comida_japonesa.jpg"
+ },
+ "grilled_vegetables": {
+  "artist": "Meriemou",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Ready_Grilled_vegetables.jpg"
+ },
+ "lemonade": {
+  "artist": "Twilightin",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Mint_lemonade_in_summer.jpg"
+ },
+ "mashed_potatoes": {
+  "artist": "Renee Comet (photographer)",
+  "license": "Public domain",
+  "source": "https://commons.wikimedia.org/wiki/File:MashedPotatoes.jpg"
+ },
+ "medovik": {
+  "artist": "insatiablemunch @ Flickr ; cropped by Off-shell",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Honey_cake_Medovik.jpg"
+ },
+ "mushroom_soup": {
+  "artist": "Fumikas Sagisavas",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Saizeriya_cream_of_mushroom_soup.jpg"
+ },
+ "nicoise": {
+  "artist": "cyclonebill from Copenhagen, Denmark",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Salade_ni%C3%A7oise_(7545098258).jpg"
+ },
+ "olives": {
+  "artist": "Gphoto",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Olives_in_bowl.jpg"
+ },
+ "panko_shrimp": {
+  "artist": "Safa Daneshvar",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:971110-ILIA-Vanak-IMG_8870-2-2.jpg"
+ },
+ "pasta_tomato": {
+  "artist": "Georges Seguin (Okki)",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Penne_with_tomato_20100915.jpg"
+ },
+ "pepperoni": {
+  "artist": "Chiring chandan",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Lamb_pepperoni_cropped.jpg"
+ },
+ "pickles": {
+  "artist": "Nikodem Nijaki",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Polish_style_pickled_cucumbers_IMGP0464.jpg"
+ },
+ "pizza": {
+  "artist": "Punch Pizza",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Punch_Neapolitan_Pizza_Margherita.jpg"
+ },
+ "pizza_cheese": {
+  "artist": "Ewan Munro from London, UK",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Pizza_quattro_formaggi_at_restaurant,_Chalk_Farm_Road,_London.jpg"
+ },
+ "pizza_pepperoni": {
+  "artist": "Rjcastillo",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Pizza_Tradici%C3%B3n_Napolitana.jpg"
+ },
+ "pizza_seafood": {
+  "artist": "投稿者",
+  "license": "Public domain",
+  "source": "https://commons.wikimedia.org/wiki/File:Seafood_pizza_(1).jpg"
+ },
+ "potato_wedges": {
+  "artist": "Qwerty Binary",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Wedges_with_cheese_and_bacon.jpg"
+ },
+ "prosciutto": {
+  "artist": "ItalianEpicure.com",
+  "license": "Public domain",
+  "source": "https://commons.wikimedia.org/wiki/File:Prosciutto_di_parma.jpg"
+ },
+ "ramen": {
+  "artist": "Andy Li",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Tonkotsu_Ramen_-_Goemon_Ramen_Bar_2023-06-06.jpg"
+ },
+ "ribeye": {
+  "artist": "danielhallpresentsdotcom",
+  "license": "CC BY 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Ribeye_steak_and_asparagus.jpg"
+ },
+ "roll_baked": {
+  "artist": "TechnoKittyCat",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Salmon_and_Crab_Sushi_Bake.jpg"
+ },
+ "roll_california": {
+  "artist": "Tim Reckmann from Hamm, Deutschland",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:California_Sushi_mit_Kaviar_(26545022496).jpg"
+ },
+ "roll_dragon": {
+  "artist": "Geoff Peters from Vancouver, BC, Canada",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Double_dragon_roll_(3432813605).jpg"
+ },
+ "roll_philadelphia": {
+  "artist": "Quinn Dombrowski",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Philly_roll.jpg"
+ },
+ "roll_veg": {
+  "artist": "Geoff Peters from Vancouver, BC, Canada",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Tuna_avocado_sushi_maki_roll_(3185430313).jpg"
+ },
+ "salmon_steak": {
+  "artist": "woodleywonderworks",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Flame_grilled_salmon_steaks_(herb_marinade_recipe).jpg"
+ },
+ "sauce": {
+  "artist": "Dominic Lockyer",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Chimichurri_Sauce_Recipe_(13294222775).jpg"
+ },
+ "sausages_sauerkraut": {
+  "artist": "Kobako",
+  "license": "CC BY-SA 2.5",
+  "source": "https://commons.wikimedia.org/wiki/File:Bratwurst.jpg"
+ },
+ "seafood_salad": {
+  "artist": "Pattaya Patrol from Pattaya",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:DFC_5372,_Spicy_Thai_seafood_salad_with_prawns,_squid_and_mushrooms,_tossed_with_fresh_herbs_and_chilies_-_a_zesty_plate_from_Klet_Kaeo,_Sattahip._-_Flickr_-_PattayaPatrol.jpg"
+ },
+ "sorbet": {
+  "artist": "Christine Leiser from Ocala, FL, US",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Mango_sorbet_dessert_(3460219556).jpg"
+ },
+ "squid_ink_pasta": {
+  "artist": "Anne Oeldorf from State College, PA, USA",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Black_pasta.jpg"
+ },
+ "steak": {
+  "artist": "Gatorfan252525",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Homemade_Grilled_Skirt_Steak_05-24-2021.jpg"
+ },
+ "sushi_eel": {
+  "artist": "Alpha from Melbourne, Australia",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Unagi_nigiri_sushi_-_Sushiko_(2648979137).jpg"
+ },
+ "sushi_salmon": {
+  "artist": "Yumi Kimura",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Various_sushi,_beautiful_October_night_at_midnight.jpg"
+ },
+ "sushi_set": {
+  "artist": "chidorian from Japan",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Sushi_platter.jpg"
+ },
+ "sushi_tuna": {
+  "artist": "Zheng Zhou",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Maguro_Otoro_(fatty_tuna)_Nigiri.jpg"
+ },
+ "tacos_shrimp": {
+  "artist": "Missvain",
+  "license": "CC BY 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Shrimp_tacos_at_Casa_Del_Sol_-_2021-08-24_-_Sarah_Stierch.jpg"
+ },
+ "tagliatelle": {
+  "artist": "avlxyz",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Rago%C3%BBt_de_queue_de_boeuf_et_p%C3%A2tes_aux_%C5%93ufs.jpg"
+ },
+ "tea": {
+  "artist": "File:Nice_Cup_of_Tea.jpg: Vanderdecken\nFile:Darjeeling-tea-first-flush-in-cup.jp",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Nice_Cup_of_Black_Tea.jpg"
+ },
+ "tom_yum": {
+  "artist": "Boonlert",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Tom_Yum_mixed_with_clear_soup.jpg"
+ },
+ "turkey": {
+  "artist": "Matt @ PEK from Taipei, Taiwan",
+  "license": "CC BY-SA 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Made_to_your_order_(5795962139).jpg"
+ },
+ "ukha": {
+  "artist": "Pannet",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:%D0%A3%D1%85%D0%B0_%D1%81_%D0%BE%D1%81%D0%B5%D1%82%D1%80%D0%BE%D0%BC_02.jpg"
+ },
+ "wine_red": {
+  "artist": "FranHogan",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Offering_a_glass_of_red_wine.jpg"
+ },
+ "wine_rose": {
+  "artist": "Missvain",
+  "license": "CC BY 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Glass_of_Rose_wine_at_Corner_103_-_Sarah_Stierch.jpg"
+ },
+ "wine_sparkling": {
+  "artist": "JIP",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Glass_of_sparkling_wine_at_Santa_Fe.jpg"
+ },
+ "wine_white": {
+  "artist": "Evan Swigart from Chicago, USA",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Glass_of_White_Wine_shot_with_a_bottle_of_white_wine_-_Evan_Swigart.jpg"
+ },
+ "tartare": {
+  "artist": "Dr. Bernd Gross",
+  "license": "CC BY-SA 4.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Steak_Tartare_in_Dresden.jpg"
+ },
+ "orzo_shrimp": {
+  "artist": "Andy Li",
+  "license": "CC0",
+  "source": "https://commons.wikimedia.org/wiki/File:Paella_-_Pastan,_Brighton_2024-01-24.jpg"
+ },
+ "pad_thai": {
+  "artist": "Takeaway",
+  "license": "CC BY-SA 3.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Phat_Thai_kung_Chang_Khien_street_stall.jpg"
+ },
+ "pelmeni": {
+  "artist": "Eugene Kim @ Flickr",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Pelmeni_Russian.jpg"
+ },
+ "sweet_potato_fries": {
+  "artist": "Thriving Vegetarian",
+  "license": "CC BY 2.0",
+  "source": "https://commons.wikimedia.org/wiki/File:Baked_Sweet_Potato_Fries_With_Rosemary_and_Parmesan_-_8420845814.jpg"
+ }
+}

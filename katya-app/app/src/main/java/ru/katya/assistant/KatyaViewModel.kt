@@ -82,6 +82,10 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
     val cart = mutableStateListOf<CartItem>()
     val requests = mutableStateListOf<WaiterRequest>()
     val allergies = mutableStateListOf<String>()
+    /** Блюда, которые Катя сейчас показывает с фото (Нравится / Не нравится). */
+    val showcase = mutableStateListOf<ShowDish>()
+    var showIndex by mutableIntStateOf(0)
+        private set
 
     val serverMode get() = settings.serverMode
 
@@ -208,6 +212,53 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
 
     fun recommendFromUi() = onUserText("Что посоветуешь?")
 
+    // ===================== фото блюда: Нравится / Не нравится =====================
+
+    private fun showDishes(list: List<ShowDish>) {
+        if (list.isEmpty()) return
+        showcase.clear()
+        showcase.addAll(list)
+        showIndex = 0
+    }
+
+    private fun showMenuDishes(ids: List<String>) = showDishes(ids.mapNotNull { menu.byId[it] }.map {
+        ShowDish(it.id, it.name, it.price, it.category, Photos.slugFor(it.name, it.category))
+    })
+
+    private fun nextShown() {
+        if (showIndex + 1 < showcase.size) showIndex++ else { showcase.clear(); showIndex = 0 }
+    }
+
+    fun closeShowcase() { showcase.clear(); showIndex = 0 }
+
+    fun likeShown() {
+        val d = showcase.getOrNull(showIndex) ?: return
+        val dish = if (serverMode) Dish(
+            id = d.id, name = d.name, category = d.category, emoji = guessEmoji(d.name) ?: "🍽️",
+            price = d.price ?: 0, weight = "", description = "", ingredients = "", allergens = emptyList(),
+            tags = emptyList(), story = "", pairWith = null, keys = emptyList(),
+        ) else menu.byId[d.id]
+        if (dish != null) {
+            val i = cart.indexOfFirst { it.dish.id == dish.id }
+            if (i >= 0) cart[i] = cart[i].copy(qty = cart[i].qty + 1) else cart += CartItem(dish, 1)
+            syncCart()
+            trayEmoji = dish.emoji
+            happyUntil = System.currentTimeMillis() + 1500
+            happyPulse++
+            notice = "👍 ${dish.name} — в заказе. Когда всё выберете, скажите: «Всё, я сделал весь заказ»."
+        }
+        nextShown()
+    }
+
+    fun dislikeShown() = nextShown()
+
+    /** Кнопка «Отправить официанту» в окне заказа. */
+    fun sendCartFromUi() {
+        if (cart.isEmpty()) return
+        showCart = false
+        if (serverMode) onUserText("Всё, я сделал весь заказ") else sendOrderFromUi()
+    }
+
     // ===================== сервер Кати =====================
 
     private fun tableNo(): Int = settings.table.trim().toIntOrNull() ?: 0
@@ -326,6 +377,7 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
     override fun onServerState(connected: Boolean, message: String) {
         serverConnected = connected
         serverStatus = message
+        if (connected && cart.isNotEmpty()) syncCart()
         if (!connected && phase != Phase.IDLE) finishDialog()
     }
 
@@ -413,6 +465,20 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
         }
         // блюдо на поднос: ищем знакомое блюдо в ответе (для красоты, эмодзи по разделу)
         trayEmoji = guessEmoji(m.optString("text")) ?: trayEmoji
+        if (m.optString("intent") == "cart_order") {
+            cart.clear()          // сервер отправил корзину официанту
+            session.cart.clear()
+            closeShowcase()
+        } else {
+            val ds = m.optJSONArray("dishes")
+            if (ds != null && ds.length() > 0) showDishes((0 until ds.length()).mapNotNull { i ->
+                val o = ds.optJSONObject(i) ?: return@mapNotNull null
+                val name = o.optString("name")
+                val cat = o.optString("category")
+                ShowDish(o.optString("id"), name, if (o.has("price") && !o.isNull("price")) o.optInt("price") else null,
+                    cat, Photos.slugFor(name, cat))
+            })
+        }
         if (!m.optBoolean("audio", true) && !convoMode) finishDialog()
         while (messages.size > 80) messages.removeAt(0)
     }
@@ -457,6 +523,7 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
         for (a in r.actions) applyAction(a)
         val show = r.dishIds.filter { menu.byId.containsKey(it) }
         messages += ChatMsg(++msgId, true, r.say, show)
+        if (r.actions.any { it is Action.SendOrder }) closeShowcase() else showMenuDishes(show)
         while (messages.size > 80) messages.removeAt(0)
         (show.firstOrNull() ?: (r.actions.firstOrNull { it is Action.Add } as? Action.Add)?.dishId)
             ?.let { trayEmoji = menu.byId[it]?.emoji }
@@ -501,6 +568,11 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
     private fun syncCart() {
         session.cart.clear()
         session.cart.addAll(cart)
+        if (serverMode && serverConnected) {
+            val items = org.json.JSONArray()
+            cart.forEach { items.put(JSONObject().put("id", it.dish.id).put("qty", it.qty)) }
+            server.send(JSONObject().put("type", "cart").put("table", tableNo()).put("items", items))
+        }
     }
 
     private fun sendRequest(r: WaiterRequest) {
@@ -617,6 +689,8 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
         voice?.stopSpeaking(); voice?.stopListening()
         session = Session()
         messages.clear(); cart.clear(); allergies.clear(); requests.clear()
+        closeShowcase()
+        syncCart()
         trayEmoji = null; partial = ""
         showCart = false; showMenu = false; showSettings = false
         if (serverMode) {
