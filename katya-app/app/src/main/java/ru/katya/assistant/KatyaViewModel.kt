@@ -153,11 +153,11 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
         partial = ""
         if (showBubble) messages += ChatMsg(++msgId, false, text)
         session.history += "user" to text
-        setThinking(true)
+        markThinking(true)
         viewModelScope.launch {
             delay(350) // чтобы было видно, что Катя «подумала»
             val reply = brain.process(text, session)
-            setThinking(false)
+            markThinking(false)
             applyReply(reply)
         }
     }
@@ -540,7 +540,7 @@ class KatyaViewModel(app: Application) : AndroidViewModel(app), VoiceEvents, Ser
         }
     }
 
-    private fun setThinking(on: Boolean) {
+    private fun markThinking(on: Boolean) {
         thinking = on
         if (on) localMood = Mood.THINKING else if (localMood == Mood.THINKING) localMood = Mood.IDLE
     }
