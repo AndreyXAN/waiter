@@ -1,0 +1,25 @@
+name: Катя — проверка сервера (временно)
+on:
+  push:
+    branches: [katya-photos]
+    paths: ["server/**", ".github/workflows/katya-server-check.yml"]
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -q -r requirements.txt grpcio cryptography
+      - name: Проверки
+        run: |
+          set -o pipefail
+          ( python3 -m py_compile *.py && python3 check_logic.py | tail -3 && python3 tests/check_restaurants.py && python3 tests/check_push.py ) 2>&1 | tee out.log
+      - if: always()
+        run: |
+          MSG=$(grep -E "Пройдено|пройдено|НЕ ПРОЙДЕНО|Error|Traceback|планшет|корзин|заказ из" out.log | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::notice title=Итог::${MSG}"

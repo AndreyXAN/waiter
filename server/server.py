@@ -176,7 +176,7 @@ CHAT_LIVE = os.environ.get("LLM_CHAT", "eco51").strip().lower()
 CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько токенов потрачено (бесплатный запас GigaChat)
 CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
 # экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
-CHAT_ECO_ALWAYS = {"order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
+CHAT_ECO_ALWAYS = {"cart_order", "order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
                    "about", "sound_check", "tech", "venue", "no_drinks", "service",
                    "complaint", "relay_ask", "tips", "modify"}
@@ -360,6 +360,58 @@ def is_repeat(text):
 def is_yes_only(text):
     w = words(text)
     return bool(w) and all(x in YES_ONLY | GOODBYE_FILLER for x in w) and any(x in YES_ONLY for x in w)
+
+
+# Планшет с Катей (katya-app): гость отмечает блюда «Нравится», они копятся в корзине стола (сообщение "cart"),
+# а фраза «всё, я сделал весь заказ» отправляет корзину официанту одной заявкой.
+CART_DONE = ("весь заказ", "все заказал", "все заказали", "заказ сделал", "сделал заказ", "сделали заказ",
+             "заказ готов", "это все", "больше ничего", "оформляй", "оформите", "оформи заказ")
+
+
+def is_cart_done(text):
+    t = " ".join(words(text))
+    if t in ("все", "все спасибо", "на этом все", "пока все", "вот и все"):
+        return True
+    if any(p in t for p in CART_DONE):
+        return True
+    return "заказ" in t and any(x.startswith("отправ") or x.startswith("передай") or x.startswith("передав")
+                                  for x in t.split())
+
+
+def cart_line(cart):
+    return ", ".join(f"{c['name']} × {c['qty']}" if c.get("qty", 1) > 1 else c["name"] for c in cart)
+
+
+def cart_reply(state):
+    """Корзина с планшета уходит официанту одной заявкой."""
+    cart = state.pop("cart", [])
+    line = cart_line(cart)
+    r = type("R", (), {})()
+    r.intent = "cart_order"
+    r.text = f"Отправила официанту ваш заказ: {line}. Он подойдёт, всё уточнит, и заказ уйдёт на кухню."
+    r.actions = [{"type": "order", "text": line}]
+    r.ask_review = False
+    r.dish_ids = [c["id"] for c in cart]
+    return r
+
+
+def reply_dishes(reply, limit=3):
+    """Блюда, о которых ответ (для фото на планшете): названные в тексте ответа, иначе — из правил."""
+    text = (getattr(reply, "text", "") or "").lower().replace("ё", "е")
+    found = []
+    for d in bot.dishes:
+        i = text.find(d.name.lower().replace("ё", "е"))
+        if i >= 0:
+            found.append((i, d.id))
+    ids = [i for _, i in sorted(found)]
+    if not ids and getattr(reply, "intent", "") not in ("chat", "cart_order"):
+        ids = list(getattr(reply, "dish_ids", None) or [])
+    out = []
+    for i in ids:
+        d = bot.by_id.get(i)
+        if d and all(o["id"] != i for o in out):
+            out.append({"id": i, "name": d.name, "price": d.price, "category": d.category})
+    return out[:limit]
 AUDIO_FRAME = 4096  # байт в одном сообщении со звуком
 
 
@@ -1374,6 +1426,9 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     chat_key = (chat if dry and chat else CHAT_LIVE)
     if chat_key not in CHAT_MODELS or (not dry and _chat_off_until[0] > time.time()):
         chat_key = ""
+    before = None
+    if reply is None and state.get("cart") and is_cart_done(heard):
+        reply = cart_reply(state)
     if reply is None:
         before = copy.deepcopy(state) if chat_key else None
         reply = bot.answer(heard, state)
@@ -1455,7 +1510,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     await send_json(ws, {
         "type": "reply", "heard": heard, "intent": reply.intent, "text": reply.text,
         "actions": [dict(a, table=table) for a in reply.actions],
-        "ask_review": reply.ask_review, "audio": will_speak, "via": via,
+        "ask_review": reply.ask_review, "audio": will_speak, "via": via, "dishes": reply_dishes(reply),
         "memory": {"turns": len(sess["history"]), "allergens": state.get("allergens", []),
                    "orders": len(state.get("orders", []))},
         "timing_ms": {"stt": stt_ms, "logic": logic_ms},
@@ -1712,7 +1767,8 @@ async def handle(ws, path=None):
 
         st_now = sessions.get(table)["state"]
         # «нет» на «подсказать, как оплатить?» и «всё отлично, спасибо» на вопрос об отзыве — не прощание
-        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help")
+        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help") or \
+            bool(st_now.get("cart"))
         if convo["turns"] > 0 and is_goodbye(heard) and not has_pending_order:
             log(f"Гость (стол {table}): {heard!r} -> прощание, засыпаю")
             sessions.add(table, heard, type("R", (), {"intent": "goodbye", "text": FAREWELL})())
@@ -1944,6 +2000,32 @@ async def handle(ws, path=None):
             elif kind == "push_unsubscribe":
                 if webpush:
                     webpush.unsubscribe(msg.get("endpoint", ""))
+
+            elif kind == "cart":
+                # планшет с Катей: блюда, которые гость отметил «Нравится» (ещё не заказ)
+                t_c = my_table(msg.get("table")) if "table" in msg or fixed_table is not None else table
+                if t_c not in ("?", "", "0", "None", None):
+                    items = []
+                    for it in (msg.get("items") or [])[:30]:
+                        if not isinstance(it, dict):
+                            continue
+                        try:
+                            d = bot.by_id.get(int(it.get("id")))
+                        except (TypeError, ValueError):
+                            d = None
+                        try:
+                            qty = min(max(int(it.get("qty", 1)), 1), 20)
+                        except (TypeError, ValueError):
+                            qty = 1
+                        if d:
+                            items.append({"id": d.id, "name": d.name, "qty": qty})
+                    st_c = sessions.get(t_c)["state"]
+                    if items:
+                        st_c["cart"] = items
+                    else:
+                        st_c.pop("cart", None)
+                    sessions.save()
+                    log(f"Стол {t_c}: корзина на планшете: {cart_line(items) or 'пусто'}")
 
             elif kind == "history":
                 t_h = my_table(msg["table"]) if "table" in msg else table

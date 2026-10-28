@@ -1,5 +1,5 @@
 """Кандидаты фотографий блюд со свободной лицензией с Wikimedia Commons (запускается в GitHub Actions)."""
-import json, os, re, sys, time, urllib.parse, urllib.request
+import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
 
 UA = "KatyaWaiterApp/0.1 (restaurant assistant prototype; github.com/AndreyXAN)"
 OUT = sys.argv[1] if len(sys.argv) > 1 else "photo_candidates"
@@ -41,19 +41,38 @@ QUERIES = {
 }
 
 
+def get(url):
+    """GET с паузами: Wikimedia отвечает 429, если спрашивать слишком часто."""
+    for attempt in range(6):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                data = r.read()
+            time.sleep(1.5)
+            return data
+        except urllib.error.HTTPError as e:
+            wait = int(e.headers.get("Retry-After") or 0) or 10 * (attempt + 1)
+            print("   HTTP", e.code, "жду", wait)
+            time.sleep(min(wait, 90))
+        except Exception as e:
+            print("   ошибка", e)
+            time.sleep(5)
+    raise RuntimeError("не получилось: " + url)
+
+
 def api(params):
-    url = "https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"User-Agent": UA})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.load(r)
+    return json.loads(get("https://commons.wikimedia.org/w/api.php?" + urllib.parse.urlencode(params)))
 
 
-credits = {}
+cred_file = os.path.join(OUT, "credits.json")
+credits = json.load(open(cred_file)) if os.path.exists(cred_file) else {}
 for slug, q in QUERIES.items():
+    if any(k.startswith(slug + "_") and k[len(slug) + 1:-4].isdigit() for k in credits):
+        continue
     try:
         d = api({"action": "query", "format": "json", "generator": "search", "gsrsearch": q + " filetype:bitmap",
                  "gsrnamespace": 6, "gsrlimit": 12, "prop": "imageinfo", "iiprop": "url|extmetadata|size",
-                 "iiurlwidth": 720})
+                 "iiurlwidth": 960})
     except Exception as e:
         print(slug, "ERR", e); continue
     pages = sorted(d.get("query", {}).get("pages", {}).values(), key=lambda p: p.get("index", 99))
@@ -67,14 +86,14 @@ for slug, q in QUERIES.items():
         artist = re.sub("<[^>]+>", "", meta.get("Artist", {}).get("value", "")).strip()[:120]
         fn = f"{slug}_{n}.jpg"
         try:
-            req = urllib.request.Request(ii["thumburl"], headers={"User-Agent": UA})
-            with urllib.request.urlopen(req, timeout=60) as r, open(os.path.join(OUT, fn), "wb") as f:
-                f.write(r.read())
+            data = get(ii["thumburl"])
+            with open(os.path.join(OUT, fn), "wb") as f:
+                f.write(data)
         except Exception as e:
             print(slug, "dl ERR", e); continue
         credits[fn] = {"title": p["title"], "page": ii.get("descriptionurl"), "license": lic, "artist": artist}
         n += 1
-        time.sleep(0.3)
+        json.dump(credits, open(cred_file, "w"), ensure_ascii=False, indent=1)
         if n >= 3:
             break
     print(slug, n)
