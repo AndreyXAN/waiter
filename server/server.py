@@ -36,7 +36,8 @@
     ADMIN_TOKEN     пароль страницы «Платы» https://сервер/devices: состояние и журнал плат, тесты, настройки,
                     перезагрузка. Не задан = страница только для чтения по LOGS_TOKEN (без команд)
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
-    LLM_CHAT        разговорная Катя для всех столов: eco51 (по умолчанию: Pro 5.1, но не зовём, если правила уверены), pro51, giga-ultra, alice... (см. CHAT_MODELS);
+    LLM_CHAT        разговорная Катя для всех столов: free51 (по умолчанию: Pro 5.1 ведёт разговор, правила оформляют заказ
+                    и отвечают про аллергию), eco51 (Pro 5.1, только если правила не уверены), pro51, giga-ultra... (см. CHAT_MODELS);
                     off = старая схема. Нужен GIGACHAT_AUTH_KEY для giga-*. Ошибка или занятость модели = старая схема.
                     Токены: https://сервер/logs?key=КЛЮЧ&usage=1
     REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
@@ -174,7 +175,7 @@ CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-r
                "giga-ultra": "GigaChat-3-Ultra"}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
 # разговорная Катя для всех столов: ключ из CHAT_MODELS; off = старая схема (правила + пересказ моделью)
-CHAT_LIVE = os.environ.get("LLM_CHAT", "eco51").strip().lower()
+CHAT_LIVE = os.environ.get("LLM_CHAT", "free51").strip().lower()
 CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько токенов потрачено (бесплатный запас GigaChat)
 CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
 # экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
@@ -191,7 +192,8 @@ FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "
              "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat"}
 FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
 # Катя ничего не делает сама и не знает того, чего нет в меню
-FREE_BANNED = ("уточню", "сообщу", "добавим", "добавлю", "сделаем", "передам", "скажу официант", "предупрежу", "организуем")
+FREE_BANNED = ("уточню", "сообщу", "добавим", "добавлю", "сделаем", "передам", "скажу официант", "предупрежу", "организуем", "будут готов", "будет готов",
+               "в ближайшее время", "обсудить с повар")
 _chat_busy = {}          # модель -> идёт запрос (у бесплатного GigaChat один запрос за раз)
 _chat_off_until = [0.0]
 UNHEARD_DIR = os.path.join(DATA_DIR, "unheard")      # звук фраз, в которых Яндекс не нашёл слов (для разбора)
@@ -1544,6 +1546,9 @@ async def free_step(heard, reply, state, before, sess, model_key):
     if not res:
         err = brain.last_error or "нет ответа"
         chat_usage_add(model_key, {}, err)
+        if re.match(r"HTTP (401|402|403)", err):   # закончились деньги или ключ не годен: час по старой схеме
+            _chat_off_until[0] = time.time() + CHAT_PAUSE_S
+            log(f"ВНИМАНИЕ: разговорная модель {model_key} недоступна ({err[:80]}): час работаем по старой схеме")
         return None, f"chat_{model_key}_error", {"error": err}
     usage = res["usage"]
     chat_usage_add(model_key, usage)
@@ -1606,7 +1611,8 @@ async def free_step(heard, reply, state, before, sess, model_key):
                 actions += r.actions
     asked = has_word(toks, *REQUEST_VERBS) or bool(set(toks) & APPROVE_WORDS) or \
         has_word(toks, "бер", "возьм", "оставь", "закажи", "бокал", "бутыл", "хорошо", "ладно", "окей") or \
-        bool(set(toks) & {"мне", "нам", "ему", "ей"})
+        bool(set(toks) & {"мне", "нам", "ему", "ей"}) or \
+        (bool(toks) and toks[0] in ("и", "еще", "плюс") and bool(before.get("orders")))   # «И карбонару» после заказа
     known = free_known(heard, before, sess)
     suggest = None
     for o in res["order"]:
