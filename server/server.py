@@ -1550,7 +1550,8 @@ async def free_step(heard, reply, state, before, sess, model_key):
                 head.append(r.text)
                 actions += r.actions
     asked = has_word(toks, *REQUEST_VERBS) or bool(set(toks) & APPROVE_WORDS) or \
-        has_word(toks, "бер", "возьм", "оставь", "закажи", "бокал", "бутыл", "хорошо", "ладно", "окей")
+        has_word(toks, "бер", "возьм", "оставь", "закажи", "бокал", "бутыл", "хорошо", "ладно", "окей") or \
+        bool(set(toks) & {"мне", "нам", "ему", "ей"})
     known = free_known(heard, before, sess)
     for o in res["order"]:
         d = free_dish(o.get("dish"))
@@ -1577,13 +1578,19 @@ async def free_step(heard, reply, state, before, sess, model_key):
             notes.append(f"правила не заказали {d.name}: {r.intent}")
     say = trim_spoken(" ".join(res["say"].replace("«", "").replace("»", "").split()))
     if say:
-        why = check_chat(heard, reply.text, cards, say, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
+        # «а дорадо большая?» — гость спрашивает про размер: вес назвать можно
+        q_size = heard + (" вес" if has_word(toks, "больш", "маленьк", "размер", "наем", "наед", "хватит") else "")
+        why = check_chat(q_size, reply.text, cards, say, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
         low = say.lower().replace("ё", "е")
         if not why and any(w in low for w in FREE_BANNED):
             why = "обещание, которого Катя не выполнит"
         # «в Калифорнии нет орехов» — про аллергены говорят только правила
         if not why and any(a.lower()[:4] in low for a in (state2.get("allergens") or []) + (state.get("allergens") or [])):
             why = "про аллерген гостя"
+        if why == "про аллерген гостя" and allergy.intent != "allergy":
+            notes.append(f"отклонено ({why}): {say}")
+            say, why = "Про аллергены точно подскажет официант, на слово программы тут лучше не полагаться. Позвать его?", ""
+            state2["pending"] = "suggest_waiter"
         if why:
             notes.append(f"отклонено ({why}): {say}")
             say = ""
