@@ -14,3 +14,5 @@ unheard/
 __pycache__/
 *.pyc
 venv/
+cabinet_data/
+cabinet.db*

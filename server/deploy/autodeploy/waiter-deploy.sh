@@ -7,6 +7,9 @@
 #   3. Сохраняет копию текущей версии, ставит новую, перезапускает waiter.
 #   4. Если сервер не поднялся за 30 секунд, возвращает прежнюю версию.
 #      Прошивка для плат firmware/firmware.bin (если есть в репозитории) кладётся в /opt/waiter/firmware/.
+#      Если файлы Кати (и прошивка) не менялись, Катя не перезапускается: разговоры за столами не обрываются.
+#   0. До всего этого — кабинет ресторанов (папка cabinet/, служба waiter-cabinet), если он установлен
+#      (cabinet/deploy/install.sh): своя проверка check_cabinet.py, своя копия, перезапуск только кабинета, откат.
 #   5. Пишет итог в /var/lib/waiter-deploy/public/deploy-status.txt (виден по https, без секретов).
 #
 # Ручной запуск:  sudo /usr/local/sbin/waiter-deploy        (обновить, если есть новое)
@@ -23,6 +26,7 @@ KEY=/root/.ssh/waiter_deploy_key
 KNOWN=$STATE/known_hosts
 FILES="server.py menu_logic.py llm.py feedback.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html"
 FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
+CAB_NOTE=""                   # итог обновления кабинета ресторанов (строка «cabinet:» в deploy-status.txt)
 
 [ -f "$CONF" ] || { echo "Нет $CONF. Сначала: sudo bash deploy/autodeploy/install.sh"; exit 1; }
 # shellcheck disable=SC1090
@@ -41,6 +45,7 @@ status() {   # status ИТОГ КОММИТ "пояснение" [файл с п
     echo "commit: $2"
     echo "time:   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "note:   $3"
+    [ -n "$CAB_NOTE" ] && echo "cabinet: $CAB_NOTE"
     if [ -n "${4:-}" ] && [ -f "$4" ]; then
       echo "----"
       # на всякий случай вырезаем всё похожее на пароли из адресов
@@ -72,6 +77,83 @@ SHORT="${NEW:0:7}"
 MSG="$(git -C "$REPO" log -1 --format=%s "$NEW" | head -c 200)"
 
 # ---------------------------------------------------------------- проверка до установки
+# ---------------------------------------------------------------- кабинет ресторанов
+CAB_APP=$APP/cabinet
+CAB_FILES="cabinet.py store.py menu_check.py check_cabinet.py cabinet.html menu_template.xlsx"
+cabinet_changed() {
+  local f
+  for f in $CAB_FILES; do cmp -s "$REPO/cabinet/$f" "$CAB_APP/$f" || return 0; done
+  return 1
+}
+cabinet_healthy() {
+  local i
+  for i in $(seq 1 10); do
+    sleep 1
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:8770/cabinet/health)" = "200" ] && return 0
+  done
+  return 1
+}
+deploy_cabinet() {
+  [ -f /etc/systemd/system/waiter-cabinet.service ] && [ -d "$REPO/cabinet" ] || return 0
+  cabinet_changed || return 0
+  local chk bk f
+  chk=$(mktemp -d)
+  cp -a "$REPO/cabinet"/. "$chk"/
+  # проверяем с той версией menu_logic, которая сейчас работает на сервере
+  if ! ( cd "$chk" && "$APP/venv/bin/python" -m py_compile ./*.py && \
+         WAITER_SERVER_DIR="$APP" timeout 120 "$APP/venv/bin/python" check_cabinet.py ) >"$STATE/cabinet-check.log" 2>&1; then
+    rm -rf "$chk"
+    CAB_NOTE="CHECK_FAILED $SHORT: новая версия кабинета не прошла проверку, работает прежняя"
+    logger -t waiter-deploy "cabinet $CAB_NOTE"
+    return 0
+  fi
+  rm -rf "$chk"
+  bk="$BACKUPS/cabinet-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$bk"
+  for f in $CAB_FILES; do [ -f "$CAB_APP/$f" ] && cp -a "$CAB_APP/$f" "$bk/"; done
+  ls -1dt "$BACKUPS"/cabinet-*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+  install -d -m 755 "$CAB_APP"
+  for f in $CAB_FILES; do install -m 644 "$REPO/cabinet/$f" "$CAB_APP/$f"; done
+  systemctl restart waiter-cabinet
+  if cabinet_healthy; then
+    CAB_NOTE="OK $SHORT"
+  else
+    for f in $CAB_FILES; do [ -f "$bk/$f" ] && install -m 644 "$bk/$f" "$CAB_APP/$f"; done
+    systemctl restart waiter-cabinet
+    CAB_NOTE="ROLLED_BACK $SHORT: новая версия кабинета не запустилась, вернул прежнюю"
+  fi
+  logger -t waiter-deploy "cabinet $CAB_NOTE"
+}
+deploy_cabinet
+
+# ---------------------------------------------------------------- изменилось ли что-то у Кати
+server_changed() {
+  local f
+  for f in $FILES requirements.txt; do
+    if [ -f "$SRC/$f" ] || [ -f "$APP/$f" ]; then cmp -s "$SRC/$f" "$APP/$f" || return 0; fi
+  done
+  for f in "$SRC"/*.xlsx; do [ -f "$f" ] && { cmp -s "$f" "$APP/$(basename "$f")" || return 0; }; done
+  if [ -f "$REPO/firmware/firmware.bin" ]; then cmp -s "$REPO/firmware/firmware.bin" "$APP/firmware/firmware.bin" || return 0; fi
+  return 1
+}
+
+self_update() {
+  # сам этот скрипт тоже обновляется из репозитория (только после удачной установки и если он без ошибок)
+  NEWSELF="$REPO/server/deploy/autodeploy/waiter-deploy.sh"
+  if [ -f "$NEWSELF" ] && ! cmp -s "$NEWSELF" /usr/local/sbin/waiter-deploy && bash -n "$NEWSELF"; then
+    install -m 755 "$NEWSELF" /usr/local/sbin/waiter-deploy.new && mv -f /usr/local/sbin/waiter-deploy.new /usr/local/sbin/waiter-deploy
+    logger -t waiter-deploy "скрипт автообновления обновлён из репозитория"
+  fi
+}
+
+if [ "$FORCE" = 0 ] && ! server_changed; then
+  echo "$NEW" > "$STATE/deployed"
+  rm -f "$STATE/rejected"
+  self_update
+  status OK "$SHORT" "Катя не менялась, перезапуска не было ($MSG)"
+  exit 0
+fi
+
 CHECK=$(mktemp -d)
 trap 'rm -rf "$CHECK"' EXIT
 cp -a "$SRC"/. "$CHECK"/
@@ -131,12 +213,7 @@ systemctl restart waiter
 if healthy; then
   echo "$NEW" > "$STATE/deployed"
   rm -f "$STATE/rejected"
-  # сам этот скрипт тоже обновляется из репозитория (только после удачной установки и если он без ошибок)
-  NEWSELF="$REPO/server/deploy/autodeploy/waiter-deploy.sh"
-  if [ -f "$NEWSELF" ] && ! cmp -s "$NEWSELF" /usr/local/sbin/waiter-deploy && bash -n "$NEWSELF"; then
-    install -m 755 "$NEWSELF" /usr/local/sbin/waiter-deploy.new && mv -f /usr/local/sbin/waiter-deploy.new /usr/local/sbin/waiter-deploy
-    logger -t waiter-deploy "скрипт автообновления обновлён из репозитория"
-  fi
+  self_update
   status OK "$SHORT" "$MSG"
   exit 0
 fi

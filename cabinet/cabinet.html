@@ -1,0 +1,467 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>Кабинет ресторана</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
+    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e; --new: #fff4e0; --good: #1f6f5c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
+      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d; --new: #2e2819; --good: #3fae94;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+           border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  header b { font-size: 17px; }
+  header .who { color: var(--muted); font-size: 14px; display: flex; gap: 10px; align-items: center; }
+  main { padding: 16px; max-width: 760px; margin: 0 auto; display: grid; gap: 16px; }
+  h1 { font-size: 22px; margin: 0; }
+  h2 { font-size: 15px; margin: 0 0 8px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 10px; }
+  button, .btn { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
+           color: var(--text); padding: 9px 14px; cursor: pointer; text-decoration: none; display: inline-block; }
+  button.primary, .btn.primary { background: var(--accent); color: var(--accent-text); border: 0; font-weight: 600; }
+  button.small { padding: 6px 10px; font-size: 14px; }
+  button.danger { color: var(--bad); }
+  button:disabled { opacity: .5; cursor: default; }
+  label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
+  input, select, textarea { font: inherit; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line);
+                            background: var(--bg); color: var(--text); width: 100%; }
+  textarea { min-height: 70px; resize: vertical; }
+  .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .row > label { flex: 1 1 160px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .bad { color: var(--bad); }
+  .good { color: var(--good); }
+  .warn { color: var(--warn); }
+  .tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+  .tabs button { white-space: nowrap; }
+  .tabs button.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .list { display: grid; gap: 8px; }
+  .item { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;
+          border-top: 1px solid var(--line); padding-top: 8px; }
+  .item:first-child { border-top: 0; padding-top: 0; }
+  .item .grow { flex: 1 1 200px; min-width: 0; }
+  .grid-tables { display: grid; grid-template-columns: repeat(auto-fill, minmax(110px, 1fr)); gap: 10px; }
+  .tbl { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px; display: grid; gap: 6px;
+         text-align: center; cursor: pointer; }
+  .tbl b { font-size: 22px; }
+  .secret { font: 600 18px/1.3 ui-monospace, Menlo, Consolas, monospace; background: var(--new); padding: 10px;
+            border-radius: 8px; word-break: break-all; user-select: all; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+  .stat { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; text-align: center; }
+  .stat b { display: block; font-size: 26px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; font-size: 14px; cursor: pointer; user-select: none; }
+  .chip.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  ul.report { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+  .qa { border-left: 3px solid var(--accent); padding-left: 10px; }
+  dialog { border: 1px solid var(--line); border-radius: 14px; background: var(--card); color: var(--text);
+           width: min(520px, calc(100vw - 32px)); padding: 16px; }
+  dialog::backdrop { background: rgba(0,0,0,.4); }
+  dialog form { display: grid; gap: 10px; }
+  #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
+           border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
+  #pane { display: grid; gap: 16px; }
+  .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
+  @media (max-width: 480px) { .stats { grid-template-columns: 1fr 1fr 1fr; } .stat b { font-size: 20px; } }
+</style>
+</head>
+<body>
+<header>
+  <b>ИИ-официант · кабинет</b>
+  <span class="who" id="who"></span>
+</header>
+<main id="app"><p class="muted">Загрузка…</p></main>
+<dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
+<div id="toast"></div>
+<script>
+"use strict";
+const API = "/cabinet/api/";
+const ROLE = { owner: "владелец", admin: "администратор", super: "администратор сервиса" };
+const app = document.getElementById("app");
+let me = null, cur = null, tab = "overview", tablesCache = [];
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function toast(msg, ms) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = "none", ms || 3500);
+}
+async function api(method, path, body, raw) {
+  const opt = { method, headers: {}, credentials: "same-origin" };
+  if (method !== "GET") opt.headers["X-Cabinet"] = "1";
+  if (raw) { opt.body = raw.data; opt.headers["Content-Type"] = "application/octet-stream";
+             opt.headers["X-File-Name"] = unescape(encodeURIComponent(raw.name)); }
+  else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(API + path, opt);
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    if (r.status === 401 && !path.startsWith("login") && !path.startsWith("invite")) { me = null; showLogin(); }
+    throw new Error(data.error || ("Ошибка " + r.status));
+  }
+  return data;
+}
+function fail(e) { toast(e.message || String(e), 5000); }
+function copy(text) {
+  (navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject()).then(
+    () => toast("Скопировано"), () => toast("Выделите и скопируйте вручную"));
+}
+function fdata(form) { return Object.fromEntries(new FormData(form).entries()); }
+
+// диалог: html полей, onSubmit(данные формы) -> true, чтобы закрыть
+function dialog(title, html, onSubmit, okText) {
+  const d = document.getElementById("dlg"), f = document.getElementById("dlgForm");
+  f.innerHTML = `<h1 style="font-size:19px">${esc(title)}</h1>${html}
+    <div class="row" style="justify-content:flex-end">
+      <button value="cancel" formnovalidate>${onSubmit ? "Отмена" : "Закрыть"}</button>
+      ${onSubmit ? `<button class="primary" value="ok">${esc(okText || "Сохранить")}</button>` : ""}
+    </div>`;
+  f.onsubmit = async ev => {
+    if (ev.submitter && ev.submitter.value === "cancel") return;
+    ev.preventDefault();
+    if (!onSubmit) return d.close();
+    try { if (await onSubmit(fdata(f), f) !== false) d.close(); } catch (e) { fail(e); }
+  };
+  d.showModal();
+  const first = f.querySelector("input,select,textarea");
+  if (first) first.focus();
+}
+function showSecret(title, value, hint) {
+  dialog(title, `<div class="secret">${esc(value)}</div><p class="muted">${hint}</p>
+    <button type="button" id="cp">Скопировать</button>`);
+  document.getElementById("cp").onclick = () => copy(value);
+}
+
+// ---------------------------------------------------------------- вход и приглашение
+function showLogin() {
+  document.getElementById("who").innerHTML = "";
+  app.innerHTML = `<div class="card narrow"><h1>Вход в кабинет</h1>
+    <form id="lf" class="list">
+      <label>Почта<input name="email" type="email" autocomplete="username" required></label>
+      <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+      <button class="primary">Войти</button>
+    </form>
+    <p class="muted">Кабинет открывается по приглашению. Если вы владелец ресторана и хотите подключиться, напишите нам.</p></div>`;
+  document.getElementById("lf").onsubmit = async ev => {
+    ev.preventDefault();
+    try { await api("POST", "login", fdata(ev.target)); await start(); } catch (e) { fail(e); }
+  };
+}
+async function showInvite(token) {
+  let inv;
+  try { inv = await api("GET", "invite?token=" + encodeURIComponent(token)); }
+  catch (e) { history.replaceState(null, "", location.pathname); app.innerHTML = `<div class="card narrow"><h1>Приглашение</h1><p class="bad">${esc(e.message)}</p><a class="btn" href="./">Вход</a></div>`; return; }
+  const what = inv.role === "super" ? "администратором сервиса"
+             : `${inv.role === "owner" ? "владельцем" : "администратором"} ресторана «${esc(inv.restaurant)}»`;
+  app.innerHTML = `<div class="card narrow"><h1>Приглашение</h1>
+    <p>Вас пригласили стать ${what}.</p><p class="muted">Почта: <b>${esc(inv.email)}</b></p>
+    <form id="af" class="list">
+      ${inv.user_exists
+        ? `<p class="muted">Эта почта уже зарегистрирована. Введите пароль от кабинета.</p>
+           <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>`
+        : `<label>Ваше имя<input name="name" autocomplete="name" required maxlength="100"></label>
+           <label>Придумайте пароль (не меньше 8 символов)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>`}
+      <button class="primary">Принять приглашение</button>
+    </form></div>`;
+  document.getElementById("af").onsubmit = async ev => {
+    ev.preventDefault();
+    try {
+      const res = await api("POST", "invite/accept", { token, ...fdata(ev.target) });
+      history.replaceState(null, "", location.pathname);
+      await start(res.restaurant_id);
+    } catch (e) { fail(e); }
+  };
+}
+
+// ---------------------------------------------------------------- список ресторанов
+async function start(openId) {
+  try { me = await api("GET", "me"); } catch (e) { return showLogin(); }
+  document.getElementById("who").innerHTML = `${esc(me.user.name || me.user.email)} <button class="small" id="out">Выйти</button>`;
+  document.getElementById("out").onclick = async () => { await api("POST", "logout").catch(() => {}); me = null; showLogin(); };
+  const saved = Number(localGet("rid"));
+  const target = openId || (me.restaurants.length === 1 && !me.user.is_super ? me.restaurants[0].id : null)
+               || (me.restaurants.some(r => r.id === saved) ? saved : null);
+  if (target) return openRestaurant(target);
+  showHome();
+}
+function localGet(k) { try { return localStorage.getItem("cab_" + k); } catch (e) { return null; } }
+function localSet(k, v) { try { localStorage.setItem("cab_" + k, v); } catch (e) {} }
+
+function showHome() {
+  cur = null; localSet("rid", "");
+  const rs = me.restaurants;
+  app.innerHTML = `<h1>Рестораны</h1>
+    <div class="card"><div class="list">${rs.length ? rs.map(r => `
+      <div class="item"><div class="grow"><b>${esc(r.name)}</b><div class="muted">${esc(ROLE[r.role] || r.role)}${r.address ? " · " + esc(r.address) : ""}</div></div>
+      <button data-open="${r.id}">Открыть</button></div>`).join("")
+      : `<p class="muted">Пока нет ни одного ресторана.</p>`}</div></div>
+    ${me.user.is_super ? `<div class="card"><h2>Новый ресторан</h2>
+      <form id="nr" class="list">
+        <div class="row"><label>Название<input name="name" required maxlength="100"></label>
+        <label>Почта владельца<input name="owner_email" type="email" required></label></div>
+        <button class="primary">Создать и получить приглашение</button>
+        <p class="muted">Ссылку-приглашение отправьте владельцу сами (почтой или в мессенджере). Она действует 7 дней.</p>
+      </form></div>` : ""}`;
+  app.querySelectorAll("[data-open]").forEach(b => b.onclick = () => openRestaurant(Number(b.dataset.open)));
+  const nr = document.getElementById("nr");
+  if (nr) nr.onsubmit = async ev => {
+    ev.preventDefault();
+    try {
+      const res = await api("POST", "restaurants", fdata(ev.target));
+      me = await api("GET", "me");
+      showHome();
+      showSecret("Приглашение владельцу", res.invite_link, "Отправьте эту ссылку владельцу. По ней он задаст пароль и войдёт в кабинет ресторана. Ссылка одноразовая и действует 7 дней.");
+    } catch (e) { fail(e); }
+  };
+}
+
+// ---------------------------------------------------------------- ресторан
+const TABS = [["overview", "Обзор"], ["tables", "Столы"], ["waiters", "Официанты"], ["menu", "Меню"], ["settings", "Настройки"], ["people", "Доступ"]];
+
+async function openRestaurant(rid, toTab) {
+  try { cur = await api("GET", "r/" + rid); } catch (e) { fail(e); return showHome(); }
+  localSet("rid", rid);
+  if (toTab) tab = toTab;
+  const many = me.restaurants.length > 1 || me.user.is_super;
+  app.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center">
+      <h1>${esc(cur.restaurant.name)}</h1>${many ? `<button class="small" id="back">Все рестораны</button>` : ""}</div>
+    <div class="tabs">${TABS.map(([k, n]) => `<button data-tab="${k}" class="${k === tab ? "on" : ""}">${n}</button>`).join("")}</div>
+    <div id="pane"></div>`;
+  if (many) document.getElementById("back").onclick = showHome;
+  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; openRestaurant(rid); });
+  const pane = document.getElementById("pane");
+  try { await ({ overview, tables, waiters, menu, settings, people })[tab](pane, rid); } catch (e) { fail(e); }
+}
+const R = () => "r/" + cur.restaurant.id;
+const reload = () => openRestaurant(cur.restaurant.id);
+
+async function overview(pane) {
+  const c = cur.counts;
+  const steps = [
+    [c.tables > 0, "Добавьте столы", "tables"],
+    [c.waiters > 0, "Добавьте официантов и выдайте им коды входа", "waiters"],
+    [c.dishes > 0, "Загрузите меню и включите его", "menu"],
+  ];
+  pane.innerHTML = `<div class="stats">
+      <div class="stat"><b>${c.tables}</b><span class="muted">столов</span></div>
+      <div class="stat"><b>${c.waiters}</b><span class="muted">официантов</span></div>
+      <div class="stat"><b>${c.dishes}</b><span class="muted">блюд в меню</span></div></div>
+    <div class="card"><h2>С чего начать</h2><div class="list">
+      ${steps.map(([done, text, t]) => `<div class="item"><div class="grow ${done ? "good" : ""}">${done ? "✓" : "○"} ${text}</div>
+        ${done ? "" : `<button class="small" data-go="${t}">Перейти</button>`}</div>`).join("")}</div></div>
+    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Подключение плат на столах и часов официантов к кабинету появится на следующем этапе: ключи и коды, выданные здесь, уже подойдут.</p>`;
+  pane.querySelectorAll("[data-go]").forEach(b => b.onclick = () => { tab = b.dataset.go; reload(); });
+}
+
+// ---------- столы
+async function tables(pane) {
+  const ts = tablesCache = await api("GET", R() + "/tables");
+  pane.innerHTML = `<div class="card"><h2>Количество столов</h2>
+      <form id="tc" class="row"><label>Сколько столов в зале<input name="count" type="number" min="1" max="500" value="${ts.length || ""}" required></label>
+      <button class="primary">Создать столы</button></form>
+      <p class="muted">Создаёт столы с номерами от 1 до указанного, которых ещё нет. Столы с другими номерами (например, «VIP-1») добавьте кнопкой ниже.</p></div>
+    <div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Столы (${ts.length})</h2><button id="add">Добавить стол</button></div>
+    ${ts.length ? `<div class="grid-tables">${ts.map(t => `<div class="tbl" data-id="${t.id}"><b>${esc(t.number)}</b>
+        <span class="muted">${esc(t.zone || "без зоны")}${t.seats ? " · " + t.seats + " мест" : ""}</span>
+        <span class="muted ${t.has_key ? "good" : ""}">${t.has_key ? "плата: ключ …" + esc(t.device_key_hint) : "без платы"}</span></div>`).join("")}</div>`
+      : `<p class="muted">Столов пока нет.</p>`}`;
+  document.getElementById("tc").onsubmit = async ev => {
+    ev.preventDefault();
+    try { const r = await api("POST", R() + "/tables/count", { count: Number(fdata(ev.target).count) });
+          toast(r.added ? "Добавлено столов: " + r.added : "Все эти столы уже есть"); reload(); } catch (e) { fail(e); }
+  };
+  document.getElementById("add").onclick = () => tableDialog(null);
+  pane.querySelectorAll(".tbl").forEach(el => el.onclick = () => tableDialog(ts.find(t => t.id === Number(el.dataset.id))));
+}
+function tableDialog(t) {
+  dialog(t ? "Стол " + t.number : "Новый стол", `
+    <div class="row"><label>Номер<input name="number" required maxlength="10" value="${esc(t ? t.number : "")}"></label>
+    <label>Мест<input name="seats" type="number" min="0" max="100" value="${t ? t.seats : ""}"></label></div>
+    <label>Зона (зал, веранда…)<input name="zone" maxlength="50" value="${esc(t ? t.zone : "")}"></label>
+    ${t ? `<div class="card"><b>Плата на столе</b>
+      <span class="muted">${t.has_key ? "Ключ выдан (заканчивается на …" + esc(t.device_key_hint) + "). Новый ключ отключит старый." : "Ключ ещё не выдан."}</span>
+      <div class="row"><button type="button" id="key">${t.has_key ? "Выдать новый ключ" : "Выдать ключ платы"}</button>
+      <button type="button" class="danger" id="del">Удалить стол</button></div></div>` : ""}`,
+    async d => {
+      const body = { number: d.number, zone: d.zone, seats: Number(d.seats || 0) };
+      if (t) await api("PUT", R() + "/tables/" + t.id, body); else await api("POST", R() + "/tables", body);
+      reload();
+    });
+  if (!t) return;
+  document.getElementById("key").onclick = async () => {
+    if (t.has_key && !confirm("Старый ключ перестанет работать. Плату на этом столе придётся перенастроить. Продолжить?")) return;
+    try { const r = await api("POST", R() + "/tables/" + t.id + "/key");
+          document.getElementById("dlg").close(); await reload();
+          showSecret("Ключ платы для стола " + t.number, r.device_key, "Ключ показывается один раз. Его вписывают в настройки платы на этом столе: по нему сервер узнает ресторан и номер стола."); } catch (e) { fail(e); }
+  };
+  document.getElementById("del").onclick = async () => {
+    if (!confirm("Удалить стол " + t.number + "?")) return;
+    try { await api("DELETE", R() + "/tables/" + t.id); document.getElementById("dlg").close(); reload(); } catch (e) { fail(e); }
+  };
+}
+
+// ---------- официанты
+async function waiters(pane) {
+  const [ws, ts] = await Promise.all([api("GET", R() + "/waiters"), api("GET", R() + "/tables")]);
+  tablesCache = ts;
+  const tname = id => (ts.find(t => t.id === id) || {}).number;
+  pane.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Официанты (${ws.length})</h2><button class="primary" id="add">Добавить официанта</button></div>
+    <div class="card"><div class="list">${ws.length ? ws.map(w => `<div class="item"><div class="grow">
+        <b>${esc(w.name)}</b>${w.active ? "" : ` <span class="warn">не работает</span>`}
+        <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}${w.table_ids.length ? "столы: " + w.table_ids.map(tname).filter(Boolean).map(esc).join(", ") : "все столы"} · код …${esc(w.code_hint)}</div></div>
+        <button class="small" data-id="${w.id}">Изменить</button></div>`).join("")
+      : `<p class="muted">Официантов пока нет. У каждого будет личный код: им официант входит в приложение на телефоне и на часах.</p>`}</div></div>`;
+  document.getElementById("add").onclick = () => waiterDialog(null);
+  pane.querySelectorAll("[data-id]").forEach(b => b.onclick = () => waiterDialog(ws.find(w => w.id === Number(b.dataset.id))));
+}
+function waiterDialog(w) {
+  const sel = new Set(w ? w.table_ids : []);
+  dialog(w ? w.name : "Новый официант", `
+    <div class="row"><label>Имя<input name="name" required maxlength="60" value="${esc(w ? w.name : "")}"></label>
+    <label>Телефон<input name="phone" maxlength="30" type="tel" value="${esc(w ? w.phone : "")}"></label></div>
+    <div><div class="muted" style="margin-bottom:6px">Столы официанта (не выбраны — заявки со всех столов)</div>
+    <div class="chips" id="chips">${tablesCache.map(t => `<span class="chip ${sel.has(t.id) ? "on" : ""}" data-t="${t.id}">${esc(t.number)}</span>`).join("") || `<span class="muted">Сначала добавьте столы.</span>`}</div></div>
+    ${w ? `<label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" name="active" style="width:auto" ${w.active ? "checked" : ""}> Работает (получает заявки)</label>
+      <div class="row"><button type="button" id="code">Новый код входа</button><button type="button" class="danger" id="del">Удалить</button></div>` : ""}`,
+    async d => {
+      const body = { name: d.name, phone: d.phone, table_ids: [...sel], active: w ? !!d.active : true };
+      if (w) { await api("PUT", R() + "/waiters/" + w.id, body); reload(); return; }
+      const r = await api("POST", R() + "/waiters", body);
+      document.getElementById("dlg").close(); await reload();
+      showSecret("Код входа: " + body.name, r.code, "Код показывается один раз. Передайте его официанту: им он войдёт в приложение на телефоне и на часах. Потерянный код можно заменить новым.");
+      return false;
+    });
+  document.getElementById("chips").onclick = ev => {
+    const c = ev.target.closest(".chip"); if (!c) return;
+    const id = Number(c.dataset.t); sel.has(id) ? sel.delete(id) : sel.add(id); c.classList.toggle("on");
+  };
+  if (!w) return;
+  document.getElementById("code").onclick = async () => {
+    if (!confirm("Старый код перестанет работать. Продолжить?")) return;
+    try { const r = await api("POST", R() + "/waiters/" + w.id + "/code"); document.getElementById("dlg").close(); await reload();
+          showSecret("Новый код: " + w.name, r.code, "Код показывается один раз. Старый код больше не действует."); } catch (e) { fail(e); }
+  };
+  document.getElementById("del").onclick = async () => {
+    if (!confirm("Удалить официанта " + w.name + "?")) return;
+    try { await api("DELETE", R() + "/waiters/" + w.id); document.getElementById("dlg").close(); reload(); } catch (e) { fail(e); }
+  };
+}
+
+// ---------- меню
+function reportHtml(rep) {
+  let h = rep.ok ? `<p class="good">✓ Меню прочитано: ${rep.dishes} блюд${rep.categories.length ? ", разделы: " + rep.categories.map(esc).join(", ") : ""}.</p>`
+                 : `<p class="bad">В меню есть ошибки, включить его нельзя. Исправьте и загрузите файл снова.</p>`;
+  if (rep.errors.length) h += `<ul class="report bad">${rep.errors.map(e => `<li>${esc(e)}</li>`).join("")}</ul>`;
+  if (rep.warnings.length) h += `<details><summary class="warn">Замечания (${rep.warnings.length})</summary><ul class="report">${rep.warnings.map(e => `<li>${esc(e)}</li>`).join("")}</ul></details>`;
+  if (rep.samples && rep.samples.length) h += `<div class="list"><div class="muted">Так Катя ответит по этому меню:</div>${rep.samples.map(s => `<div class="qa"><b>${esc(s.q)}</b><div>${esc(s.a)}</div></div>`).join("")}</div>`;
+  return h;
+}
+async function menu(pane) {
+  const ms = await api("GET", R() + "/menu");
+  const active = ms.find(m => m.active);
+  const dt = t => new Date(t * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  pane.innerHTML = `<div class="card"><h2>Загрузить меню</h2>
+      <p class="muted">Меню — таблица Excel (.xlsx). Скачайте шаблон, впишите свои блюда в лист «Меню», не меняя названия колонок, и загрузите. Перед включением кабинет проверит файл и покажет, как Катя будет отвечать.</p>
+      <div class="row"><a class="btn" href="${API}menu-template">Скачать шаблон</a>
+      <label class="btn primary" style="display:inline-block;color:var(--accent-text)">Выбрать файл .xlsx<input type="file" id="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" hidden></label></div>
+      <div id="rep"></div></div>
+    <div class="card"><h2>Сейчас включено</h2>${active ? `<div><b>${esc(active.original_name || "меню")}</b> · ${active.dishes} блюд · ${dt(active.uploaded)}</div>
+      <form id="ask" class="row"><label>Спросить Катю по меню<input name="question" placeholder="Например: что у вас без лактозы?" required maxlength="300"></label><button>Спросить</button></form><div id="ans"></div>`
+      : `<p class="muted">Меню ещё не включено.</p>`}</div>
+    ${ms.length ? `<div class="card"><h2>Загруженные файлы</h2><div class="list">${ms.map(m => `<div class="item"><div class="grow">
+        <b>${esc(m.original_name || "меню")}</b> ${m.active ? `<span class="good">включено</span>` : m.ok ? "" : `<span class="bad">ошибки</span>`}
+        <div class="muted">${dt(m.uploaded)} · ${m.dishes} блюд${m.by_name ? " · " + esc(m.by_name) : ""}</div></div>
+        <div class="row"><button class="small" data-rep="${m.id}">Проверка</button>
+        ${m.ok && !m.active ? `<button class="small primary" data-act="${m.id}">Включить</button>` : ""}
+        <a class="btn small" style="padding:6px 10px;font-size:14px" href="${API}${R()}/menu/${m.id}/file">Скачать</a></div></div>`).join("")}</div></div>` : ""}`;
+  document.getElementById("file").onchange = async ev => {
+    const f = ev.target.files[0]; if (!f) return;
+    const rep = document.getElementById("rep");
+    rep.innerHTML = `<p class="muted">Проверяю «${esc(f.name)}»…</p>`;
+    try {
+      const r = await api("POST", R() + "/menu", undefined, { data: f, name: f.name });
+      await reload();
+      dialog("Проверка меню", reportHtml(r.report), r.report.ok ? async () => {
+        await api("POST", R() + "/menu/" + r.id + "/activate"); toast("Меню включено"); reload();
+      } : null, "Включить это меню");
+    } catch (e) { rep.innerHTML = ""; fail(e); }
+  };
+  pane.querySelectorAll("[data-rep]").forEach(b => b.onclick = () => dialog("Проверка меню", reportHtml(ms.find(m => m.id === Number(b.dataset.rep)).report)));
+  pane.querySelectorAll("[data-act]").forEach(b => b.onclick = async () => {
+    try { await api("POST", R() + "/menu/" + b.dataset.act + "/activate"); toast("Меню включено"); reload(); } catch (e) { fail(e); }
+  });
+  const ask = document.getElementById("ask");
+  if (ask) ask.onsubmit = async ev => {
+    ev.preventDefault();
+    try { const r = await api("POST", R() + "/menu/" + active.id + "/ask", fdata(ev.target));
+          document.getElementById("ans").innerHTML = `<div class="qa"><b>${esc(r.q)}</b><div>${esc(r.a)}</div></div>`; } catch (e) { fail(e); }
+  };
+}
+
+// ---------- настройки
+async function settings(pane) {
+  const r = cur.restaurant;
+  pane.innerHTML = `<div class="card"><form id="sf" class="list">
+    <label>Название ресторана<input name="name" required maxlength="100" value="${esc(r.name)}"></label>
+    <label>Адрес<input name="address" maxlength="200" value="${esc(r.address)}"></label>
+    <label>Часы работы<input name="hours" maxlength="200" placeholder="Например: ежедневно 12:00–23:00" value="${esc(r.hours)}"></label>
+    <div class="row"><label>Имя помощника<input name="assistant" maxlength="40" value="${esc(r.assistant)}"></label>
+    <label>Голос<select name="voice">${me.voices.map(v => `<option ${v === r.voice ? "selected" : ""}>${v}</option>`).join("")}</select></label></div>
+    <label>Приветствие гостям<textarea name="greeting" maxlength="300" placeholder="Например: Здравствуйте! Я Катя, помогу с меню.">${esc(r.greeting)}</textarea></label>
+    <button class="primary">Сохранить</button>
+    <p class="muted">Катя начнёт брать эти настройки из кабинета на следующем этапе. Сейчас они только сохраняются.</p></form></div>`;
+  document.getElementById("sf").onsubmit = async ev => {
+    ev.preventDefault();
+    try { await api("PUT", R(), fdata(ev.target)); me = await api("GET", "me"); toast("Сохранено"); reload(); } catch (e) { fail(e); }
+  };
+}
+
+// ---------- доступ
+async function people(pane) {
+  const owner = ["owner", "super"].includes(cur.restaurant.role);
+  pane.innerHTML = `<div class="card"><h2>Кто управляет рестораном</h2><div class="list">
+      ${cur.members.map(m => `<div class="item"><div class="grow"><b>${esc(m.name || m.email)}</b><div class="muted">${esc(m.email)} · ${esc(ROLE[m.role])}</div></div>
+        ${owner && m.id !== me.user.id || m.id === me.user.id && m.role !== "owner" ? `<button class="small danger" data-rm="${m.id}">${m.id === me.user.id ? "Выйти из ресторана" : "Убрать"}</button>` : ""}</div>`).join("") || `<p class="muted">Пока никого.</p>`}
+    </div></div>
+    ${owner ? `<div class="card"><h2>Пригласить</h2>
+      <form id="inv" class="row"><label>Почта<input name="email" type="email" required></label>
+      <label>Роль<select name="role"><option value="admin">администратор</option><option value="owner">владелец</option></select></label>
+      <button class="primary">Получить ссылку</button></form>
+      <p class="muted">Администратор настраивает столы, официантов и меню. Владелец ещё и приглашает людей.</p>
+      ${cur.invites.length ? `<div class="list">${cur.invites.map(i => `<div class="item"><div class="grow">${esc(i.email)} <span class="muted">· ${esc(ROLE[i.role])} · ждёт ответа</span></div>
+        <button class="small" data-ci="${i.id}">Отменить</button></div>`).join("")}</div>` : ""}</div>` : ""}`;
+  pane.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => {
+    if (!confirm("Убрать доступ к ресторану?")) return;
+    try { await api("DELETE", R() + "/members/" + b.dataset.rm);
+          if (Number(b.dataset.rm) === me.user.id) return start(); reload(); } catch (e) { fail(e); }
+  });
+  pane.querySelectorAll("[data-ci]").forEach(b => b.onclick = async () => {
+    try { await api("DELETE", R() + "/invites/" + b.dataset.ci); reload(); } catch (e) { fail(e); }
+  });
+  const inv = document.getElementById("inv");
+  if (inv) inv.onsubmit = async ev => {
+    ev.preventDefault();
+    try { const r = await api("POST", R() + "/invites", fdata(ev.target)); await reload();
+          showSecret("Ссылка-приглашение", r.invite_link, "Отправьте ссылку этому человеку. Она одноразовая и действует 7 дней."); } catch (e) { fail(e); }
+  };
+}
+
+// ---------------------------------------------------------------- старт
+const m = location.hash.match(/invite=([\w-]+)/);
+if (m) showInvite(m[1]); else start();
+</script>
+</body>
+</html>
