@@ -115,7 +115,7 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")      # панель «Платы
 AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
-WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history"}
+WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe"}
 
 
 def connection_path(ws, path=None):
@@ -741,6 +741,16 @@ class Cabinet:
                       hashlib.sha256(code.encode()).hexdigest())
         return rows[0] if rows else None
 
+    def table_numbers(self, rid):
+        """Все столы ресторана из кабинета (номера), для страницы официанта."""
+        nums = [r["number"] for r in self.q("SELECT number FROM tables WHERE restaurant_id = ?", rid)]
+        return sorted(nums, key=lambda x: (len(x), x))
+
+    def waiter_tables(self, wid):
+        """Номера столов, закреплённых за официантом; пусто — все столы."""
+        return {r["number"] for r in self.q("SELECT t.number FROM waiter_tables wt JOIN tables t ON t.id = wt.table_id "
+                                            "WHERE wt.waiter_id = ?", wid)}
+
     def restaurant(self, rid):
         rows = self.q("SELECT r.*, m.file AS menu_file FROM restaurants r "
                       "LEFT JOIN menus m ON m.restaurant_id = r.id AND m.active = 1 AND m.ok = 1 WHERE r.id = ?", rid)
@@ -830,19 +840,19 @@ def seat_welcome():
 
 
 def identify(path):
-    """Кто подключился: (права, ресторан, стол платы или None, имя официанта).
+    """Кто подключился: (права, ресторан, стол платы или None, имя официанта, id официанта в кабинете).
     Ключ платы из кабинета — плата конкретного стола; код официанта — официант своего ресторана;
     общие пароли (DEVICE_TOKEN, WAITER_TOKEN ...) — как раньше, «старый» ресторан."""
     tok = (parse_qs(urlparse(path).query).get("token") or [""])[0].strip()
     if tok and len(tok) <= 100:
         d = cabinet.device(tok)
         if d:
-            return "device", d["restaurant_id"], d["number"], ""
+            return "device", d["restaurant_id"], d["number"], "", None
         w = cabinet.waiter(tok)
         if w:
-            return "waiter", w["restaurant_id"], None, w["name"]
+            return "waiter", w["restaurant_id"], None, w["name"], w["id"]
     rights = token_rights(path)
-    return rights, (cabinet.legacy_rid() if rights else None), None, ""
+    return rights, (cabinet.legacy_rid() if rights else None), None, "", None
 
 
 def table_key(rid, number):
@@ -913,6 +923,173 @@ async def new_request(table, kind, text, guest=""):
            "time": time.strftime("%H:%M:%S")}
     open_requests.append(req)
     await broadcast_waiters(dict(req, type="request"), key_rid(table))
+    if webpush:
+        asyncio.create_task(webpush.notify_request(req))
+
+
+# --------------------------------------------------------------------------
+# Push-уведомления официантам (приложение официанта на телефоне, Web Push)
+# --------------------------------------------------------------------------
+# Телефон официанта подписывается на странице /waiter (кнопка «Включить уведомления»); заявка приходит
+# уведомлением, даже когда приложение закрыто и телефон заблокирован, а с телефона — на связанные часы.
+# Шифрование (RFC 8291, aes128gcm) и подпись VAPID (RFC 8292) — библиотекой cryptography, она уже стоит
+# (её ставит yandexcloud). Ключ VAPID создаётся на сервере сам (vapid.json рядом с памятью столов) и наружу не уходит.
+PUSH_FILE = os.path.join(DATA_DIR, "push_subs.json")
+VAPID_FILE = os.path.join(DATA_DIR, "vapid.json")
+PUSH_MAX = 1000
+PUSH_KIND = {"call_waiter": "Вызов официанта", "bill": "Счёт", "order": "Заказ", "cancel": "Отмена заказа",
+             "service": "Просьба", "review": "Отзыв гостя"}
+
+
+def b64u(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64u_dec(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+class WebPush:
+    def __init__(self, keyfile, subsfile):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec, self.ser = ec, serialization
+        self.subsfile = subsfile
+        try:
+            with open(keyfile, encoding="utf-8") as f:
+                self.key = serialization.load_pem_private_key(json.load(f)["private_pem"].encode(), None)
+        except (OSError, ValueError, KeyError):
+            self.key = ec.generate_private_key(ec.SECP256R1())
+            pem = self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()).decode()
+            fd = os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"private_pem": pem}, f)
+            log("Push: создан ключ VAPID", keyfile)
+        self.public = b64u(self.key.public_key().public_bytes(serialization.Encoding.X962,
+                                                              serialization.PublicFormat.UncompressedPoint))
+        try:
+            with open(subsfile, encoding="utf-8") as f:
+                self.subs = json.load(f)
+        except (OSError, ValueError):
+            self.subs = {}
+        self.subject = os.environ.get("PUSH_SUBJECT") or PUBLIC_URL or "mailto:waiter@example.com"
+
+    def save(self):
+        try:
+            with open(self.subsfile + ".tmp", "w", encoding="utf-8") as f:
+                json.dump(self.subs, f, ensure_ascii=False, indent=1)
+            os.replace(self.subsfile + ".tmp", self.subsfile)
+        except OSError as err:
+            log("Push: не удалось сохранить подписки:", err)
+
+    def subscribe(self, sub, rid, waiter_id, name):
+        if not isinstance(sub, dict):
+            return False
+        ep, keys = str(sub.get("endpoint") or ""), sub.get("keys") or {}
+        if not (ep.startswith("https://") and len(ep) < 1000 and isinstance(keys, dict)):
+            return False
+        p256dh, auth = str(keys.get("p256dh") or ""), str(keys.get("auth") or "")
+        try:
+            if len(b64u_dec(auth)) != 16:
+                return False
+            self.ec.EllipticCurvePublicKey.from_encoded_point(self.ec.SECP256R1(), b64u_dec(p256dh))
+        except ValueError:
+            return False
+        if ep not in self.subs and len(self.subs) >= PUSH_MAX:
+            return False
+        new = {"p256dh": p256dh, "auth": auth, "rid": rid, "waiter_id": waiter_id, "name": name,
+               "added": self.subs.get(ep, {}).get("added") or time.strftime("%Y-%m-%d %H:%M:%S")}
+        if self.subs.get(ep) != new:
+            self.subs[ep] = new
+            self.save()
+            log(f"Push: подписка официанта {name or '(общий пароль)'}, ресторан {rid}")
+        return True
+
+    def unsubscribe(self, endpoint):
+        if self.subs.pop(str(endpoint), None) is not None:
+            self.save()
+
+    def encrypt(self, sub, payload):
+        """RFC 8291: тело запроса aes128gcm для подписки браузера."""
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        ec, ser = self.ec, self.ser
+        ua_public = b64u_dec(sub["p256dh"])
+        auth = b64u_dec(sub["auth"])
+        local = ec.generate_private_key(ec.SECP256R1())
+        as_public = local.public_key().public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)
+        shared = local.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_public))
+
+        def hkdf(salt, ikm, info, n):
+            return HKDF(algorithm=hashes.SHA256(), length=n, salt=salt, info=info).derive(ikm)
+        ikm = hkdf(auth, shared, b"WebPush: info\x00" + ua_public + as_public, 32)
+        salt = os.urandom(16)
+        cek = hkdf(salt, ikm, b"Content-Encoding: aes128gcm\x00", 16)
+        nonce = hkdf(salt, ikm, b"Content-Encoding: nonce\x00", 12)
+        body = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
+        return salt + (4096).to_bytes(4, "big") + bytes([len(as_public)]) + as_public + body
+
+    def vapid(self, endpoint):
+        """RFC 8292: заголовок Authorization (подпись сервера) для службы push."""
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        u = urlparse(endpoint)
+        head = b64u(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode())
+        claims = b64u(json.dumps({"aud": f"{u.scheme}://{u.netloc}", "exp": int(time.time()) + 12 * 3600,
+                                  "sub": self.subject}, separators=(",", ":")).encode())
+        r, s_ = decode_dss_signature(self.key.sign(f"{head}.{claims}".encode(), self.ec.ECDSA(hashes.SHA256())))
+        jwt = f"{head}.{claims}.{b64u(r.to_bytes(32, 'big') + s_.to_bytes(32, 'big'))}"
+        return f"vapid t={jwt}, k={self.public}"
+
+    def send_one(self, endpoint, sub, payload):
+        """Возвращает код ответа службы push (201 — принято), 0 — нет связи."""
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(endpoint, data=self.encrypt(sub, payload), method="POST", headers={
+            "Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream",
+            "TTL": "600", "Urgency": "high", "Authorization": self.vapid(endpoint)})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status
+        except urllib.error.HTTPError as err:
+            return err.code
+        except (OSError, ValueError):
+            return 0
+
+    def targets(self, rid, number):
+        """Подписки ресторана; если за столом закреплены официанты — только им (никто из них не подписан — всем)."""
+        mine = {ep: s for ep, s in self.subs.items() if s.get("rid") == rid}
+        chosen = {}
+        for ep, s in mine.items():
+            tables = cabinet.waiter_tables(s["waiter_id"]) if s.get("waiter_id") else set()
+            if not tables or number in tables:
+                chosen[ep] = s
+        return chosen or mine
+
+    async def notify_request(self, req):
+        number = key_number(req["table"])
+        subs = self.targets(key_rid(req["table"]), number)
+        if not subs:
+            return
+        payload = json.dumps({"title": f"Стол {number} · {PUSH_KIND.get(req['kind'], req['kind'])}",
+                              "body": re.sub(r"^заказ:\s*", "", req.get("text") or ""),
+                              "tag": f"req-{req['id']}", "id": req["id"], "url": "/waiter"},
+                             ensure_ascii=False).encode()
+        results = await asyncio.gather(*[asyncio.to_thread(self.send_one, ep, s, payload) for ep, s in subs.items()],
+                                       return_exceptions=True)
+        gone = [ep for ep, code in zip(subs, results) if code in (404, 410)]
+        bad = [str(code) for code in results if not (isinstance(code, int) and 200 <= code < 300)]
+        for ep in gone:
+            self.subs.pop(ep, None)
+        if gone:
+            self.save()
+        log(f"Push: заявка {req['id']} (стол {req['table']}) — {len(subs) - len(bad)} из {len(subs)} телефонов"
+            + (f"; ошибки: {', '.join(bad)}" if bad else "") + (f"; удалено устаревших подписок: {len(gone)}" if gone else ""))
+
+
+webpush = None
 
 
 async def send_json(ws, obj):
@@ -1420,7 +1597,7 @@ def devices_api_response(path, headers):
 
 async def handle(ws, path=None):
     peer = getattr(ws, "remote_address", None)
-    rights, rest, fixed_table, who = identify(connection_path(ws, path))
+    rights, rest, fixed_table, who, waiter_id = identify(connection_path(ws, path))
     current_rid.set(rest)        # ресторан этого подключения: его меню, его столы, его официанты
     if rights is None:
         log("Отклонено подключение с неверным паролем", peer)
@@ -1661,7 +1838,9 @@ async def handle(ws, path=None):
                     waiters.add(ws)
                     waiter_rid[ws] = rest
                     await send_json(ws, {"type": "waiter_init", "requests": requests_of(rest),
-                                         "tables": [key_number(k) for k in tables_of(rest)], "name": who})
+                                         "tables": [key_number(k) for k in tables_of(rest)], "name": who,
+                                         "all_tables": cabinet.table_numbers(rest) if rest is not None else [],
+                                         "vapid": webpush.public if webpush else ""})
                     log("Подключилось приложение официанта" + (f": {who}" if who else ""))
                 else:
                     table = my_table(msg.get("table")) if "table" in msg or fixed_table is not None else table
@@ -1757,6 +1936,15 @@ async def handle(ws, path=None):
                     log(f"Заявку {rid} (стол {r['table']}) принял: {by}")
                 await broadcast_waiters({"type": "request_taken", "id": rid, "by": by}, rest)
 
+            elif kind == "push_subscribe":
+                # телефон официанта включил уведомления (страница /waiter)
+                ok = bool(webpush) and webpush.subscribe(msg.get("sub"), rest, waiter_id, who)
+                await send_json(ws, {"type": "push_subscribed", "ok": ok})
+
+            elif kind == "push_unsubscribe":
+                if webpush:
+                    webpush.unsubscribe(msg.get("endpoint", ""))
+
             elif kind == "history":
                 t_h = my_table(msg["table"]) if "table" in msg else table
                 await send_json(ws, for_waiter({"type": "history", "table": t_h, "items": sessions.get(t_h)["history"]}))
@@ -1785,6 +1973,46 @@ async def handle(ws, path=None):
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+
+# приложение официанта как PWA: значок на экране, работа без браузерной рамки, push-уведомления
+# (всё здесь же, в server.py: автообновление ставит только известные ему файлы)
+WAITER_MANIFEST = json.dumps({
+    "name": "Официант: заявки гостей", "short_name": "Официант", "id": "/waiter", "start_url": "/waiter",
+    "scope": "/waiter", "display": "standalone", "background_color": "#f6f5f1", "theme_color": "#1f6f5c",
+    "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+              {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}],
+}, ensure_ascii=False).encode()
+WAITER_SW = r'''"use strict";
+// Служба приложения официанта: показывает заявки уведомлениями, когда страница закрыта.
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener("push", (e) => {
+  let d = {};
+  try { d = e.data.json(); } catch (err) { d = { title: "Новая заявка", body: e.data ? e.data.text() : "" }; }
+  e.waitUntil(self.registration.showNotification(d.title || "Новая заявка", {
+    body: d.body || "", tag: d.tag || undefined, renotify: true, requireInteraction: true,
+    vibrate: [300, 100, 300, 100, 300], icon: "/icon-192.png", badge: "/icon-192.png",
+    data: { url: d.url || "/waiter", id: d.id }
+  }));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  const url = (e.notification.data && e.notification.data.url) || "/waiter";
+  e.waitUntil(self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((list) => {
+    for (const c of list) { if (c.url.indexOf("/waiter") >= 0 && "focus" in c) return c.focus(); }
+    return self.clients.openWindow(url);
+  }));
+});
+'''.encode()
+ICON_192 = base64.b64decode(
+    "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")
+ICON_512 = base64.b64decode(
+    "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")
+STATIC = {"/waiter.webmanifest": ("application/manifest+json", WAITER_MANIFEST),
+          "/waiter-sw.js": ("application/javascript; charset=utf-8", WAITER_SW),
+          "/icon-192.png": ("image/png", ICON_192), "/icon-512.png": ("image/png", ICON_512),
+          "/apple-touch-icon.png": ("image/png", ICON_192)}
+
 PAGES = {"/": "phone_test.html", "/index.html": "phone_test.html", "/phone_test.html": "phone_test.html",
          "/waiter": "waiter.html", "/waiter.html": "waiter.html"}
 
@@ -2136,7 +2364,11 @@ def process_request(*args):
     if headers.get("Upgrade", "").lower() == "websocket":
         return None
     extra = {}
-    if path.split("?")[0] == "/firmware/firmware.bin":
+    if path.split("?")[0] in STATIC:
+        ctype, body = STATIC[path.split("?")[0]]
+        status = HTTPStatus.OK
+        extra = {"Cache-Control": "no-cache"}
+    elif path.split("?")[0] == "/firmware/firmware.bin":
         status, ctype, body, extra = firmware_response(path)
     elif path.split("?")[0] in ("/devices", "/devices/"):
         status, ctype, body = HTTPStatus.OK, "text/html; charset=utf-8", DEVICES_PAGE.encode()
@@ -2221,6 +2453,12 @@ async def main():
     else:
         log(f"Кабинета ресторанов нет ({CABINET_DB}): один ресторан, как раньше")
 
+    global webpush
+    try:
+        webpush = WebPush(VAPID_FILE, PUSH_FILE)
+        log(f"Push-уведомления официантам: вкл, подписок {len(webpush.subs)}")
+    except Exception as err:      # нет библиотеки cryptography и т.п.: всё остальное работает
+        log("Push-уведомления выключены:", err)
     try:
         yandex = Yandex()
     except ImportError as err:

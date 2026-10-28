@@ -7,6 +7,7 @@
 Нужны библиотеки сервера (websockets, grpc ...) и папка cabinet рядом с server.
 """
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -106,6 +107,22 @@ async def run(port, keys):
     check(i1 and i1.get("name") == "Офик 1", "официант 1 вошёл по коду из кабинета")
     check(i2 and i2.get("name") == "Офик 2", "официант 2 вошёл по коду из кабинета")
     check(il is not None, "общий пароль официанта работает как раньше")
+    check(i1 and i1.get("all_tables") == ["5"] and i2.get("all_tables") == ["3"], "официант видит столы своего ресторана")
+    check(i1 and len(i1.get("vapid", "")) > 80, "ключ для push-уведомлений приходит официанту")
+    # подписка на push (служба push здесь ненастоящая: отправка не дойдёт, но сервер должен попытаться)
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    point = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    p256 = base64.urlsafe_b64encode(point).rstrip(b"=").decode()
+    auth = base64.urlsafe_b64encode(bytes(16)).rstrip(b"=").decode()
+    await w2.send({"type": "push_subscribe", "sub": {"endpoint": "https://127.0.0.1:9/push", "keys": {"p256dh": p256, "auth": auth}}})
+    ps = await w2.wait("push_subscribed")
+    check(ps and ps["ok"], "официант подписался на push-уведомления")
+    d0 = await connect(port, keys[1]["device"])
+    await d0.send({"type": "push_subscribe", "sub": {}})
+    e = await d0.wait("error")
+    check(e and e.get("where") == "auth", "плата не может подписаться на уведомления официанта")
 
     # плата ресторана 1 по ключу: стол всегда её, даже если прислала другой номер
     d1 = await connect(port, keys[1]["device"])
