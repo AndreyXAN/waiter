@@ -1444,11 +1444,27 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     return r2, via, usage
 
 
-def free_menu_text():
-    """Меню для свободного разговора: вина с сортом и цветом, чтобы модель могла их сравнить."""
+# гость выбирает или спрашивает «что у вас есть»: модели нужно всё меню, иначе хватит карточек
+FREE_BROWSE = ("посовет", "совет", "рекоменд", "что у вас", "что есть", "есть ли", "есть у вас", "у вас есть", "како",
+               "какие", "какая", "что-нибудь", "что нибудь", "что-то", "что то", "нибудь", "популяр", "сытн", "остр",
+               "легк", "лёгк", "необычн", "вегет", "постн", "подешев", "дешев", "подобр", "к нему", "к ней", "вместо",
+               "разниц", "отлича", "похож", "друго", "ещё", "еще", "выбрать", "вин", "игрист", "десерт", "закуск",
+               "салат", "суп", "паст", "пицц", "ролл", "суши", "сет", "гарнир", "соус", "горяч", "рыб", "мяс")
+WINE_WORDS = ("вин", "игрист", "бокал", "бутыл", "красн", "бел", "розов", "сух", "сладк", "брют", "шампан", "просекко")
+
+
+def free_menu_text(heard):
+    """Меню для свободного разговора. Полный список дорого (треть запроса), шлём его, только когда гость выбирает;
+    сорт и цвет вина — только когда речь о вине."""
+    low = heard.lower()
+    full = any(w in low for w in FREE_BROWSE)
+    wine = any(w in low for w in WINE_WORDS)
     groups = {}
     for d in bot.dishes:
-        groups.setdefault(d.category, []).append(f"{d.name} ({d.composition})" if d.category == WINE_CATEGORY else d.name)
+        groups.setdefault(d.category, []).append(f"{d.name} ({d.composition})" if wine and d.category == WINE_CATEGORY
+                                                 else d.name)
+    if not full:
+        return "Разделы: " + "; ".join(groups) + ". Нужные блюда — в карточках."
     return "\n".join(f"{c}: " + "; ".join(n) for c, n in groups.items())
 
 
@@ -1496,6 +1512,17 @@ async def free_step(heard, reply, state, before, sess, model_key):
     toks = tokens(heard)
     if reply.intent in FREE_KEEP:
         return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
+    # простая фраза об одном названном блюде («сколько стоит рибай», «давайте карбонару»): правила точны, модель не нужна
+    low = heard.lower()
+    simple = len(toks) <= 7 and "," not in heard and not any(w in low for w in FREE_BROWSE) and \
+        not has_word(toks, "кстати", "также", "тоже", "потом", "но") and not (set(toks) & {"и", "а", "или"})
+    said = named_dishes(heard)
+    if simple and said and not before.get("pending_order") and (
+            (reply.intent in CHAT_ECO_DISH and named_dish(heard, reply)) or
+            (reply.intent in ("order", "order_clarify") and said <= {it.get("dish_id") for a in reply.actions
+                                                                    for it in a.get("items") or []} |
+             {it["dish_id"] for it in (state.get("pending_order") or {}).get("items", [])})):
+        return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     po = before.get("pending_order")
     po_ids = {it["dish_id"] for it in po["items"]} if po else set()
     other_dish = any(d.id not in po_ids for d, _ in bot.match_dishes(toks)[:1])
@@ -1513,7 +1540,7 @@ async def free_step(heard, reply, state, before, sess, model_key):
     if not brain:
         return None, f"chat_{model_key}_error", {"error": "модель не подключена"}
     brain.last_error = ""
-    res = await brain.free_chat(heard, reply.text, cards, free_menu_text(), ordered, history, persona, model, log)
+    res = await brain.free_chat(heard, reply.text, cards, free_menu_text(heard), ordered, history, persona, model, log)
     if not res:
         err = brain.last_error or "нет ответа"
         chat_usage_add(model_key, {}, err)
