@@ -6,6 +6,9 @@
 - Перед push в `main` обязательно: `cd server && python3 -m py_compile *.py && python3 check_logic.py` (обе части без ошибок).
 - Меню ресторана: `server/menu.xlsx`, делается из `server/menu_source/*.xlsx` скриптом `import_menu.py`.
   `server/tests/menu_test.xlsx` — учебное меню только для проверки логики, на сервер как рабочее не идёт.
+- С этапа 2 Катя берёт меню каждого ресторана из кабинета (включённое меню); `server/menu.xlsx` — запасное,
+  если в кабинете меню не включено. Новое меню «Династии» = загрузить в кабинете, а не только положить в репозиторий.
+  Проверка нескольких ресторанов: `cd server && python3 tests/check_restaurants.py` (нужны websockets и grpc).
 - Итог обновления: https://81-26-176-15.sslip.io/deploy-status.txt (result: OK / CHECK_FAILED / ROLLED_BACK / BROKEN).
   Проверять через 1–2 минуты после push и сообщать Андрею результат.
 - `cabinet/` — кабинет ресторанов (отдельная служба waiter-cabinet). Перед push: `cd cabinet && python3 check_cabinet.py`.

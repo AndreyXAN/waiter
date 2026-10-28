@@ -262,7 +262,7 @@ async function overview(pane) {
     <div class="card"><h2>С чего начать</h2><div class="list">
       ${steps.map(([done, text, t]) => `<div class="item"><div class="grow ${done ? "good" : ""}">${done ? "✓" : "○"} ${text}</div>
         ${done ? "" : `<button class="small" data-go="${t}">Перейти</button>`}</div>`).join("")}</div></div>
-    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Подключение плат на столах и часов официантов к кабинету появится на следующем этапе: ключи и коды, выданные здесь, уже подойдут.</p>`;
+    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Катя отвечает гостям по меню, включённому здесь. Ключ платы вписывается в настройки платы вместо пароля устройства. Личный код официанта — его пароль на странице официанта и в приложении на часах.</p>`;
   pane.querySelectorAll("[data-go]").forEach(b => b.onclick = () => { tab = b.dataset.go; reload(); });
 }
 
@@ -422,7 +422,7 @@ async function settings(pane) {
     <label>Голос<select name="voice">${me.voices.map(v => `<option ${v === r.voice ? "selected" : ""}>${v}</option>`).join("")}</select></label></div>
     <label>Приветствие гостям<textarea name="greeting" maxlength="300" placeholder="Например: Здравствуйте! Я Катя, помогу с меню.">${esc(r.greeting)}</textarea></label>
     <button class="primary">Сохранить</button>
-    <p class="muted">Катя начнёт брать эти настройки из кабинета на следующем этапе. Сейчас они только сохраняются.</p></form></div>`;
+    <p class="muted">Имя помощника и приветствие при посадке гостей Катя берёт отсюда (обновляются за несколько секунд). Голос пока общий для всех ресторанов.</p></form></div>`;
   document.getElementById("sf").onsubmit = async ev => {
     ev.preventDefault();
     try { await api("PUT", R(), fdata(ev.target)); me = await api("GET", "me"); toast("Сохранено"); reload(); } catch (e) { fail(e); }
