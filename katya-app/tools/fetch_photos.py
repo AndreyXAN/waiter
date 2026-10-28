@@ -6,7 +6,7 @@ OUT = sys.argv[1] if len(sys.argv) > 1 else "photo_candidates"
 os.makedirs(OUT, exist_ok=True)
 FREE = re.compile(r"^(cc0|cc[- ]by(-sa)?[- ]?[0-9.]*|public domain|pd.*)$", re.I)
 
-QUERIES = {
+QUERIES_ALL = {
     "tartare": "beef tartare plate", "carpaccio": "beef carpaccio", "tacos_shrimp": "shrimp tacos",
     "cucumber_salad": "smashed cucumber salad", "roasted_peppers": "roasted bell peppers dish",
     "caesar": "caesar salad", "caesar_shrimp": "caesar salad shrimp", "beef_salad": "beef salad warm",
@@ -38,6 +38,14 @@ QUERIES = {
     "mors": "cranberry juice drink", "borscht": "borscht", "pelmeni": "pelmeni sour cream",
     "greek_salad": "greek salad", "beet_salad": "beetroot goat cheese salad", "medovik": "medovik honey cake",
     "sorbet": "mango sorbet", "pasta_tomato": "penne tomato basil", "chicken_vegetables": "chicken grilled vegetables",
+}
+
+# второй заход: блюда, для которых в первый раз не нашлось хорошего снимка
+QUERIES = {
+    "tartare": "steak tartare", "orzo_shrimp": "orzo pasta shrimp", "pad_thai": "pad thai",
+    "dorado": "dorade royale grilled fish plate", "pelmeni": "pelmeni", "mors": "mors berry drink",
+    "salmon_salad": "salad with smoked salmon", "sweet_potato_fries": "sweet potato fries plate",
+    "pistachio_dessert": "pistachio cake raspberry", "roasted_peppers": "roasted red peppers",
 }
 
 
