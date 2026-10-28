@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.Katya" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+        <item name="android:statusBarColor">#FFF6EEE6</item>
+        <item name="android:navigationBarColor">#FFF6EEE6</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

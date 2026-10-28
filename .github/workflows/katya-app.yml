@@ -1,0 +1,32 @@
+name: Катя для планшета — сборка APK
+
+on:
+  push:
+    paths:
+      - "katya-app/**"
+      - ".github/workflows/katya-app.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: katya-app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Сборка APK
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk ../katya.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: katya-apk
+          path: katya.apk
