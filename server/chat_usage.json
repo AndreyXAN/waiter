@@ -1,16 +1,16 @@
 {
  "free51": {
   "since": "2026-10-28",
-  "tokens": 28000,
-  "calls": 14,
+  "tokens": 38000,
+  "calls": 19,
   "errors": 0,
   "days": {
    "2026-10-28": {
-    "tokens": 28000,
-    "calls": 14,
+    "tokens": 38000,
+    "calls": 19,
     "errors": 0
    }
   },
-  "last_ok": "2026-10-28 19:13"
+  "last_ok": "2026-10-28 19:16"
  }
 }
