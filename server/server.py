@@ -1329,6 +1329,19 @@ def named_dishes(heard):
     return named
 
 
+def invented_items(heard, r2, before, sess):
+    """Блюда из заказа модели, которых гость не называл и Катя не предлагала в последних ответах."""
+    known = named_dishes(heard) | set(before.get("suggested") or []) | {before.get("last_dish")}
+    said = " ".join(h.get("reply", "") + " " + h.get("guest", "") for h in sess["history"][-6:]).lower()
+    out = []
+    for a in r2.actions or []:
+        for it in a.get("items") or []:
+            d = bot.by_id.get(it.get("dish_id"))
+            if d and d.id not in known and d.name.lower() not in said:
+                out.append(d.name)
+    return out
+
+
 def named_dish(heard, reply):
     """Гость явно назвал блюдо, о котором ответили правила («сколько стоит рамен»), и не спрашивает «почему»."""
     if has_word(tokens(heard), "почему", "зачем", "откуда"):
@@ -1412,6 +1425,10 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     if r2.intent == "call_waiter" and not any(h in heard.lower() for h in WAITER_HINTS):
         return reply, via + "_rejected", usage
     if r2.intent in ("order", "order_clarify") and not has_word(tokens(heard), *REQUEST_VERBS):
+        return reply, via + "_rejected", usage
+    if r2.intent in ("order", "order_clarify") and invented_items(heard, r2, before, sess):
+        # «хочу пиццу и вино» → модель сама выбрала «Сторкс белое»: заказывать за гостя нельзя
+        log(f"   разговор: модель добавила в заказ то, чего гость не называл: {invented_items(heard, r2, before, sess)}")
         return reply, via + "_rejected", usage
     if r2.intent in ("out_of_scope", "unclear", "not_in_menu", "clarify"):
         return reply, via + "_rejected", usage

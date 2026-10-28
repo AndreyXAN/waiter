@@ -194,8 +194,15 @@ SPOKEN = {"картошка": "картофель", "картошки": "кар�
           "уху": "уха", "ухи": "уха", "ухой": "уха"}   # слово короткое, по общему началу не находится
 
 
+# разговорные названия из нескольких слов -> как в меню («пицца четыре сыра» = «Кватро Формаджи», а не «Сыр фри» × 4)
+SPOKEN_PHRASES = ((re.compile(r"\b(?:4|четыре|четырех|четырьмя)\s+сыр[а-я]*"), "кватро формаджи"),
+                  (re.compile(r"\b(?:пять|пяти)\s+(сыр[а-я]*)"), r"5 \1"))
+
+
 def tokens(text):
     text = text.lower().replace("ё", "е")
+    for rx, to in SPOKEN_PHRASES:
+        text = rx.sub(to, text)
     return [SPOKEN.get(t, t) for t in re.findall(r"[a-zа-я0-9]+", text)]
 
 
@@ -279,13 +286,29 @@ COUNT_WORDS = {1: "одно", 2: "два", 3: "три", 4: "четыре", 5: "�
                10: "десять", 11: "одиннадцать", 12: "двенадцать", 13: "тринадцать", 14: "четырнадцать",
                15: "пятнадцать", 16: "шестнадцать", 17: "семнадцать", 18: "восемнадцать", 19: "девятнадцать",
                20: "двадцать"}
-LIST_ORDINAL_STEMS = ("перв", "втор", "трет", "четв", "пят", "шест", "седьм", "восьм")   # «расскажи про третье»
+LIST_ORDINAL_STEMS = ("перв", "втор", "трет", "четв", "пят", "шест", "седьм", "восьм", "девят", "десят",
+                      "одиннадцат", "двенадцат", "тринадцат", "четырнадцат", "пятнадцат", "шестнадцат",
+                      "семнадцат", "восемнадцат", "девятнадцат", "двадцат")   # «расскажи про третье»
+LIST_PICK_FILLER = {"а", "и", "ну", "про", "номер", "номером", "под", "вот", "это", "давай", "давайте", "пожалуйста",
+                    "расскажи", "расскажите", "хочу", "можно", "мне", "блюдо", "позиция", "позицию", "пункт"}
 MORE_LIST_WORDS = {"да", "давай", "давайте", "ага", "угу", "конечно", "хорошо", "ок", "пожалуйста", "а", "и", "еще",
                    "какие", "что", "там", "ну", "можно", "есть", "слушаю", "интересно", "ладно"}
 LIST_CHUNK = 4      # за раз называем 4 блюда, дальше «Назвать остальные?» (5 называем все: «остальное одно» странно)
 TTS_PAUSE = " sil<[350]> "   # разметка Яндекса: пауза 0,35 с сверх обычной паузы на точке
 _TTS_PAUSE_RE = re.compile(r"(?<=\.) (?=(?:%s) — |Назвать остальные\?)" %
                            "|".join(w for o in ORDINALS_N + ORDINALS_M for w in (o.capitalize(), "И " + o)))
+
+
+def list_pick(toks, n):
+    """«расскажи про одиннадцатое», «пиццу 11», «номер 3»: номер пункта из перечисления (с 0) или None."""
+    for t in toks:
+        if t.isdigit() and 1 <= int(t) <= n:
+            return int(t) - 1
+        # длинные основы первыми: «пятнадцатое» — не «пятое»
+        for i, stem in sorted(enumerate(LIST_ORDINAL_STEMS), key=lambda x: -len(x[1])):
+            if t.startswith(stem):
+                return i if i < n else None
+    return None
 
 
 def tts_markup(text):
@@ -758,7 +781,10 @@ class Assistant:
         meaningful = [t for t in toks if t not in STOP and len(t) >= 3 and t not in FILLERS]
         about_last = state.get("last_dish") and any(t in PRONOUNS for t in toks) and "из чего" in " ".join(toks)
         how_much = re.search(r"сколько (с нас|с меня)", " ".join(toks))    # «сколько с нас?» — это счёт
-        if not toks or (not meaningful and len(toks) < 6 and not about_last and not how_much):
+        # «11», «а пятое?» сразу после перечисления — номер пункта, а не шум
+        list_num = bool(state.get("suggested")) and len(toks) <= 3 and \
+            list_pick(toks, len(state["suggested"])) is not None
+        if not toks or (not meaningful and len(toks) < 6 and not about_last and not how_much and not list_num):
             return self.unclear(state)
 
         # --- 1. вызов официанта ---
@@ -898,23 +924,26 @@ class Assistant:
                 return self.not_in_menu(left, state)
 
         # «расскажи про первое / второе» — из последнего совета
-        ordinals = {stem: i for i, stem in enumerate(LIST_ORDINAL_STEMS)}
-        if not found and state.get("suggested") and has_word(toks, "расскаж", "про", "подробн", "како", "сколько",
-                                                              "стоит", "цен", "состав", "вход", "грам", "вес", "чего"):
-            for stem, i in ordinals.items():
-                if has_word(toks, stem) and i < len(state["suggested"]):
-                    dish = self.by_id.get(state["suggested"][i])
-                    break
+        n_sugg = len(state.get("suggested") or [])
+        pick_i = list_pick(toks, n_sugg) if not found and n_sugg else None
+        # «11», «а одиннадцатое?», «пиццу номер 11» сразу после перечисления — тоже про этот пункт
+        bare_pick = pick_i is not None and len(toks) <= 4 and \
+            all(t in LIST_PICK_FILLER or t in cat_tokens or list_pick([t], n_sugg) is not None for t in toks)
+        if not found and n_sugg and (bare_pick or has_word(toks, "расскаж", "про", "подробн", "како", "сколько",
+                                                              "стоит", "цен", "состав", "вход", "грам", "вес", "чего")) \
+                and not (bare_pick and has_word(toks, "хочу", "давай", "можно")):
+            if pick_i is not None:
+                dish = self.by_id.get(state["suggested"][pick_i])
+                cats = []
         elif not found and state.get("suggested") and len(toks) <= 6 and not has_word(toks, *QUESTION_WORDS) and \
                 (has_word(toks, *REQUEST_VERBS) or any(t in APPROVE_WORDS or t == "пожалуйста" for t in toks)) and \
                 not self.is_cancel(toks):
-            # «давайте второе», «хочу третье» после перечисления по номерам — заказ этого блюда
-            for stem, i in ordinals.items():
-                if has_word(toks, stem) and i < len(state["suggested"]):
-                    pick = self.by_id.get(state["suggested"][i])
-                    r = pick and self.request_reply(f"хочу {pick.name}", tokens(f"хочу {pick.name}"), state)
-                    if r:
-                        return self.remember(r, state, pick)
+            # «давайте второе», «хочу третье», «давай 11» после перечисления по номерам — заказ этого блюда
+            if pick_i is not None:
+                pick = self.by_id.get(state["suggested"][pick_i])
+                r = pick and self.request_reply(f"хочу {pick.name}", tokens(f"хочу {pick.name}"), state)
+                if r:
+                    return self.remember(r, state, pick)
 
         # контекст «а сколько стоит?»: берём прошлое блюдо
         joined = " ".join(toks)
@@ -2077,6 +2106,10 @@ class Assistant:
             return Reply("recommend", "Блюд, отмеченных как острые, в меню сейчас нет.")
 
         if cats:
+            # «хочу пиццу и вино»: сначала перечисляем пиццы, вино подберём к выбранной (36 позиций вперемешку не слушают)
+            wine_later = WINE_CATEGORY in cats and len(cats) > 1
+            if wine_later:
+                cats = [c for c in cats if c != WINE_CATEGORY]
             sel_all = [d for d in self.dishes if d.category in cats]
             if len(found) > 1:
                 sel_all = [d for d in found if d.category in cats] or sel_all   # «ролл с тунцом»: только с тунцом
@@ -2118,7 +2151,10 @@ class Assistant:
             tail = ("Сейчас нет в наличии: " + join_names([d.name for d in gone]) + ". ") if gone else ""
             if not sel:
                 return Reply("recommend", f"{where} сейчас ничего нет в наличии.", [], [])
-            return self.say_list(f"{where} у нас", sel, state, tail=tail + "Про любое расскажу подробнее.")
+            r = self.say_list(f"{where} у нас", sel, state, tail=tail + "Про любое расскажу подробнее.")
+            if wine_later:
+                r.text = "Давайте сначала выберем блюдо, а вино подберу к нему. " + r.text
+            return r
 
         # просили конкретный тип (например, «вино»), анкер «к стейку» отброшен
         if found and (recommend_verb or anchor):
