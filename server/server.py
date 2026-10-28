@@ -92,7 +92,7 @@ except ImportError:
             log("Не удалось сохранить отзыв:", err)
 from llm import YandexLLM, GigaChatLLM, spoken_limit, check_chat, trim_spoken
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
-    TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY
+    TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY, action, portions
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
 TTS_ENDPOINT = "tts.api.cloud.yandex.net:443"
@@ -1452,6 +1452,19 @@ def free_menu_text():
     return "\n".join(f"{c}: " + "; ".join(n) for c, n in groups.items())
 
 
+def free_card(d):
+    """Карточка блюда покороче: длинные «История» и «Как готовим» обрезаем, иначе каждый ответ дорожает."""
+    parts = [f"{d.name} (раздел {d.category}, цена {d.price} рублей" + (f" за {d.price_per}" if d.price_per else "") +
+             (f", {d.volume}" if d.volume else "") + ")"]
+    for label, val, n in (("Состав", d.composition, 160), ("Как готовим", d.cooking, 90), ("История", d.story, 160),
+                          ("Особенности", d.features, 80), ("Хит", "да" if d.hit else "", 5),
+                          ("Вино к блюду", d.wine, 40)):
+        if val:
+            v = str(val).rstrip(". ")
+            parts.append(f"{label}: {v if len(v) <= n else v[:n].rsplit(' ', 1)[0] + '…'}")
+    return ". ".join(parts)
+
+
 def free_dish(name):
     """Блюдо по названию от модели: точное или единственное подходящее («Филадельфия сет» без «40 штук»)."""
     name = str(name or "").strip()
@@ -1490,10 +1503,10 @@ async def free_step(heard, reply, state, before, sess, model_key):
     if (po or before.get("pending")) and len(toks) <= 4 and not (po and other_dish) and \
             reply.intent not in ("out_of_scope", "unclear", "clarify", "not_in_menu"):
         return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
-    history = sess["history"][-6:]
+    history = sess["history"][-4:]
     ids = chat_cards(heard, reply, state, history)
-    ids += [i for i in getattr(reply, "dish_ids", None) or [] if i not in ids][:4]
-    cards = "\n".join(dish_card(bot.by_id[i]) for i in ids[:10])
+    ids += [i for i in getattr(reply, "dish_ids", None) or [] if i not in ids][:3]
+    cards = "\n".join(free_card(bot.by_id[i]) for i in ids[:7])
     ordered = ", ".join(f"{o['name']} × {o.get('qty', 1)}" for o in before.get("orders") or [])
     persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
     brain = giga if model_key.startswith("giga") else llm
@@ -1542,9 +1555,24 @@ async def free_step(heard, reply, state, before, sess, model_key):
         actions += [a for a in allergy.actions if a["type"] == "suggest_waiter"]
         state2["allergens"] = list(a_state.get("allergens") or [])
         state2["pending"] = a_state.get("pending")
-    for name in res["cancel"]:
-        d = free_dish(name)
-        if d and any(o["dish_id"] == d.id for o in state2.get("orders") or []):
+    for c in res["cancel"]:
+        d = free_dish(c.get("dish"))
+        mine = [o for o in state2.get("orders") or [] if d and o["dish_id"] == d.id]
+        try:
+            part = int(c.get("qty") or 0)
+        except (TypeError, ValueError):
+            part = 0
+        if mine and 0 < part < sum(o["qty"] for o in mine):
+            # «рамен один убери» из двух: убираем порцию, а не всё блюдо
+            left = part
+            for o in reversed(mine):
+                take = min(left, o["qty"] - (1 if o is mine[0] else 0))
+                o["qty"] -= take
+                left -= take
+            state2["orders"] = [o for o in state2["orders"] if o["qty"] > 0]
+            head.append(f"Хорошо, убрала {portions(part) if part > 1 else 'одну порцию'}: {d.name}. Официант получит отмену.")
+            actions.append(action("cancel", f"ОТМЕНА: {d.name} × {part}", [{"dish_id": d.id, "name": d.name, "qty": part}]))
+        elif mine:
             r = bot.answer(f"Не хочу {d.name}", state2)
             if r.intent == "order_cancel":
                 head.append(r.text)
@@ -1553,6 +1581,7 @@ async def free_step(heard, reply, state, before, sess, model_key):
         has_word(toks, "бер", "возьм", "оставь", "закажи", "бокал", "бутыл", "хорошо", "ладно", "окей") or \
         bool(set(toks) & {"мне", "нам", "ему", "ей"})
     known = free_known(heard, before, sess)
+    suggest = None
     for o in res["order"]:
         d = free_dish(o.get("dish"))
         if not d:
@@ -1560,14 +1589,27 @@ async def free_step(heard, reply, state, before, sess, model_key):
             continue
         if not asked or d.id not in known:
             notes.append(f"не просил: {d.name}")   # заказывать за гостя нельзя
+            if d.id not in known and not suggest:
+                suggest = d   # «и вина посоветуйте»: модель сама выбрала вино — предлагаем, а не заказываем
             continue
+        note = " ".join(str(o.get("note") or "").split())[:80]
+        if note and not set(tokens(note)) & set(toks):
+            notes.append(f"пожелание не из слов гостя: {note}")
+            note = ""
         try:
             qty = max(1, min(20, int(o.get("qty") or 1)))
         except (TypeError, ValueError):
             qty = 1
         r = bot.answer(f"Принесите {qty} {d.name}" if qty > 1 else f"Принесите {d.name}", state2)
+        if note:
+            # пожелание гостя («один без яйца») — в заявку официанту; правилам не даём: «без яйца» они примут за аллергию
+            for a in r.actions:
+                if a["type"] == "order":
+                    a["text"] += f" | {note}"
+            for it in (state2.get("pending_order") or {}).get("items", [])[-1:]:
+                it["notes"].append(note)
         if r.intent == "order":
-            order_items.append(d.name + (f", {qty} порции" if qty > 1 else ""))
+            order_items.append(d.name + (f", {portions(qty)}" if qty > 1 else "") + (f", {note}" if note else ""))
             warn = [x for x in re.split(r"(?<=[.!?])\s+", r.text) if x.startswith(("Обратите", "Я предупредила"))]
             tail += warn
             actions += r.actions
@@ -1594,6 +1636,9 @@ async def free_step(heard, reply, state, before, sess, model_key):
         if why:
             notes.append(f"отклонено ({why}): {say}")
             say = ""
+    if suggest and not say:
+        say = f"К нему советую {suggest.name}." if tail else f"Советую {suggest.name}. Принести?"
+        state2["suggested"] = [suggest.id]
     if not (head or order_items or tail or say):
         usage = dict(usage, rejected="; ".join(notes) or "пусто")
         if reply.intent in FREE_ORDERISH:
