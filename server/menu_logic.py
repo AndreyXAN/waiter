@@ -521,6 +521,7 @@ class Reply:
     dish_ids: list = field(default_factory=list)
     ask_review: bool = False
     verbatim: bool = False    # готовая фраза ресторана («Подача»): говорить дословно, языковой моделью не пересказывать
+    numbered: bool = False    # перечисление по номерам: модель его не пересказывает, даже если гость назвал раздел
 
 
 def action(kind, text="", items=None):
@@ -1472,11 +1473,11 @@ class Assistant:
                 state["more_list"] = {"lead": "Дальше", "ids": ids[len(now):], "start": start + len(now),
                                       "tail": tail, "all": all_ids}
                 return Reply("recommend", t + f" Есть ещё {count_words(left, forms, masc)}. Назвать остальные?", [],
-                             ids[:len(now)], verbatim=True)
+                             ids[:len(now)], verbatim=True, numbered=True)
         if tail:
             t += " " + tail
         # нумерованный список нейросеть не пересказывает: сольёт названия в одну строку
-        return Reply("recommend", t, [], ids, verbatim=True)
+        return Reply("recommend", t, [], ids, verbatim=True, numbered=len(names) > 2 or start > 0)
 
     def suggest(self, sel, state, lead="Советую", n=3, rotate=True, group=None):
         """Совет как у официанта: первое блюдо с «вкусной» фразой из «Подачи», ещё пара названий, без цен."""

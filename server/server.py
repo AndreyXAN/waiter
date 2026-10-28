@@ -1378,6 +1378,8 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     via = f"chat_{model_key}_{do}"
     if do == "draft":
         return reply, via, usage
+    if do == "say" and getattr(reply, "numbered", False):
+        return reply, via + "_kept", usage   # «Первое — … Второе — …»: модель сливает список в одну строку
     if do == "say" and getattr(reply, "verbatim", False) and \
             not named_dishes(heard) - set(getattr(reply, "dish_ids", None) or []):
         return reply, via + "_kept", usage   # фраза из «Подачи» дословно (кроме «между рибаем и мачете»)
