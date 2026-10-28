@@ -1,0 +1,56 @@
+name: Прошивка платы — сборка firmware.bin
+
+# Собирает прошивку esp32_client_sr и кладёт её в ту же ветку как firmware/firmware.bin.
+# После слияния в main автообновление сервера положит файл на сервер, и платы сами скачают его по Wi-Fi,
+# когда за столом минуту тихо (новая версия на проверке 5 минут, иначе плата сама вернёт прежнюю).
+on:
+  push:
+    branches-ignore: [main]
+    paths:
+      - "firmware/esp32_client_sr/esp32_client_sr.ino"
+      - ".github/workflows/firmware.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - name: Ядро ESP32 3.3.12 и библиотека WebSockets
+        run: |
+          arduino-cli config init --overwrite
+          arduino-cli config add board_manager.additional_urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index
+          arduino-cli core install esp32:esp32@3.3.12
+          arduino-cli lib install "WebSockets"
+      - name: Сборка (ESP32-S3 N16R8, разметка ESP SR 16M, OPI PSRAM)
+        run: |
+          set -o pipefail
+          arduino-cli compile --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=esp_sr_16" \
+            --output-dir build firmware/esp32_client_sr 2>&1 | tee build.log
+          V=$(grep -m1 '^#define FW_VERSION' firmware/esp32_client_sr/esp32_client_sr.ino | awk '{print $3}')
+          grep -a -q "WAITER_FW_VERSION=$V;" build/esp32_client_sr.ino.bin
+          ls -l build/esp32_client_sr.ino.bin
+          cp build/esp32_client_sr.ino.bin firmware/firmware.bin
+          echo "FW=$V" >> "$GITHUB_ENV"
+      - name: Ошибки сборки (кратко)
+        if: failure()
+        run: |
+          MSG=$(grep -E "error:|Error|не найден" build.log | head -30 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Сборка прошивки::${MSG}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-v${{ env.FW }}
+          path: firmware/firmware.bin
+      - name: Положить firmware.bin в ветку
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898341+github-actions[bot]@users.noreply.github.com"
+          git add firmware/firmware.bin
+          if git diff --cached --quiet; then echo "firmware.bin не изменился"; exit 0; fi
+          git commit -m "Прошивка версии $FW собрана (firmware/firmware.bin)"
+          git push

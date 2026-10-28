@@ -203,6 +203,12 @@ volatile bool gMicRun = false;        // кормим ли AFE звуком с �
 volatile bool gFeedIdle = true;
 volatile int32_t gMicPeak = 0;        // самый громкий отсчёт микрофона с прошлого замера (для настройки MIC_SHIFT)
 volatile int32_t gMicPeakR = 0;       // то же для второго (правого) микрофона: виден в тесте /mic
+// шум зала: сумма квадратов отсчётов обоих микрофонов в единицах «как при MIC_SHIFT 20» (не зависит от /micshift)
+volatile float gNoiseSum = 0;
+volatile uint32_t gNoiseCnt = 0;
+// самопроверка: задача микрофонов копирует сюда сырые отсчёты (левый, правый, левый, ...)
+int32_t *volatile gCap = nullptr;
+volatile uint32_t gCapN = 0, gCapMax = 0;
 
 // кольцевой буфер «что играет динамик» — опорный сигнал для подавления эха
 const int REF_LEN = 16384;
@@ -377,6 +383,7 @@ void feedTask(void *) {
     }
     if (!gMicRun) continue;
     int32_t pk = 0, pkR = 0;
+    float ss = 0;
     for (int i = 0; i < n; i++) {
       int16_t l = clamp16(raw[2 * i] >> MIC_SHIFT);         // левый микрофон (L/R на GND)
       int16_t r = clamp16(raw[2 * i + 1] >> MIC_SHIFT);     // правый микрофон (L/R на 3V3)
@@ -388,9 +395,20 @@ void feedTask(void *) {
       if (a > pk) pk = a;
       a = abs((int32_t)r);
       if (a > pkR) pkR = a;
+      float fl = raw[2 * i] * (1.0f / 1048576), fr = raw[2 * i + 1] * (1.0f / 1048576);   // 2^20 = MIC_SHIFT 20
+      ss += fl * fl;
+      if (MIC_COUNT >= 2) ss += fr * fr;
     }
     if (pk > gMicPeak) gMicPeak = pk;
     if (pkR > gMicPeakR) gMicPeakR = pkR;
+    gNoiseSum += ss;
+    gNoiseCnt += n * (MIC_COUNT >= 2 ? 2 : 1);
+    int32_t *cap = gCap;
+    if (cap) {
+      uint32_t k = gCapN;
+      for (int i = 0; i < n && k < gCapMax; i++, k++) { cap[2 * k] = raw[2 * i]; cap[2 * k + 1] = raw[2 * i + 1]; }
+      gCapN = k;
+    }
     afe->feed(afeData, buf);
   }
 }
@@ -470,6 +488,211 @@ bool setupAfe() {
   return true;
 }
 
+// ---------- Громкость по шуму зала ----------
+// Микрофоны слушают зал, пока за столом молчат: раз в 30 с по 1,5 с в ожидании гостей и в начале каждого
+// «Слушаю...», пока гость не заговорил. Берём самые тихие моменты (стук посуды и голоса рядом не в счёт) — это фон.
+// Чем шумнее фон, тем громче ответ: от volQuiet (тихий зал) до playVolume (шумный зал, /vol), не выше 100%.
+// По своему писку громкость не подбираем: гость сидит дальше микрофонов, и ему мешает шум зала, а не динамик.
+bool autoVol = true;                      // /autovol on|off
+int volQuiet = 55;                        // громкость в тихом зале, % (/volmin N)
+float noiseQuietDb = -58, noiseLoudDb = -38;   // фон «тихо» и «шумно», дБ (/noiseq ТИХО ШУМНО). Подобрать по /noise
+float noiseDb = NAN;                      // фон зала сейчас (середина последних 5 замеров)
+const uint32_t NOISE_EVERY_MS = 30000, NOISE_SAMPLE_MS = 1500;
+float nzWin[40];                          // уровни по 0,1 с текущего замера
+int nzWinN = 0;
+float nzHist[5];
+int nzHistN = 0;
+uint32_t nzLastAt = 0, nzIdleStart = 0, nzIdleLast = 0;
+bool nzIdle = false;
+
+int volumeNow() {
+  int top = playVolume > 100 ? 100 : playVolume;
+  if (!autoVol || isnan(noiseDb)) return top;
+  int lo = volQuiet < top ? volQuiet : top;
+  if (lo < 5) lo = 5;
+  float t = (noiseDb - noiseQuietDb) / (noiseLoudDb - noiseQuietDb);
+  if (t < 0) t = 0;
+  if (t > 1) t = 1;
+  return (int)lroundf(lo * powf((float)top / lo, t));   // ровно по децибелам между «тихо» и «шумно»
+}
+
+void noiseBegin() {
+  nzWinN = 0;
+  gNoiseSum = 0;
+  gNoiseCnt = 0;
+  nzLastAt = millis();
+}
+
+// раз в 0,1 с: уровень за прошедшие 0,1 с. ok = false: окно не в счёт (гость говорит)
+void noiseTick(bool ok) {
+  if (millis() - nzLastAt < 100) return;
+  nzLastAt = millis();
+  float s = gNoiseSum;
+  uint32_t c = gNoiseCnt;
+  gNoiseSum = 0;
+  gNoiseCnt = 0;
+  if (!ok || c < 500 || spkOn || millis() - spkOffAt < 400 || nzWinN >= 40) return;   // свой звук тоже не в счёт
+  float rms = sqrtf(s / c);
+  nzWin[nzWinN++] = rms > 0 ? 20.0f * log10f(rms / 32768.0f) : -120.0f;
+}
+
+static void sortF(float *a, int n) {
+  for (int i = 1; i < n; i++)
+    for (int j = i; j > 0 && a[j] < a[j - 1]; j--) { float t = a[j]; a[j] = a[j - 1]; a[j - 1] = t; }
+}
+
+void noiseEnd() {
+  if (nzWinN < 5) { nzWinN = 0; return; }
+  sortF(nzWin, nzWinN);
+  float v = nzWin[nzWinN / 5];            // тише 80% окон: фон, а не всплески
+  nzWinN = 0;
+  if (nzHistN == 5) { memmove(nzHist, nzHist + 1, 4 * sizeof(float)); nzHistN = 4; }
+  nzHist[nzHistN++] = v;
+  float h[5];
+  memcpy(h, nzHist, nzHistN * sizeof(float));
+  sortF(h, nzHistN);
+  noiseDb = h[nzHistN / 2];
+}
+
+// в ожидании гостей: раз в 30 с послушать зал 1,5 с (кнопке не мешает: loop идёт как обычно)
+void noiseIdleLoop() {
+  if (USE_WAKEWORD) return;               // там микрофоны и так заняты
+  uint32_t now = millis();
+  if (!nzIdle) {
+    if (now - nzIdleLast < NOISE_EVERY_MS || now - stateSince < 3000 || spkOn || gMicRun) return;
+    micStart();
+    noiseBegin();
+    nzIdle = true;
+    nzIdleStart = now;
+    return;
+  }
+  afe_fetch_result_t *res;
+  while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {}
+  noiseTick(true);
+  if (now - nzIdleStart >= NOISE_SAMPLE_MS) noiseIdleStop();
+}
+
+void noiseIdleStop() {
+  if (!nzIdle) return;
+  nzIdle = false;
+  micStop();
+  noiseEnd();
+  nzIdleLast = millis();
+}
+
+void printNoise() {
+  if (isnan(noiseDb)) Log.printf("Шум зала: ещё не измерен. Громкость %d%%\n", volumeNow());
+  else Log.printf("Шум зала: %.1f дБ (тихо %.0f, шумно %.0f) -> громкость %d%% (от %d до %d)%s\n", noiseDb, noiseQuietDb,
+                  noiseLoudDb, volumeNow(), volQuiet < playVolume ? volQuiet : playVolume, playVolume,
+                  autoVol ? "" : ", по шуму ВЫКЛЮЧЕНО");
+}
+
+// ---------- Самопроверка при включении: тон 1 кГц, слушаем обоими микрофонами ----------
+// Динамик внизу светильника, микрофоны вверху: тон может доходить до них слабо. Это не поломка, поэтому
+// «динамик не услышан» — предупреждение, а не ошибка. Порог проверяется на живой плате: смотрите цифры на панели.
+const float SELFTEST_HEARD_DB = 10;       // на столько дБ тон должен подняться над фоном на частоте 1 кГц
+String selfTestText = "";
+
+static void captureArm(int32_t *buf, uint32_t frames) {
+  gCapN = 0;
+  gCapMax = frames;
+  gCap = buf;
+}
+
+static bool captureWait(uint32_t frames) {
+  uint32_t t0 = millis();
+  while (gCapN < frames && millis() - t0 < frames * 1000 / SAMPLE_RATE + 500) {
+    afe_fetch_result_t *res;
+    while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {}
+    delay(5);
+  }
+  gCap = nullptr;
+  delay(40);                              // задача микрофонов могла ещё дописывать буфер
+  return gCapN >= frames;
+}
+
+// уровень частоты 1 кГц в канале ch (0 — микрофон 1, 1 — микрофон 2), дБ
+static float toneDb(const int32_t *x, uint32_t n, int ch) {
+  const float c = 2.0f * cosf(2.0f * PI * 1000.0f / SAMPLE_RATE);
+  float s1 = 0, s2 = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    float s0 = x[2 * i + ch] * (1.0f / 1048576) + c * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+  float p = (s1 * s1 + s2 * s2 - c * s1 * s2) / ((float)n * n);
+  return 10.0f * log10f(p + 1e-12f);
+}
+
+// есть ли сигнал: разброс сырых 24-битных отсчётов (у живого INMP441 даже в тишине — сотни единиц)
+static bool micAlive(const int32_t *x, uint32_t n, int ch) {
+  double sum = 0, sq = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    double v = x[2 * i + ch] >> 8;
+    sum += v;
+    sq += v * v;
+  }
+  double m = sum / n;
+  return sq / n - m * m > 8.0 * 8.0;
+}
+
+void selfTest() {
+  const uint32_t F = SAMPLE_RATE * 4 / 10;   // 0,4 с
+  int32_t *bg = (int32_t *)ps_malloc(F * 2 * sizeof(int32_t));
+  int32_t *tn = (int32_t *)ps_malloc(F * 2 * sizeof(int32_t));
+  if (!bg || !tn) { free(bg); free(tn); selfTestText = "нет памяти"; return; }
+  bool wasRunning = gMicRun;
+  micStart();
+  delay(150);                                // первые отсчёты после запуска микрофонов пропускаем
+  captureArm(bg, F);
+  bool okBg = captureWait(F);
+  // тон 0,8 с; запись включаем, когда он уже звучит
+  spkOpen();
+  int16_t fr[256];
+  const uint32_t total = SAMPLE_RATE * 8 / 10, armAt = SAMPLE_RATE / 4;
+  float ph = 0;
+  for (uint32_t i = 0; i < total; i += 128) {
+    for (int j = 0; j < 128; j++) {
+      int16_t v = (int16_t)(8000.0f * sinf(ph));
+      ph += 2.0f * PI * 1000.0f / SAMPLE_RATE;
+      if (ph > 2.0f * PI) ph -= 2.0f * PI;
+      fr[2 * j] = fr[2 * j + 1] = v;
+    }
+    spkI2S.write((uint8_t *)fr, sizeof(fr));
+    if (i <= armAt && i + 128 > armAt) captureArm(tn, F);
+  }
+  memset(fr, 0, sizeof(fr));
+  for (int k = 0; k < 8; k++) spkI2S.write((uint8_t *)fr, sizeof(fr));
+  spkI2S.end();
+  spkOn = false;
+  spkOffAt = millis();
+  bool okTn = captureWait(F);
+  if (!wasRunning) micStop();
+
+  String t;
+  bool heard = false, allAlive = true;
+  if (!okBg || !okTn) t = "микрофоны не дали звук (I2S)";
+  else {
+    for (int ch = 0; ch < MIC_COUNT; ch++) {
+      bool alive = micAlive(bg, F, ch) || micAlive(tn, F, ch);
+      float rise = toneDb(tn, F, ch) - toneDb(bg, F, ch);
+      if (!alive) allAlive = false;
+      if (alive && rise >= SELFTEST_HEARD_DB) heard = true;
+      Log.printf("Самопроверка: микрофон %d %s, тон громче фона на %.0f дБ\n", ch + 1,
+                 alive ? "даёт сигнал" : "НЕТ СИГНАЛА", rise);
+      if (ch) t += "; ";
+      t += "мик " + String(ch + 1) + (alive ? ": есть" : ": НЕТ СИГНАЛА");
+      if (alive) t += " (тон +" + String((int)lroundf(rise > 0 ? rise : 0)) + " дБ)";
+    }
+    t += heard ? "; динамик слышен" : "; динамик не услышан (порог +" + String((int)SELFTEST_HEARD_DB) + " дБ)";
+  }
+  free(bg);
+  free(tn);
+  selfTestText = t;
+  Log.printf("Самопроверка: %s%s\n", t.c_str(),
+             allAlive && !heard ? ". Динамик далеко от микрофонов, это может быть и не поломка: проверьте /tone на слух" : "");
+}
+
 // ---------- Динамик ----------
 void spkOpen() {
   spkOn = true;
@@ -501,7 +724,11 @@ PlayResult playRx(bool allowVoice) {
   if (samples == 0) return PLAY_DONE;
   PlayResult result = PLAY_DONE;
   bool listen = BARGE_IN && allowVoice;
-  Log.printf("Проигрываю: %.1f с\n", (float)samples / SAMPLE_RATE);
+  int vol = volumeNow();
+  if (autoVol && !isnan(noiseDb))
+    Log.printf("Проигрываю: %.1f с, громкость %d%% (шум зала %.0f дБ)\n", (float)samples / SAMPLE_RATE, vol, noiseDb);
+  else
+    Log.printf("Проигрываю: %.1f с, громкость %d%%\n", (float)samples / SAMPLE_RATE, vol);
   if (listen) micStart();
   spkOpen();
   const int16_t *pcm = (const int16_t *)rxBuf;
@@ -513,7 +740,7 @@ PlayResult playRx(bool allowVoice) {
     size_t c = samples - i;
     if (c > 256) c = 256;
     for (size_t j = 0; j < c; j++) {
-      mono[j] = clamp16(((int32_t)pcm[i + j] * playVolume) / 100);
+      mono[j] = clamp16(((int32_t)pcm[i + j] * vol) / 100);
       stereo[2 * j] = stereo[2 * j + 1] = mono[j];
     }
     if (listen) refPush(mono, c);
@@ -650,6 +877,7 @@ void startDialog() {
     return;
   }
   Log.println("Начинаю разговор");
+  noiseIdleStop();
   micStop();
   resetFlags();
   convoActive = true;
@@ -693,6 +921,7 @@ bool listenTurn(bool skipBeep) {
   Log.println("Слушаю...");
   uint32_t lastLevel = millis();
   gMicPeak = 0;
+  noiseBegin();                             // пока гость молчит, заодно меряем шум зала
 
   static int16_t out[3200];                 // копим ~0,2 с перед отправкой
   size_t n = 0;
@@ -717,6 +946,7 @@ bool listenTurn(bool skipBeep) {
     ws.loop();
     logPump();
     if (convoActive && btnDown()) { userEnd = true; break; }
+    noiseTick(!speaking);
     afe_fetch_result_t *res = afe->fetch_with_delay(afeData, pdMS_TO_TICKS(30));
     if (!res || res->ret_value == ESP_FAIL) continue;
     uint32_t now = millis();
@@ -746,6 +976,7 @@ bool listenTurn(bool skipBeep) {
     }
   }
   micStop();
+  noiseEnd();
   if (n > 0 && !userEnd) { ws.sendBIN((uint8_t *)out, n * 2); sent += n; }
   if (userEnd) return true;
   ws.sendTXT("{\"type\":\"end\"}");
@@ -877,7 +1108,10 @@ void micMeter(int seconds) {
 }
 
 // Команды в Serial Monitor:
-//   /vol 90   — громкость ответа 90% (по умолчанию 70, больше 100 — с искажениями)
+//   /vol 90   — громкость ответа в шумном зале 90% (не выше 100: больше — перезагрузка от просадки питания)
+//   /volmin 55 — громкость в тихом зале;  /autovol on|off — громкость по шуму зала
+//   /noise    — шум зала сейчас и громкость;  /noiseq -58 -38 — какой фон считать тихим и шумным, дБ
+//   /selftest — тон 1 кГц: слышат ли его микрофоны (то же делается при включении)
 //   /tone     — тестовый сигнал (проверить громкость и хрип динамика)
 //   /mic      — минуту показывать уровни обоих микрофонов рядом (/mic 120 — две минуты)
 //   /touch    — показания сенсорной кнопки (подобрать TOUCH_SENS)
@@ -893,6 +1127,38 @@ bool handleCommand(String line) {
   if (!line.startsWith("/")) return false;
   // эти можно и во время разговора
   if (line.startsWith("/status")) { printStatus(); return true; }
+  if (line.startsWith("/noiseq")) {
+    float q = NAN, l = NAN;
+    if (sscanf(line.c_str() + 7, "%f %f", &q, &l) != 2 || q >= l || q < -100 || l > 0) {
+      Log.println("Пороги шума: /noiseq ТИХО ШУМНО, например /noiseq -58 -38 (дБ, как в /noise)");
+      return true;
+    }
+    noiseQuietDb = q;
+    noiseLoudDb = l;
+    prefs.putFloat("nzq", q);
+    prefs.putFloat("nzl", l);
+    printNoise();
+    return true;
+  }
+  if (line.startsWith("/noise")) { printNoise(); return true; }
+  if (line.startsWith("/autovol")) {
+    String a = line.substring(8);
+    a.trim();
+    if (a == "on" || a == "off") {
+      autoVol = (a == "on");
+      prefs.putBool("avon", autoVol);
+    } else Log.println("Автогромкость: /autovol on или /autovol off");
+    printNoise();
+    return true;
+  }
+  if (line.startsWith("/volmin")) {
+    int v = line.substring(7).toInt();
+    if (v < 5 || v > 100) { Log.println("Громкость в тихом зале: /volmin 5...100"); return true; }
+    volQuiet = v;
+    prefs.putInt("vmin", v);
+    printNoise();
+    return true;
+  }
   if (line.startsWith("/stop")) { gStopReq = true; return true; }
   if (line.startsWith("/reboot")) {
     Log.println("Перезагрузка по команде");
@@ -919,10 +1185,13 @@ bool handleCommand(String line) {
   }
   if (line.startsWith("/vol")) {
     int v = line.substring(4).toInt();
-    if (v < 5 || v > 100) { Log.println("Громкость: /vol 5...100. Громче: вывод GAIN усилителя на 3V3"); return true; }
+    if (v < 5 || v > 100) { Log.println("Громкость в шумном зале: /vol 5...100"); return true; }
     playVolume = v;
     prefs.putInt("vol", v);                 // запоминаем: после перезагрузки останется
-    Log.printf("Громкость ответа: %d%%%s\n", playVolume, v > 100 ? " (выше 100 возможны искажения)" : "");
+    Log.printf("Громкость ответа в шумном зале: %d%%\n", playVolume);
+    printNoise();
+  } else if (line.startsWith("/selftest")) {
+    selfTest();
   } else if (line.startsWith("/tone")) {
     toneTest();
   } else if (line.startsWith("/mic")) {
@@ -943,7 +1212,8 @@ bool handleCommand(String line) {
       Log.println("Спросил сервер о новой прошивке");
     }
   } else {
-    Log.println("Команды: /status, /vol N, /tone, /mic [с], /touch, /sens X, /micshift N, /say, /fw, /ota, /stop, /reboot");
+    Log.println("Команды: /status, /vol N, /volmin N, /autovol on|off, /noise, /noiseq Т Ш, /selftest, /tone, /mic [с], "
+                "/touch, /sens X, /micshift N, /say, /fw, /ota, /stop, /reboot");
   }
   return true;
 }
@@ -1153,6 +1423,7 @@ void otaOffer(const char *p, size_t len) {
 void otaFromServer() {
   int ver = otaOfferVer;
   Log.printf("Обновление с сервера: версия %d -> %d, скачиваю...\n", FW_VERSION, ver);
+  noiseIdleStop();
   micStop();
   ws.disconnect();                       // освобождаем память под второе защищённое соединение
   delay(100);
@@ -1265,6 +1536,10 @@ String statusJson() {
   j += ",\"psram\":" + String(ESP.getFreePsram());
   j += ",\"temp\":" + String(temperatureRead(), 1);
   j += ",\"vol\":" + String(playVolume) + ",\"mic_shift\":" + String(MIC_SHIFT) + ",\"mics\":" + String(MIC_COUNT);
+  j += ",\"vol_now\":" + String(volumeNow()) + ",\"vol_min\":" + String(volQuiet) + ",\"autovol\":" + (autoVol ? "true" : "false");
+  if (!isnan(noiseDb)) j += ",\"noise\":" + String(noiseDb, 1);
+  j += ",\"noise_q\":" + String(noiseQuietDb, 0) + ",\"noise_l\":" + String(noiseLoudDb, 0);
+  if (selfTestText.length()) { j += ",\"selftest\":"; jsonStr(j, selfTestText.c_str()); }
   j += ",\"button\":" + String(BUTTON_TYPE) + ",\"sens\":" + String(TOUCH_SENS, 2);
   if (BUTTON_TYPE == 2) j += ",\"touch_base\":" + String(touchBase) + ",\"touch_now\":" + String(touchRead(BTN_PIN));
   j += ",\"ota_lan\":" + String(otaLanOn ? "true" : "false") + ",\"web\":" + String(webOn ? "true" : "false");
@@ -1279,6 +1554,7 @@ void printStatus() {
   Log.printf("  Wi-Fi %d дБм, %s, сервер: %s; память: %u (минимум %u), PSRAM %u; %.1f °C\n", WiFi.RSSI(),
              WiFi.localIP().toString().c_str(), ws.isConnected() ? "есть" : "НЕТ", (unsigned)ESP.getFreeHeap(),
              (unsigned)ESP.getMinFreeHeap(), (unsigned)ESP.getFreePsram(), temperatureRead());
+  printNoise();
   Log.printf("  громкость %d%%, MIC_SHIFT %d, микрофонов %d, кнопка типа %d, сенсор x%.2f (без касания %u)\n",
              playVolume, MIC_SHIFT, MIC_COUNT, BUTTON_TYPE, TOUCH_SENS, (unsigned)touchBase);
 }
@@ -1475,7 +1751,12 @@ void setup() {
   TOUCH_SENS = prefs.getFloat("sens", TOUCH_SENS);     // меняются с панели: /sens, /micshift
   MIC_SHIFT = prefs.getInt("mshift", MIC_SHIFT);
   if (playVolume > 100) playVolume = 100;   // выше 100% звук обрезается и усилитель берёт лишний ток (была перезагрузка)
-  Log.printf("Громкость ответа: %d%% (сменить: /vol N)\n", playVolume);
+  autoVol = prefs.getBool("avon", autoVol);
+  volQuiet = prefs.getInt("vmin", volQuiet);
+  noiseQuietDb = prefs.getFloat("nzq", noiseQuietDb);
+  noiseLoudDb = prefs.getFloat("nzl", noiseLoudDb);
+  Log.printf("Громкость ответа: %d%% в шумном зале, %d%% в тихом, по шуму зала: %s\n", playVolume, volQuiet,
+             autoVol ? "да" : "нет");
 
   rxBuf = (uint8_t *)ps_malloc(RX_BUF_BYTES);
   if (!rxBuf) {
@@ -1486,6 +1767,7 @@ void setup() {
     Log.println("Обработка звука не запустилась, проверьте настройки платы (см. начало файла)");
     serviceMode("не запустилась обработка звука");
   }
+  selfTest();
 
   wifiConnect();
   otaLanSetup();
@@ -1524,6 +1806,7 @@ void loop() {
     }
   }
 
+  if (state != IDLE) noiseIdleStop();
   switch (state) {
     case IDLE:
       if (btnDown()) {
@@ -1534,6 +1817,7 @@ void loop() {
         }
       } else {
         idleWakeword();
+        noiseIdleLoop();
       }
       break;
 
