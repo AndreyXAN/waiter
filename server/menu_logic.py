@@ -269,6 +269,50 @@ def few_names(names, limit=8):
     return ", ".join(names[:limit]) + " и другие"
 
 
+# перечисление вслух: «Первое — «Карбонара». Второе — ...» и пауза между названиями (иначе на слух всё сливается)
+ORDINALS_N = ("первое", "второе", "третье", "четвёртое", "пятое", "шестое", "седьмое", "восьмое", "девятое", "десятое",
+              "одиннадцатое", "двенадцатое", "тринадцатое", "четырнадцатое", "пятнадцатое", "шестнадцатое",
+              "семнадцатое", "восемнадцатое", "девятнадцатое", "двадцатое")
+ORDINALS_M = tuple(o[:-2] + ("ой" if o in ("второе", "шестое", "седьмое", "восьмое") else "ий" if o == "третье" else "ый")
+                   for o in ORDINALS_N)
+COUNT_WORDS = {1: "одно", 2: "два", 3: "три", 4: "четыре", 5: "пять", 6: "шесть", 7: "семь", 8: "восемь", 9: "девять",
+               10: "десять", 11: "одиннадцать", 12: "двенадцать", 13: "тринадцать", 14: "четырнадцать",
+               15: "пятнадцать", 16: "шестнадцать", 17: "семнадцать", 18: "восемнадцать", 19: "девятнадцать",
+               20: "двадцать"}
+LIST_ORDINAL_STEMS = ("перв", "втор", "трет", "четв", "пят", "шест", "седьм", "восьм")   # «расскажи про третье»
+LIST_CHUNK = 4      # за раз называем 4 блюда, дальше «Назвать остальные?» (5 называем все: «остальное одно» странно)
+TTS_PAUSE = " sil<[350]> "   # разметка Яндекса: пауза 0,35 с сверх обычной паузы на точке
+_TTS_PAUSE_RE = re.compile(r"(?<=\.) (?=(?:%s) — |Назвать остальные\?)" %
+                           "|".join(w for o in ORDINALS_N + ORDINALS_M for w in (o.capitalize(), "И " + o)))
+
+
+def tts_markup(text):
+    """Текст для озвучки: паузы перед каждым пунктом перечисления. На экран и в журнал идёт текст без разметки."""
+    return _TTS_PAUSE_RE.sub(TTS_PAUSE, text)
+
+
+def count_words(n, forms, masc=False):
+    """4, («блюдо», «блюда», «блюд») -> «четыре блюда»."""
+    w = forms[0] if n % 10 == 1 and n % 100 != 11 else \
+        forms[1] if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else forms[2]
+    num = COUNT_WORDS.get(n, str(n))
+    if n == 1 and masc:
+        num = "один"
+    return f"{num} {w}"
+
+
+def numbered(names, start=0, final=True, masc=False):
+    """«Первое — «A». Второе — «B». И третье — «C».» (final: это конец всего списка, перед последним «И»)."""
+    ords = ORDINALS_M if masc else ORDINALS_N
+    parts = []
+    for i, n in enumerate(names):
+        k = start + i
+        o = ords[k] if k < len(ords) else f"номер {k + 1}"
+        o = ("и " + o if final and i == len(names) - 1 and len(names) > 1 else o)
+        parts.append(f"{o[0].upper() + o[1:]} — «{n.strip('«»')}».")
+    return " ".join(parts)
+
+
 def portions(q):
     """2 -> «две порции», 5 -> «5 порций» (для озвучки заказа)."""
     words = {2: "две порции", 3: "три порции", 4: "четыре порции"}
@@ -609,6 +653,15 @@ class Assistant:
                 not all(t in NO_WORDS | {"ничего", "надо", "нужно", "уже", "все"} for t in toks):
             # «Что передать официанту?» → «чтобы принёс пива»
             return self.relay_reply(" ".join(toks), state)
+        more = state.pop("more_list", None)
+        if pending == "more_list" and more and toks and len(toks) <= 5 and \
+                not any(t in NO_WORDS for t in toks) and \
+                (any(t in YES_WORDS - {"позови", "позовите"} for t in toks) or
+                 has_word(toks, "еще", "дальше", "остальн", "назов", "назови", "продолж", "какие", "слушаю")) and \
+                not has_word(toks, *LIST_ORDINAL_STEMS) and not self.best_dishes([t for t in toks if t not in YES_WORDS]):
+            # «Назвать остальные?» — «да», «давайте», «а какие ещё?»
+            return self.say_list(more["lead"], [self.by_id[i] for i in more["ids"] if i in self.by_id], state,
+                                 start=more["start"], tail=more.get("tail", ""), all_ids=more.get("all"))
         if pending == "review":
             r = self.review_reply(text, toks, state)
             if r:
@@ -842,12 +895,23 @@ class Assistant:
                 return self.not_in_menu(left, state)
 
         # «расскажи про первое / второе» — из последнего совета
-        ordinals = {"перв": 0, "втор": 1, "трет": 2}
-        if not found and state.get("suggested") and has_word(toks, "расскаж", "про", "подробн", "како"):
+        ordinals = {stem: i for i, stem in enumerate(LIST_ORDINAL_STEMS)}
+        if not found and state.get("suggested") and has_word(toks, "расскаж", "про", "подробн", "како", "сколько",
+                                                              "стоит", "цен", "состав", "вход", "грам", "вес", "чего"):
             for stem, i in ordinals.items():
                 if has_word(toks, stem) and i < len(state["suggested"]):
                     dish = self.by_id.get(state["suggested"][i])
                     break
+        elif not found and state.get("suggested") and len(toks) <= 6 and not has_word(toks, *QUESTION_WORDS) and \
+                (has_word(toks, *REQUEST_VERBS) or any(t in APPROVE_WORDS or t == "пожалуйста" for t in toks)) and \
+                not self.is_cancel(toks):
+            # «давайте второе», «хочу третье» после перечисления по номерам — заказ этого блюда
+            for stem, i in ordinals.items():
+                if has_word(toks, stem) and i < len(state["suggested"]):
+                    pick = self.by_id.get(state["suggested"][i])
+                    r = pick and self.request_reply(f"хочу {pick.name}", tokens(f"хочу {pick.name}"), state)
+                    if r:
+                        return self.remember(r, state, pick)
 
         # контекст «а сколько стоит?»: берём прошлое блюдо
         joined = " ".join(toks)
@@ -1383,6 +1447,34 @@ class Assistant:
         out = sel[:n]
         state["shown"] = (shown + [d.id for d in out])[-30:]
         return out
+
+    def say_list(self, lead, sel, state, start=0, tail="", all_ids=None):
+        """Перечисление вслух: по номерам и по LIST_CHUNK за раз, дальше «Назвать остальные?».
+        lead: «В разделе «Паста» у нас» (start=0) или «Дальше» (продолжение)."""
+        ids = [d.id for d in sel]
+        all_ids = all_ids or ids
+        state["suggested"] = all_ids     # «расскажи про третье»
+        masc = bool(sel) and all(d.category == "Напитки" for d in sel)
+        forms = ("напиток", "напитка", "напитков") if masc else \
+            ("вино", "вина", "вин") if all(d.category == WINE_CATEGORY for d in sel) else ("блюдо", "блюда", "блюд")
+        names = [d.name for d in sel]
+        if start == 0 and len(names) <= 2:
+            t = f"{lead}: {join_names(names)}."
+        else:
+            now = names if len(names) <= LIST_CHUNK + 1 else names[:LIST_CHUNK]
+            head = f"{lead} {count_words(len(names), forms, masc)}." if start == 0 else f"{lead}."
+            t = head + " " + numbered(now, start, final=len(now) == len(names), masc=masc)
+            if len(now) < len(names):
+                left = len(names) - len(now)
+                state["pending"] = "more_list"
+                state["more_list"] = {"lead": "Дальше", "ids": ids[len(now):], "start": start + len(now),
+                                      "tail": tail, "all": all_ids}
+                return Reply("recommend", t + f" Есть ещё {count_words(left, forms, masc)}. Назвать остальные?", [],
+                             ids[:len(now)], verbatim=True)
+        if tail:
+            t += " " + tail
+        # нумерованный список нейросеть не пересказывает: сольёт названия в одну строку
+        return Reply("recommend", t, [], ids, verbatim=True)
 
     def suggest(self, sel, state, lead="Советую", n=3, rotate=True, group=None):
         """Совет как у официанта: первое блюдо с «вкусной» фразой из «Подачи», ещё пара названий, без цен."""
@@ -2020,13 +2112,10 @@ class Assistant:
                        not (cats == [WINE_CATEGORY] and has_word([t], *[p for p, _ in WINE_STYLES], "полусух"))]
             if unknown and not found and has_word(toks, "есть", "имеет", "бывает"):
                 where = "Такой позиции у нас нет. " + where
-            t = f"{where} у нас: " + few_names([d.name for d in sel], 5) + "." if sel else \
-                f"{where} сейчас ничего нет в наличии."
-            if gone:
-                t += " Сейчас нет в наличии: " + join_names([d.name for d in gone]) + "."
-            if sel:
-                t += " Про любое расскажу подробнее."
-            return Reply("recommend", t, [], [d.id for d in sel])
+            tail = ("Сейчас нет в наличии: " + join_names([d.name for d in gone]) + ". ") if gone else ""
+            if not sel:
+                return Reply("recommend", f"{where} сейчас ничего нет в наличии.", [], [])
+            return self.say_list(f"{where} у нас", sel, state, tail=tail + "Про любое расскажу подробнее.")
 
         # просили конкретный тип (например, «вино»), анкер «к стейку» отброшен
         if found and (recommend_verb or anchor):
@@ -2049,8 +2138,7 @@ class Assistant:
         if anchor and not found:
             sel = [d for d in avail if d.category == "Напитки"]
             if sel:
-                return Reply("recommend", "Из напитков у нас: " +
-                             few_names([d.name for d in sel], 5) + ".", [], [d.id for d in sel])
+                return self.say_list("Из напитков у нас", sel, state)
 
         # популярное; на повторный «что посоветуете?» — другие блюда
         popular_q = has_word(toks, "популярн", "хит", "заказыва")

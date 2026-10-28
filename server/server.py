@@ -91,7 +91,7 @@ except ImportError:
         except OSError as err:
             log("Не удалось сохранить отзыв:", err)
 from llm import YandexLLM, GigaChatLLM, spoken_limit, check_chat, trim_spoken
-from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS
+from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
 TTS_ENDPOINT = "tts.api.cloud.yandex.net:443"
@@ -541,6 +541,7 @@ class Yandex:
     async def synthesize(self, text):
         """Возвращает звук PCM 16 бит, моно, TTS_RATE Гц.
         Каждую фразу озвучиваем у Яндекса один раз и сохраняем на диск: повторные ответы бесплатны."""
+        text = tts_markup(text)     # паузы между пунктами перечисления
         if text in self.tts_cache:
             usage.tts(len(text), cached=True)
             return self.tts_cache[text]
