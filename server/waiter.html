@@ -4,6 +4,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Официант: заявки и столы</title>
+<link rel="manifest" href="/waiter.webmanifest">
+<meta name="theme-color" content="#1f6f5c">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Официант">
 <style>
   :root {
     --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
@@ -54,12 +60,16 @@
 </style>
 </head>
 <body>
-<header>Официант <span><span id="count" class="muted"></span> <span id="conn" class="dot" title="связь с сервером"></span></span></header>
+<header><span id="title">Официант</span> <span><span id="count" class="muted"></span> <span id="conn" class="dot" title="связь с сервером"></span></span></header>
 <main>
   <div id="keybox" class="card row" style="display:none">
     <span id="keymsg" style="flex-basis:100%;color:var(--bad)">Нужен пароль</span>
     <input id="keyinput" type="password" placeholder="Пароль или личный код" autocomplete="current-password" style="flex:1;min-width:0;font:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
     <button id="keysave" type="button">Войти</button>
+  </div>
+  <div id="pushbox" class="card row" style="display:none">
+    <span id="pushmsg" style="flex:1 1 220px"></span>
+    <button id="pushbtn" class="primary" type="button">Включить уведомления</button>
   </div>
   <button id="sound" class="primary">Включить звук заявок</button>
 
@@ -72,7 +82,7 @@
     <h2>Столы</h2>
     <div class="card row muted" style="margin-bottom:10px">
       <span style="flex:1">«Посадить гостей»: память стола очищается, устройство здоровается и рассказывает о себе.</span>
-      <label>Столов <input id="ntables" type="number" min="1" max="60" value="10"></label>
+      <label id="ntables_box">Столов <input id="ntables" type="number" min="1" max="60" value="10"></label>
     </div>
     <div id="tables"></div>
   </section>
@@ -87,6 +97,7 @@ let ws = null;
 let online = new Set();
 let requests = [];
 let audioCtx = null, soundOn = false;
+let myName = "", cabinetTables = [];      // имя официанта и столы ресторана из кабинета (вход по личному коду)
 
 function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function load(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
@@ -145,7 +156,14 @@ function renderRequests() {
     c.append(top, kind, txt);
     if (r.guest) c.append(g);
     if (r.taken_by) { const tk = document.createElement("div"); tk.className = "req-guest"; tk.textContent = "Принял: " + r.taken_by; c.append(tk); }
-    c.append(b);
+    const row = document.createElement("div"); row.className = "row";
+    if (!r.taken_by) {
+      const t = document.createElement("button"); t.textContent = "Принял";
+      t.addEventListener("click", () => send({ type: "request_take", id: r.id, name: myName || load("wname", "") || "официант" }));
+      row.append(t);
+    }
+    b.style.flex = "1"; row.append(b);
+    c.append(row);
     box.append(c);
   });
 }
@@ -153,9 +171,11 @@ function renderRequests() {
 // ---------- столы ----------
 function renderTables() {
   const n = Math.max(1, Math.min(60, parseInt($("ntables").value, 10) || 10));
+  const nums = cabinetTables.length ? cabinetTables : Array.from({ length: n }, (_, k) => String(k + 1));
+  $("ntables_box").style.display = cabinetTables.length ? "none" : "";
   const box = $("tables");
   box.innerHTML = "";
-  for (let i = 1; i <= n; i++) {
+  for (const i of nums) {
     const c = document.createElement("div"); c.className = "card tbl";
     const b = document.createElement("b"); b.textContent = i;
     const st = document.createElement("span"); st.className = "st";
@@ -204,6 +224,60 @@ function askKey(msg) {
 
 let KEY = initKey("wkey");
 
+// ---------- приложение на телефоне и push-уведомления ----------
+// Страницу можно поставить на экран телефона («Установить приложение» / «На экран Домой»).
+// Уведомления о заявках приходят, даже когда приложение закрыто, и дублируются на часы, связанные с телефоном.
+let VAPID = "", swReg = null, pushAsked = false;
+const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+const standalone = (window.matchMedia && matchMedia("(display-mode: standalone)").matches) || navigator.standalone === true;
+function keyBytes(b64) {
+  const s = atob(b64.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((b64.length + 3) % 4));
+  return Uint8Array.from(s, (ch) => ch.charCodeAt(0));
+}
+function sameKey(buf, b64) {
+  if (!buf) return true;
+  const a = new Uint8Array(buf), b = keyBytes(b64);
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+function pushInfo(text, withButton) {
+  $("pushbox").style.display = text ? "flex" : "none";
+  $("pushmsg").textContent = text || "";
+  $("pushbtn").style.display = withButton ? "" : "none";
+}
+async function updatePush() {
+  if (!VAPID) return pushInfo("");
+  if (!swReg || !("PushManager" in window) || !("Notification" in window)) {
+    return pushInfo(isIOS && !standalone
+      ? "Чтобы заявки приходили, когда телефон заблокирован: нажмите «Поделиться» → «На экран Домой» и откройте «Официант» с экрана."
+      : "");
+  }
+  if (Notification.permission === "denied") {
+    return pushInfo("Уведомления для этого сайта запрещены. Разрешите их в настройках браузера, чтобы заявки приходили на закрытый телефон.");
+  }
+  let sub = await swReg.pushManager.getSubscription();
+  if (sub && !sameKey(sub.options && sub.options.applicationServerKey, VAPID)) { await sub.unsubscribe(); sub = null; }
+  if (sub && Notification.permission === "granted") { send({ type: "push_subscribe", sub: sub.toJSON() }); return pushInfo(""); }
+  pushInfo("Уведомления о заявках, даже когда приложение закрыто (и на часах, связанных с телефоном).", true);
+}
+$("pushbtn").addEventListener("click", async () => {
+  try {
+    if (await Notification.requestPermission() !== "granted") return updatePush();
+    let sub = await swReg.pushManager.getSubscription();
+    pushAsked = true;
+    if (!sub) sub = await swReg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID) });
+    send({ type: "push_subscribe", sub: sub.toJSON() });
+  } catch (e) { toast("Не удалось включить уведомления: " + (e.message || e)); }
+});
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/waiter-sw.js", { scope: "/waiter" })
+    .then((r) => { swReg = r; updatePush(); }).catch(() => {});
+}
+function closeNotification(id) {
+  if (swReg && swReg.getNotifications) {
+    swReg.getNotifications({ tag: "req-" + id }).then((ns) => ns.forEach((n) => n.close())).catch(() => {});
+  }
+}
+
 // ---------- связь ----------
 function connect() {
   ws = new WebSocket(wsUrl(KEY));
@@ -218,6 +292,9 @@ function connect() {
     let m; try { m = JSON.parse(e.data); } catch (err) { return; }
     if (m.type === "waiter_init") {
       requests = m.requests || []; online = new Set((m.tables || []).map(String));
+      myName = m.name || ""; cabinetTables = (m.all_tables || []).map(String);
+      $("title").textContent = myName ? "Официант · " + myName : "Официант";
+      VAPID = m.vapid || ""; updatePush();
       renderRequests(); renderTables();
     } else if (m.type === "request") {
       requests.push(Object.assign({ fresh: true }, m));
@@ -226,11 +303,15 @@ function connect() {
     } else if (m.type === "request_taken") {
       const r = requests.find((x) => x.id === m.id); if (r) { r.taken_by = m.by; renderRequests(); }
     } else if (m.type === "request_done") {
-      requests = requests.filter((r) => r.id !== m.id); renderRequests();
+      requests = requests.filter((r) => r.id !== m.id); renderRequests(); closeNotification(m.id);
     } else if (m.type === "devices") {
       online = new Set((m.tables || []).map(String)); renderTables();
     } else if (m.type === "error" && m.where === "auth") {
       askKey(/неверный/.test(m.message) ? "Пароль не подошёл" : "Это пароль устройства, нужен пароль официанта");
+    } else if (m.type === "push_subscribed") {
+      if (m.ok) { pushInfo(""); if (pushAsked) toast("Уведомления включены: заявки придут, даже когда приложение закрыто."); }
+      else toast("Сервер не принял подписку на уведомления.");
+      pushAsked = false;
     } else if (m.type === "seat_done") {
       toast("Стол " + m.table + ": гости посажены, память очищена. " +
             (m.announced ? "Устройство поздоровалось." : "Приветствия не было: " + m.reason + "."));

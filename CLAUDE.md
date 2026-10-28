@@ -8,7 +8,10 @@
   `server/tests/menu_test.xlsx` — учебное меню только для проверки логики, на сервер как рабочее не идёт.
 - С этапа 2 Катя берёт меню каждого ресторана из кабинета (включённое меню); `server/menu.xlsx` — запасное,
   если в кабинете меню не включено. Новое меню «Династии» = загрузить в кабинете, а не только положить в репозиторий.
-  Проверка нескольких ресторанов: `cd server && python3 tests/check_restaurants.py` (нужны websockets и grpc).
+  Проверка нескольких ресторанов и push: `cd server && python3 tests/check_restaurants.py && python3 tests/check_push.py`
+  (нужны websockets, grpc, cryptography).
+- Приложение официанта /waiter — PWA (манифест, служба, значки встроены в server.py) с push-уведомлениями.
+  Ключ VAPID создаётся на сервере сам (/var/lib/waiter/vapid.json), подписки — push_subs.json рядом.
 - Итог обновления: https://81-26-176-15.sslip.io/deploy-status.txt (result: OK / CHECK_FAILED / ROLLED_BACK / BROKEN).
   Проверять через 1–2 минуты после push и сообщать Андрею результат.
 - `cabinet/` — кабинет ресторанов (отдельная служба waiter-cabinet). Перед push: `cd cabinet && python3 check_cabinet.py`.
