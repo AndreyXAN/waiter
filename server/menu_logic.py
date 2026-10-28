@@ -280,6 +280,8 @@ COUNT_WORDS = {1: "одно", 2: "два", 3: "три", 4: "четыре", 5: "�
                15: "пятнадцать", 16: "шестнадцать", 17: "семнадцать", 18: "восемнадцать", 19: "девятнадцать",
                20: "двадцать"}
 LIST_ORDINAL_STEMS = ("перв", "втор", "трет", "четв", "пят", "шест", "седьм", "восьм")   # «расскажи про третье»
+MORE_LIST_WORDS = {"да", "давай", "давайте", "ага", "угу", "конечно", "хорошо", "ок", "пожалуйста", "а", "и", "еще",
+                   "какие", "что", "там", "ну", "можно", "есть", "слушаю", "интересно", "ладно"}
 LIST_CHUNK = 4      # за раз называем 4 блюда, дальше «Назвать остальные?» (5 называем все: «остальное одно» странно)
 TTS_PAUSE = " sil<[350]> "   # разметка Яндекса: пауза 0,35 с сверх обычной паузы на точке
 _TTS_PAUSE_RE = re.compile(r"(?<=\.) (?=(?:%s) — |Назвать остальные\?)" %
@@ -654,11 +656,11 @@ class Assistant:
             # «Что передать официанту?» → «чтобы принёс пива»
             return self.relay_reply(" ".join(toks), state)
         more = state.pop("more_list", None)
+        # только короткое согласие: «какие горячие закуски?» — уже новый вопрос, а не «назови остальные»
         if pending == "more_list" and more and toks and len(toks) <= 5 and \
-                not any(t in NO_WORDS for t in toks) and \
-                (any(t in YES_WORDS - {"позови", "позовите"} for t in toks) or
-                 has_word(toks, "еще", "дальше", "остальн", "назов", "назови", "продолж", "какие", "слушаю")) and \
-                not has_word(toks, *LIST_ORDINAL_STEMS) and not self.best_dishes([t for t in toks if t not in YES_WORDS]):
+                all(t in MORE_LIST_WORDS or starts(t, "остальн", "назов", "назв", "продолж", "дальш") for t in toks) and \
+                (any(t in YES_WORDS for t in toks) or has_word(toks, "еще", "дальше", "остальн", "назов", "назв",
+                                                                   "продолж", "слушаю")):
             # «Назвать остальные?» — «да», «давайте», «а какие ещё?»
             return self.say_list(more["lead"], [self.by_id[i] for i in more["ids"] if i in self.by_id], state,
                                  start=more["start"], tail=more.get("tail", ""), all_ids=more.get("all"))
