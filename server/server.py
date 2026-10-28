@@ -324,6 +324,10 @@ FOLLOWUP_PROMPT = os.environ.get("FOLLOWUP_PROMPT", "Я ещё могу вам �
 FAREWELL = os.environ.get("FAREWELL", "Хорошо. Если понадоблюсь, просто коснитесь светильника.")
 LISTEN_AGAIN = "Слушаю вас."
 SILENCE_S = float(os.environ.get("SILENCE_S", "6"))          # сколько ждать, пока гость заговорит
+# плата с ESP-SR сама решает, что гость молчит, и присылает «end» без звука. Её часы идут позже наших:
+# сначала до неё доходит и проигрывается «Чем вам помочь?», а при слабом Wi-Fi звук ещё и опаздывает.
+# Поэтому для неё сервер ждёт дольше и не обрывает ход прощанием, пока плата ещё слушает гостя.
+VAD_EXTRA_S = float(os.environ.get("VAD_EXTRA_S", "10"))
 MAX_TURNS = int(os.environ.get("MAX_TURNS", "10"))           # максимум вопросов за одно нажатие
 GOODBYE_WORDS = {"нет", "неа", "спасибо", "ничего", "все", "всё", "хватит", "достаточно", "пока", "благодарю",
                  "стоп", "отбой", "свидания"}
@@ -470,7 +474,7 @@ class Yandex:
         silence_s: если за это время гость не начал говорить, возвращается пустая строка, ничего не оплачено."""
         p = self.stt_pb2
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + (silence_s or MAX_WAIT_S)
+        deadline = loop.time() + (silence_s or MAX_WAIT_S) + (0 if gate else VAD_EXTRA_S)
         preroll_bytes = int(rate_hz * 2 * PREROLL_S)
         pre = collections.deque()
         pre_size = 0

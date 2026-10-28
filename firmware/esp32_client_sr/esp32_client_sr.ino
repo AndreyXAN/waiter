@@ -136,7 +136,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 3
+#define FW_VERSION 4
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -1456,7 +1456,10 @@ void wsConnect() {
   else ws.begin(SERVER_HOST, SERVER_PORT, path.c_str());
   ws.onEvent(onWsEvent);
   ws.setReconnectInterval(3000);
-  ws.enableHeartbeat(15000, 3000, 2);
+  // проверка связи раз в 15 с. Ответ ждём до 8 с и рвём связь только после 3 пропусков подряд:
+  // при слабом Wi-Fi (−75…−85 дБм) ответ на проверку стоит в очереди за звуком, и прежние 3 с × 2
+  // обрывали связь посреди разговора ровно через 21 с после подключения
+  ws.enableHeartbeat(15000, 8000, 3);
 }
 
 void setup() {
@@ -1535,7 +1538,9 @@ void loop() {
       break;
 
     case WAIT_READY:
-      if (convoActive && buttonPressed()) { endConversationByButton(); break; }
+      // первые 1,5 с после касания сенсор не слушаем: палец ещё рядом, показание «дребезжит»,
+      // и разговор тут же завершался «кнопкой» (в логе: «Начинаю разговор» и «Разговор завершён кнопкой» в одну секунду)
+      if (convoActive && millis() - stateSince > 1500 && buttonPressed()) { endConversationByButton(); break; }
       if (gReady && !gPlayReady) {
         setState(STREAMING);
       } else if (gError || gDone || millis() - stateSince > READY_TIMEOUT_MS) {
