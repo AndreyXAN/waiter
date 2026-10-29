@@ -1571,6 +1571,8 @@ class Assistant:
             stop = items[i + 1][0] if i + 1 < len(items) else tail_at
             desc = text[b:stop].strip(" «»")
             desc = re.sub(r"^[\s—\-:,]+", "", desc)
+            if desc.rstrip().endswith(":"):     # «— классические нигири, а также роллы:» — хвост перед новым списком
+                desc = desc.rsplit(",", 1)[0] if "," in desc else ""
             desc = re.sub(r"[\s,;.!?]*(?:\b(?:и|или|а также)\s*)?[\s«»]*$", "", desc)
             said = text[a:b]    # как назвала нейросеть («Золотой дракон»): короче полного названия, на слух лучше
             descs.append((said[0].upper() + said[1:], desc))
