@@ -117,7 +117,8 @@ ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")      # панель «Платы
 AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
-WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe"}
+WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe",
+               "watch_login", "watch_logout"}
 
 
 def connection_path(ws, path=None):
@@ -831,6 +832,12 @@ class Cabinet:
         nums = [r["number"] for r in self.q("SELECT number FROM tables WHERE restaurant_id = ?", rid)]
         return sorted(nums, key=lambda x: (len(x), x))
 
+    def waiter_by_pin(self, rid, pin):
+        """PIN, который официант вводит на общих часах ресторана (выдаётся в кабинете)."""
+        rows = self.q("SELECT id, restaurant_id, name FROM waiters WHERE restaurant_id = ? AND pin_hash = ? AND active = 1",
+                      rid, hashlib.sha256(("pin:%s:%s" % (rid, pin)).encode()).hexdigest())
+        return rows[0] if rows else None
+
     def waiter_tables(self, wid):
         """Номера столов, закреплённых за официантом; пусто — все столы."""
         return {r["number"] for r in self.q("SELECT t.number FROM waiter_tables wt JOIN tables t ON t.id = wt.table_id "
@@ -965,6 +972,38 @@ waiters = set()      # соединения приложений официан�
 waiter_rid = {}      # соединение официанта -> ресторан
 open_requests = []   # заявки, которые официант ещё не отметил выполненными (table — ключ стола)
 _req_counter = [0]
+watch_wearer = {}    # соединение общих часов -> {"watch": номер часов, "name": кто вошёл по PIN ("" — никто)}
+_pin_fails = {}      # (ресторан, часы или "*") -> [неверных PIN, время последней ошибки]
+PIN_MAX_FAILS = 5    # столько ошибок подряд на одних часах, и они ждут PIN_LOCK_S
+PIN_MAX_FAILS_ALL = 20   # столько ошибок на всех часах ресторана (кто-то перебирает, меняя номер часов)
+PIN_LOCK_S = 300
+
+
+def pin_lock_left(key, limit):
+    """Сколько секунд ещё ждать после подбора PIN (0 — можно вводить)."""
+    rec = _pin_fails.get(key)
+    if not rec:
+        return 0
+    since = time.time() - rec[1]
+    if since > PIN_LOCK_S:
+        _pin_fails.pop(key, None)
+        return 0
+    return int(PIN_LOCK_S - since) + 1 if rec[0] >= limit else 0
+
+
+def pin_failed(key):
+    rec = _pin_fails.get(key)
+    if not rec or time.time() - rec[1] > PIN_LOCK_S:
+        rec = _pin_fails[key] = [0, 0]
+    rec[0] += 1
+    rec[1] = time.time()
+    return rec[0]
+
+
+def watches_of(rid):
+    """Общие часы ресторана на связи и кто их сейчас носит (для страницы официанта)."""
+    return sorted(({"watch": v["watch"], "name": v["name"]} for w, v in watch_wearer.items()
+                   if waiter_rid.get(w) == rid), key=lambda x: x["watch"])
 
 
 def for_waiter(obj):
@@ -995,6 +1034,10 @@ def tables_of(rid):
 
 def requests_of(rid):
     return [for_waiter(r) for r in open_requests if key_rid(r["table"]) == rid]
+
+
+async def watches_changed(rid):
+    await broadcast_waiters({"type": "watches", "list": watches_of(rid)}, rid)
 
 
 async def devices_changed():
@@ -2233,11 +2276,18 @@ async def handle(ws, path=None):
                 if role["v"] == "waiter":
                     waiters.add(ws)
                     waiter_rid[ws] = rest
+                    if msg.get("watch"):
+                        # общие часы ресторана: кто их носит, скажет PIN (watch_login)
+                        watch_wearer[ws] = {"watch": str(msg["watch"])[:12], "name": ""}
                     await send_json(ws, {"type": "waiter_init", "requests": requests_of(rest),
                                          "tables": [key_number(k) for k in tables_of(rest)], "name": who,
                                          "all_tables": cabinet.table_numbers(rest) if rest is not None else [],
+                                         "watches": watches_of(rest),
                                          "vapid": webpush.public if webpush else ""})
-                    log("Подключилось приложение официанта" + (f": {who}" if who else ""))
+                    log("Подключилось приложение официанта" + (f": {who}" if who else "")
+                        + (f" (часы {watch_wearer[ws]['watch']})" if ws in watch_wearer else ""))
+                    if ws in watch_wearer:
+                        await watches_changed(rest)
                 else:
                     table = my_table(msg.get("table")) if "table" in msg or fixed_table is not None else table
                     await register_device(table)
@@ -2332,6 +2382,37 @@ async def handle(ws, path=None):
                     log(f"Заявку {rid} (стол {r['table']}) принял: {by}")
                 await broadcast_waiters({"type": "request_taken", "id": rid, "by": by}, rest)
 
+            elif kind == "watch_login":
+                # общие часы: официант вводит свой PIN из кабинета, и сервер знает, кто их сейчас носит
+                pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())[:8]
+                watch = watch_wearer.get(ws, {}).get("watch") or str(msg.get("watch") or "?")[:12]
+                wait = max(pin_lock_left((rest, watch), PIN_MAX_FAILS), pin_lock_left((rest, "*"), PIN_MAX_FAILS_ALL))
+                if wait:
+                    await send_json(ws, {"type": "login_fail", "left": 0, "wait": wait})
+                    continue
+                w = cabinet.waiter_by_pin(rest, pin) if len(pin) == 5 and rest is not None else None
+                if not w:
+                    n = pin_failed((rest, watch))
+                    pin_failed((rest, "*"))
+                    log(f"Часы {watch}: неверный PIN ({n} подряд)")
+                    await send_json(ws, {"type": "login_fail", "left": max(0, PIN_MAX_FAILS - n),
+                                         "wait": pin_lock_left((rest, watch), PIN_MAX_FAILS)})
+                    continue
+                _pin_fails.pop((rest, watch), None)
+                who, waiter_id = w["name"], w["id"]
+                watch_wearer[ws] = {"watch": watch, "name": who}
+                log(f"Часы {watch}: вошёл официант {who}")
+                await send_json(ws, {"type": "login_ok", "name": who})
+                await watches_changed(rest)
+
+            elif kind == "watch_logout":
+                if watch_wearer.get(ws, {}).get("name"):
+                    log(f"Часы {watch_wearer[ws]['watch']}: {watch_wearer[ws]['name']} сдал(а) часы")
+                    watch_wearer[ws]["name"] = ""
+                who, waiter_id = "", None
+                await send_json(ws, {"type": "logout_ok"})
+                await watches_changed(rest)
+
             elif kind == "push_subscribe":
                 # телефон официанта включил уведомления (страница /waiter)
                 ok = bool(webpush) and webpush.subscribe(msg.get("sub"), rest, waiter_id, who)
@@ -2382,6 +2463,8 @@ async def handle(ws, path=None):
             stt_task.cancel()
         waiters.discard(ws)
         waiter_rid.pop(ws, None)
+        if watch_wearer.pop(ws, None) is not None:
+            await watches_changed(rest)
         admins.discard(ws)
         board = fw_by_ws.pop(ws, None) is not None
         gone = [k for k, v in devices.items() if v["ws"] is ws]

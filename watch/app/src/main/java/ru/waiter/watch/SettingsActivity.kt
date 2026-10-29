@@ -9,9 +9,9 @@ import android.widget.ScrollView
 import android.widget.Toast
 
 /**
- * Адрес сервера, пароль официанта и имя. Вводится один раз.
- * Можно не печатать на часах, а передать с компьютера:
- *   adb shell am start -n ru.waiter.watch/.SettingsActivity --es key ПАРОЛЬ --es name Имя [--es server https://...]
+ * Адрес сервера и пароль сервера (WAITER_TOKEN): вводятся один раз при установке часов.
+ * Кто носит часы, говорит PIN официанта на главном экране. Пароль удобнее передать с компьютера
+ * (так делает установщик): adb shell am start -n ru.waiter.watch/.SettingsActivity --es key ПАРОЛЬ [--es server https://...]
  */
 class SettingsActivity : Activity() {
 
@@ -27,17 +27,15 @@ class SettingsActivity : Activity() {
                 .also { col.addView(it) }
         }
         col.addView(Ui.text(this, "Настройки", 18f, bold = true, center = true))
-        val name = field("Ваше имя", cfg.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
         // пароль не показываем и не подставляем: на часах его легко случайно стереть; пустое поле = прежний пароль
-        val key = field(if (cfg.key.isEmpty()) "Пароль официанта" else "Новый пароль (пусто = не менять)", "",
+        val key = field(if (cfg.key.isEmpty()) "Пароль сервера" else "Новый пароль сервера (пусто = не менять)", "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         val server = field("Сервер", cfg.server, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         col.addView(Ui.button(this, "Сохранить", Ui.GREEN) {
-            cfg.name = name.text.toString()
             if (key.text.isNotBlank()) cfg.key = key.text.toString()
             cfg.server = server.text.toString().ifBlank { Prefs.DEFAULT_SERVER }
             if (cfg.key.isEmpty()) {
-                Toast.makeText(this, "Нужен пароль официанта", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Нужен пароль сервера", Toast.LENGTH_SHORT).show()
             } else {
                 WaiterService.start(this, WaiterService.ACTION_RECONNECT)
                 finish()

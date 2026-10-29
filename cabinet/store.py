@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS waiters (
     phone TEXT NOT NULL DEFAULT '',
     code_hash TEXT UNIQUE,
     code_hint TEXT NOT NULL DEFAULT '',
+    pin_hash TEXT,
     active INTEGER NOT NULL DEFAULT 1,
     created INTEGER NOT NULL
 );
@@ -137,6 +138,20 @@ def new_waiter_code():
     return c[:4] + "-" + c[4:]
 
 
+def pin_hash(rid, pin):
+    """PIN часов (5 цифр) уникален внутри ресторана; хранится только sha256 вместе с номером ресторана."""
+    return sha("pin:%s:%s" % (rid, pin))
+
+
+def new_pin():
+    """Случайный PIN из 5 цифр, но не 11111, не 12345 и подобные: их пробуют первыми."""
+    while True:
+        p = "".join(secrets.choice("0123456789") for _ in range(5))
+        steps = {int(b) - int(a) for a, b in zip(p, p[1:])}
+        if len(set(p)) > 2 and steps not in ({1}, {-1}):
+            return p
+
+
 def norm_code(code):
     """«abcd efgh», «ABCD-EFGH» → «ABCD-EFGH»: так код и хранится."""
     c = "".join(ch for ch in code.upper() if ch.isalnum())
@@ -157,6 +172,9 @@ class Store:
         self.db.execute("PRAGMA foreign_keys = ON")
         self.db.execute("PRAGMA journal_mode = WAL")    # Катя сможет читать базу, пока кабинет пишет
         self.db.executescript(SCHEMA)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(waiters)")}
+        if "pin_hash" not in cols:      # база создана до PIN-кодов часов
+            self.db.execute("ALTER TABLE waiters ADD COLUMN pin_hash TEXT")
 
     # ---------------------------------------------------------------- общее
 
@@ -354,7 +372,8 @@ class Store:
     # ---------------------------------------------------------------- официанты
 
     def waiters(self, rid):
-        rows = self.q("SELECT id, name, phone, code_hint, active FROM waiters WHERE restaurant_id = ? ORDER BY name", rid)
+        rows = self.q("SELECT id, name, phone, code_hint, active, pin_hash IS NOT NULL AS has_pin "
+                      "FROM waiters WHERE restaurant_id = ? ORDER BY name", rid)
         links = self.q("SELECT wt.waiter_id, wt.table_id FROM waiter_tables wt JOIN waiters w ON w.id = wt.waiter_id "
                        "WHERE w.restaurant_id = ?", rid)
         for w in rows:
@@ -393,6 +412,22 @@ class Store:
         self.run("UPDATE waiters SET code_hash = ?, code_hint = ? WHERE id = ? AND restaurant_id = ?",
                  sha(code), code[-2:], wid, rid)
         return code
+
+    def new_waiter_pin(self, rid, wid):
+        """Новый PIN для входа на часах; старый перестаёт действовать. Показывается один раз."""
+        with self.tx():
+            taken = {r["pin_hash"] for r in self.q("SELECT pin_hash FROM waiters WHERE restaurant_id = ? AND id != ?",
+                                                    rid, wid)}
+            pin = new_pin()
+            while pin_hash(rid, pin) in taken:
+                pin = new_pin()
+            self.run("UPDATE waiters SET pin_hash = ? WHERE id = ? AND restaurant_id = ?", pin_hash(rid, pin), wid, rid)
+        return pin
+
+    def waiter_by_pin(self, rid, pin):
+        """Для сервера Кати: PIN на часах ресторана → официант."""
+        return self.one("SELECT id, restaurant_id, name FROM waiters WHERE restaurant_id = ? AND pin_hash = ? AND active = 1",
+                        rid, pin_hash(rid, str(pin or "")))
 
     def waiter_by_code(self, code):
         """Для сервера Кати, часов и приложения официанта (этапы 2–3): код → официант и ресторан."""

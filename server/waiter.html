@@ -75,6 +75,7 @@
 
   <section>
     <h2>Заявки гостей</h2>
+    <div id="watches" class="muted" style="display:none"></div>
     <div id="requests"><div class="empty">Новых заявок нет</div></div>
   </section>
 
@@ -133,6 +134,13 @@ $("sound").addEventListener("click", () => { enableSound(); ding(); });
 document.addEventListener("click", enableSound, { once: true });
 
 // ---------- заявки ----------
+// общие часы ресторана: кто сейчас в каких (официант входит на часах по PIN)
+function renderWatches(list) {
+  const el = $("watches");
+  el.style.display = list.length ? "block" : "none";
+  el.textContent = "Часы: " + list.map((w) => w.name || "никто не вошёл").join(", ");
+}
+
 function renderRequests() {
   const box = $("requests");
   box.innerHTML = "";
@@ -295,6 +303,7 @@ function connect() {
       myName = m.name || ""; cabinetTables = (m.all_tables || []).map(String);
       $("title").textContent = myName ? "Официант · " + myName : "Официант";
       VAPID = m.vapid || ""; updatePush();
+      renderWatches(m.watches || []);
       renderRequests(); renderTables();
     } else if (m.type === "request") {
       requests.push(Object.assign({ fresh: true }, m));
@@ -304,6 +313,8 @@ function connect() {
       const r = requests.find((x) => x.id === m.id); if (r) { r.taken_by = m.by; renderRequests(); }
     } else if (m.type === "request_done") {
       requests = requests.filter((r) => r.id !== m.id); renderRequests(); closeNotification(m.id);
+    } else if (m.type === "watches") {
+      renderWatches(m.list || []);
     } else if (m.type === "devices") {
       online = new Set((m.tables || []).map(String)); renderTables();
     } else if (m.type === "error" && m.where === "auth") {
