@@ -1571,6 +1571,9 @@ async def free_step(heard, reply, state, before, sess, model_key):
     via = f"chat_{model_key}"
     notes = []
     state2 = copy.deepcopy(before)
+    for k in ("sections", "want_pick"):
+        if k in state:      # «Коктейли у нас авторские, …» — «авторские»; «хочу кофе» — «капучино»
+            state2[k] = copy.deepcopy(state[k])
     if state.get("allergens"):
         state2["allergens"] = list(state["allergens"])   # «у меня аллергия на орехи» правила уже запомнили
     head, tail, actions, order_items = [], [], [], []

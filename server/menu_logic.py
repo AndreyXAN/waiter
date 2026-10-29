@@ -728,6 +728,7 @@ class Assistant:
 
     def _answer(self, text, state=None):
         state = state if state is not None else {}
+        want_pick = state.pop("want_pick", False)
         toks = tokens(text)
         raw_toks = list(toks)
 
@@ -1096,6 +1097,12 @@ class Assistant:
                  "пожалуйста" in toks or
                  (toks[0] in ("и", "еще") and state.get("orders"))):     # «и капучино» после заказа
             request_mode = True
+        if dish and not request_mode and want_pick and dish.category in self.drink_cats and len(toks) <= 4 and \
+                not asks(toks) and not self.is_cancel(toks):
+            # «Хочу кофе» — «Какой?» — «Капучино»: гость выбрал, это заказ
+            r = self.request_reply(f"хочу {dish.name}", tokens(f"хочу {dish.name}"), state)
+            if r:
+                return self.remember(r, state, dish)
         if dish and not request_mode and dish.id in state.get("suggested", []) and len(toks) <= 6 and \
                 any(t in APPROVE_WORDS for t in toks) and "?" not in text and \
                 not asks(toks) and not self.is_cancel(toks):
@@ -1974,6 +1981,7 @@ class Assistant:
             items.append((d, qty))
 
         if vague and not (items or services or missing or dup):
+            state["want_pick"] = True     # «хочу кофе» -> перечень; следующее «капучино» — заказ
             return None
         services += [v for v in vague if v not in services]   # «карбонару и кофе»: кофе уточнит официант
         actions = []
