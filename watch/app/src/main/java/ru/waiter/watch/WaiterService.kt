@@ -55,7 +55,8 @@ class WaiterService : Service() {
     private val remind = object : Runnable {
         override fun run() {
             // никто не нажал «Принял» за минуту: напоминаем короткой вибрацией, не больше трёх раз
-            val pending = Store.requests.filter { it.takenBy.isEmpty() && it.reminders < REMINDERS }
+            val pending = if (Store.waiter.isEmpty()) emptyList()
+                          else Store.requests.filter { it.takenBy.isEmpty() && it.reminders < REMINDERS }
             if (pending.isNotEmpty()) {
                 pending.forEach { it.reminders++ }
                 vibrate(longArrayOf(0, 250, 150, 250))
@@ -93,6 +94,8 @@ class WaiterService : Service() {
             ACTION_TAKE -> take(id)
             ACTION_DONE -> done(id)
             ACTION_RECONNECT -> { authFailed = false; reconnectNow() }
+            ACTION_LOGIN -> login(intent.getStringExtra(EXTRA_PIN) ?: "")
+            ACTION_LOGOUT -> logout()
         }
         return START_STICKY
     }
@@ -123,7 +126,8 @@ class WaiterService : Service() {
         ws = client.newWebSocket(Request.Builder().url(url).build(), object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) = post(my) {
                 backoff = 2000L
-                webSocket.send(JSONObject().put("type", "hello").put("role", "waiter").toString())
+                webSocket.send(JSONObject().put("type", "hello").put("role", "waiter")
+                    .put("watch", Prefs(this@WaiterService).watchId).toString())
                 Store.setStatus(true, "На связи")
             }
 
@@ -186,23 +190,53 @@ class WaiterService : Service() {
                 var fresh = false
                 list.forEach { r ->
                     if (seen.add(r.uid)) fresh = true
-                    showRequest(r, silent = true)
+                    if (Store.waiter.isNotEmpty()) showRequest(r, silent = true)
                 }
-                if (fresh) alert()
+                if (fresh && Store.waiter.isNotEmpty()) alert()
+                // после обрыва связи сервер не помнит, кто в часах: входим снова тем же PIN
+                val pin = Prefs(this).pin
+                if (pin.isNotEmpty()) login(pin, quiet = true) else Store.waiter = ""
+                Store.changed()
+            }
+            "login_ok" -> {
+                val first = Store.waiter.isEmpty()
+                Store.waiter = m.optString("name")
+                Store.loginBusy = false
+                Store.loginMsg = ""
+                Prefs(this).pin = pendingPin
+                if (first) {
+                    Store.requests.forEach { showRequest(it, silent = true) }
+                    if (Store.requests.any { it.takenBy.isEmpty() }) alert()
+                }
+                Store.changed()
+            }
+            "login_fail" -> {
+                Store.loginBusy = false
+                Prefs(this).pin = ""
+                Store.waiter = ""
+                cancelRequestNotifications()
+                val wait = m.optInt("wait")
+                Store.loginMsg = when {
+                    wait > 0 -> "Много ошибок. Подождите ${(wait + 59) / 60} мин"
+                    else -> "Неверный PIN. Осталось попыток: ${m.optInt("left")}"
+                }
                 Store.changed()
             }
             "request" -> {
                 val r = Req.from(m)
                 Store.requests.removeAll { it.id == r.id }
                 Store.requests.add(r)
-                showRequest(r, silent = false)
-                if (seen.add(r.uid)) alert(r.alert)
+                // часы никто не носит (не вошли по PIN): не вибрируем, заявка видна после входа
+                if (Store.waiter.isNotEmpty()) {
+                    showRequest(r, silent = false)
+                    if (seen.add(r.uid)) alert(r.alert)
+                }
                 Store.changed()
             }
             "request_taken" -> {
                 val r = Store.find(m.optInt("id")) ?: return
                 r.takenBy = m.optString("by")
-                showRequest(r, silent = true)
+                if (Store.waiter.isNotEmpty()) showRequest(r, silent = true)
                 Store.changed()
             }
             "request_done" -> {
@@ -213,18 +247,55 @@ class WaiterService : Service() {
             }
             "error" -> if (m.optString("where") == "auth") {
                 authFailed = true
-                Store.setStatus(false, "Нужен пароль официанта")
+                val msg = m.optString("message")
+                Store.setStatus(false, when {
+                    msg.contains("попыток") -> "Много неверных паролей, подождите 15 минут"
+                    msg.contains("неверный") -> "Пароль не подошёл"
+                    else -> "Это не пароль официанта"
+                })
                 gen++
                 ws?.cancel()
             }
         }
     }
 
+    // ---------- вход по PIN и «Сдать часы» ----------
+
+    private var pendingPin = ""
+
+    private fun login(pin: String, quiet: Boolean = false) {
+        if (pin.length != 5) return
+        pendingPin = pin
+        if (!Store.online || ws?.send(JSONObject().put("type", "watch_login").put("pin", pin).toString()) != true) {
+            if (!quiet) {
+                Store.loginMsg = "Нет связи с сервером"
+                Store.changed()
+            }
+            return
+        }
+        Store.loginBusy = !quiet
+        Store.changed()
+    }
+
+    private fun logout() {
+        Prefs(this).pin = ""
+        Store.waiter = ""
+        Store.loginMsg = ""
+        cancelRequestNotifications()
+        if (Store.online) ws?.send(JSONObject().put("type", "watch_logout").toString())
+        Store.changed()
+    }
+
+    private fun cancelRequestNotifications() {
+        val nm = getSystemService(NotificationManager::class.java)
+        Store.requests.forEach { nm.cancel(NOTIF_BASE + it.id) }
+    }
+
     // ---------- кнопки «Принял» и «Выполнено» ----------
 
     private fun take(id: Int) {
         val r = Store.find(id) ?: return
-        val name = Prefs(this).name.ifEmpty { "официант" }
+        val name = Store.waiter.ifEmpty { "официант" }
         if (send(JSONObject().put("type", "request_take").put("id", id).put("name", name))) {
             r.takenBy = name
             showRequest(r, silent = true)
@@ -311,7 +382,8 @@ class WaiterService : Service() {
 
     private fun statusNotification(): Notification {
         val n = Store.requests.size
-        val text = Store.status + if (n > 0) " · заявок: $n" else ""
+        val who = if (Store.waiter.isEmpty()) "Ждут PIN" else Store.waiter
+        val text = "$who · " + Store.status + if (n > 0) " · заявок: $n" else ""
         return NotificationCompat.Builder(this, CH_STATUS)
             .setSmallIcon(R.drawable.ic_bell)
             .setContentTitle("Катя: заявки")
@@ -333,7 +405,10 @@ class WaiterService : Service() {
         const val ACTION_TAKE = "ru.waiter.watch.TAKE"
         const val ACTION_DONE = "ru.waiter.watch.DONE"
         const val ACTION_RECONNECT = "ru.waiter.watch.RECONNECT"
+        const val ACTION_LOGIN = "ru.waiter.watch.LOGIN"
+        const val ACTION_LOGOUT = "ru.waiter.watch.LOGOUT"
         const val EXTRA_ID = "id"
+        const val EXTRA_PIN = "pin"
         private const val CH_REQ = "requests"
         private const val CH_STATUS = "status"
         private const val NOTIF_STATUS = 1
@@ -341,9 +416,10 @@ class WaiterService : Service() {
         private const val REMIND_MS = 60_000L
         private const val REMINDERS = 3
 
-        fun start(ctx: Context, action: String? = null, id: Int = -1) {
+        fun start(ctx: Context, action: String? = null, id: Int = -1, pin: String? = null) {
             val i = Intent(ctx, WaiterService::class.java)
             if (action != null) i.setAction(action).putExtra(EXTRA_ID, id)
+            if (pin != null) i.putExtra(EXTRA_PIN, pin)
             ContextCompat.startForegroundService(ctx, i)
         }
     }

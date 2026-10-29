@@ -1,6 +1,7 @@
 package ru.waiter.watch
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.text.InputType
 import android.widget.EditText
@@ -8,26 +9,16 @@ import android.widget.ScrollView
 import android.widget.Toast
 
 /**
- * Адрес сервера, пароль официанта и имя. Вводится один раз.
- * Можно не печатать на часах, а передать с компьютера:
- *   adb shell am start -n ru.waiter.watch/.SettingsActivity --es key ПАРОЛЬ --es name Имя [--es server https://...]
+ * Адрес сервера и пароль сервера (WAITER_TOKEN): вводятся один раз при установке часов.
+ * Кто носит часы, говорит PIN официанта на главном экране. Пароль удобнее передать с компьютера
+ * (так делает установщик): adb shell am start -n ru.waiter.watch/.SettingsActivity --es key ПАРОЛЬ [--es server https://...]
  */
 class SettingsActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val cfg = Prefs(this)
-
-        val fromAdb = intent.getStringExtra("key")
-        if (fromAdb != null) {
-            cfg.key = fromAdb
-            intent.getStringExtra("name")?.let { cfg.name = it }
-            intent.getStringExtra("server")?.let { cfg.server = it }
-            WaiterService.start(this, WaiterService.ACTION_RECONNECT)
-            Toast.makeText(this, "Настройки сохранены", Toast.LENGTH_SHORT).show()
-            finish()
-            return
-        }
+        if (saveFromAdb(intent)) return
 
         val col = Ui.column(this)
         fun field(label: String, value: String, type: Int): EditText {
@@ -36,20 +27,39 @@ class SettingsActivity : Activity() {
                 .also { col.addView(it) }
         }
         col.addView(Ui.text(this, "Настройки", 18f, bold = true, center = true))
-        val name = field("Ваше имя", cfg.name, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_WORDS)
-        val key = field("Пароль официанта", cfg.key, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        // пароль не показываем и не подставляем: на часах его легко случайно стереть; пустое поле = прежний пароль
+        val key = field(if (cfg.key.isEmpty()) "Пароль сервера" else "Новый пароль сервера (пусто = не менять)", "",
+            InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
         val server = field("Сервер", cfg.server, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         col.addView(Ui.button(this, "Сохранить", Ui.GREEN) {
-            cfg.name = name.text.toString()
-            cfg.key = key.text.toString()
+            if (key.text.isNotBlank()) cfg.key = key.text.toString()
             cfg.server = server.text.toString().ifBlank { Prefs.DEFAULT_SERVER }
             if (cfg.key.isEmpty()) {
-                Toast.makeText(this, "Нужен пароль официанта", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "Нужен пароль сервера", Toast.LENGTH_SHORT).show()
             } else {
                 WaiterService.start(this, WaiterService.ACTION_RECONNECT)
                 finish()
             }
         })
         setContentView(ScrollView(this).apply { addView(col) })
+    }
+
+    // экран настроек уже открыт, а с компьютера пришли новые: берём их, а не ждём onCreate
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        saveFromAdb(intent)
+    }
+
+    private fun saveFromAdb(i: Intent): Boolean {
+        val key = i.getStringExtra("key")?.trim() ?: return false
+        val cfg = Prefs(this)
+        if (key.isNotEmpty()) cfg.key = key
+        i.getStringExtra("name")?.let { cfg.name = it }
+        i.getStringExtra("server")?.let { cfg.server = it }
+        WaiterService.start(this, WaiterService.ACTION_RECONNECT)
+        Toast.makeText(this, if (key.isEmpty()) "Пароль пустой, не сохранён" else "Настройки сохранены",
+            Toast.LENGTH_SHORT).show()
+        finish()
+        return true
     }
 }

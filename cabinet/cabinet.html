@@ -262,7 +262,7 @@ async function overview(pane) {
     <div class="card"><h2>С чего начать</h2><div class="list">
       ${steps.map(([done, text, t]) => `<div class="item"><div class="grow ${done ? "good" : ""}">${done ? "✓" : "○"} ${text}</div>
         ${done ? "" : `<button class="small" data-go="${t}">Перейти</button>`}</div>`).join("")}</div></div>
-    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Катя отвечает гостям по меню, включённому здесь. Ключ платы вписывается в настройки платы вместо пароля устройства. Личный код официанта — его пароль на странице официанта и в приложении на часах.</p>`;
+    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Катя отвечает гостям по меню, включённому здесь. Ключ платы вписывается в настройки платы вместо пароля устройства. Личный код официанта — его пароль на странице официанта; PIN из 5 цифр — вход на общих часах ресторана.</p>`;
   pane.querySelectorAll("[data-go]").forEach(b => b.onclick = () => { tab = b.dataset.go; reload(); });
 }
 
@@ -321,7 +321,7 @@ async function waiters(pane) {
   pane.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Официанты (${ws.length})</h2><button class="primary" id="add">Добавить официанта</button></div>
     <div class="card"><div class="list">${ws.length ? ws.map(w => `<div class="item"><div class="grow">
         <b>${esc(w.name)}</b>${w.active ? "" : ` <span class="warn">не работает</span>`}
-        <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}${w.table_ids.length ? "столы: " + w.table_ids.map(tname).filter(Boolean).map(esc).join(", ") : "все столы"} · код …${esc(w.code_hint)}</div></div>
+        <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}${w.table_ids.length ? "столы: " + w.table_ids.map(tname).filter(Boolean).map(esc).join(", ") : "все столы"} · код …${esc(w.code_hint)} · ${w.has_pin ? "PIN часов есть" : `<span class="warn">нет PIN часов</span>`}</div></div>
         <button class="small" data-id="${w.id}">Изменить</button></div>`).join("")
       : `<p class="muted">Официантов пока нет. У каждого будет личный код: им официант входит в приложение на телефоне и на часах.</p>`}</div></div>`;
   document.getElementById("add").onclick = () => waiterDialog(null);
@@ -335,13 +335,13 @@ function waiterDialog(w) {
     <div><div class="muted" style="margin-bottom:6px">Столы официанта (не выбраны — заявки со всех столов)</div>
     <div class="chips" id="chips">${tablesCache.map(t => `<span class="chip ${sel.has(t.id) ? "on" : ""}" data-t="${t.id}">${esc(t.number)}</span>`).join("") || `<span class="muted">Сначала добавьте столы.</span>`}</div></div>
     ${w ? `<label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" name="active" style="width:auto" ${w.active ? "checked" : ""}> Работает (получает заявки)</label>
-      <div class="row"><button type="button" id="code">Новый код входа</button><button type="button" class="danger" id="del">Удалить</button></div>` : ""}`,
+      <div class="row"><button type="button" id="code">Новый код входа</button><button type="button" id="pin">${w.has_pin ? "Новый PIN часов" : "Выдать PIN часов"}</button><button type="button" class="danger" id="del">Удалить</button></div>` : ""}`,
     async d => {
       const body = { name: d.name, phone: d.phone, table_ids: [...sel], active: w ? !!d.active : true };
       if (w) { await api("PUT", R() + "/waiters/" + w.id, body); reload(); return; }
       const r = await api("POST", R() + "/waiters", body);
       document.getElementById("dlg").close(); await reload();
-      showSecret("Код входа: " + body.name, r.code, "Код показывается один раз. Передайте его официанту: им он войдёт в приложение на телефоне и на часах. Потерянный код можно заменить новым.");
+      showSecret("Код входа и PIN: " + body.name, "код " + r.code + " · PIN " + r.pin, "Показываются один раз, передайте их официанту. Код — вход в приложение на телефоне. PIN из 5 цифр — вход на общих часах ресторана: официант вводит его, когда надевает часы. Потерянные код и PIN можно заменить новыми.");
       return false;
     });
   document.getElementById("chips").onclick = ev => {
@@ -353,6 +353,11 @@ function waiterDialog(w) {
     if (!confirm("Старый код перестанет работать. Продолжить?")) return;
     try { const r = await api("POST", R() + "/waiters/" + w.id + "/code"); document.getElementById("dlg").close(); await reload();
           showSecret("Новый код: " + w.name, r.code, "Код показывается один раз. Старый код больше не действует."); } catch (e) { fail(e); }
+  };
+  document.getElementById("pin").onclick = async () => {
+    if (w.has_pin && !confirm("Старый PIN перестанет работать. Продолжить?")) return;
+    try { const r = await api("POST", R() + "/waiters/" + w.id + "/pin"); document.getElementById("dlg").close(); await reload();
+          showSecret("PIN часов: " + w.name, r.pin, "PIN показывается один раз. Им официант входит на общих часах ресторана, когда их надевает."); } catch (e) { fail(e); }
   };
   document.getElementById("del").onclick = async () => {
     if (!confirm("Удалить официанта " + w.name + "?")) return;

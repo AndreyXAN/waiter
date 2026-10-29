@@ -432,7 +432,7 @@ class Handler(BaseHTTPRequestHandler):
                 name, phone, ids = self.waiter_fields(self.json_body())
                 need(len(store.waiters(rid)) < 300, "Слишком много официантов.")
                 wid, code = store.add_waiter(rid, name, phone, ids)
-                return self.send(HTTPStatus.OK, {"id": wid, "code": code})
+                return self.send(HTTPStatus.OK, {"id": wid, "code": code, "pin": store.new_waiter_pin(rid, wid)})
         if parts and parts[0].isdigit():
             wid = int(parts[0])
             need(store.waiter(rid, wid), "Нет такого официанта.", HTTPStatus.NOT_FOUND)
@@ -446,6 +446,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(HTTPStatus.OK, {"ok": True})
             if parts[1:] == ["code"] and method == "POST":
                 return self.send(HTTPStatus.OK, {"code": store.new_waiter_code(rid, wid)})
+            if parts[1:] == ["pin"] and method == "POST":
+                return self.send(HTTPStatus.OK, {"pin": store.new_waiter_pin(rid, wid)})
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_menu(self, method, user, rid, parts):

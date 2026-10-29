@@ -48,6 +48,9 @@ object Store {
         private set
     var status = "Нет связи"
         private set
+    var waiter = ""          // кто вошёл на часах по PIN ("" — никто, часы ждут PIN)
+    var loginMsg = ""        // ответ на последний PIN: «неверный PIN …», «подождите …»
+    var loginBusy = false    // PIN отправлен, ждём ответа сервера
 
     private val main = Handler(Looper.getMainLooper())
     private val listeners = mutableSetOf<() -> Unit>()
@@ -65,7 +68,7 @@ object Store {
     fun find(id: Int) = requests.firstOrNull { it.id == id }
 }
 
-/** Настройки: адрес сервера, пароль официанта, имя (его видят другие официанты после «Принял»). */
+/** Настройки часов: адрес сервера и пароль сервера (один раз при установке), PIN вошедшего официанта. */
 class Prefs(ctx: Context) {
     private val p = ctx.getSharedPreferences("cfg", Context.MODE_PRIVATE)
 
@@ -78,6 +81,13 @@ class Prefs(ctx: Context) {
     var name: String
         get() = p.getString("name", "") ?: ""
         set(v) = p.edit().putString("name", v.trim()).apply()
+    // PIN хранится, только пока официант не сдал часы: чтобы после обрыва связи войти снова самим
+    var pin: String
+        get() = p.getString("pin", "") ?: ""
+        set(v) = p.edit().putString("pin", v).apply()
+    val watchId: String
+        get() = p.getString("watch_id", null) ?: java.util.UUID.randomUUID().toString().take(6)
+            .also { p.edit().putString("watch_id", it).apply() }
     var askedBattery: Boolean
         get() = p.getBoolean("asked_battery", false)
         set(v) = p.edit().putBoolean("asked_battery", v).apply()

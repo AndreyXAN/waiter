@@ -45,6 +45,24 @@ object Ui {
         setOnClickListener { onClick() }
     }
 
+    /** Клавиша цифровой клавиатуры PIN: три в ряд помещаются на круглом экране. */
+    fun key(ctx: Context, s: String, onClick: () -> Unit) = Button(ctx).apply {
+        text = s
+        textSize = 17f
+        setTextColor(Color.WHITE)
+        setPadding(0, 0, 0, 0)
+        if (s.isNotEmpty()) {
+            background = GradientDrawable().apply { cornerRadius = dp(ctx, 18).toFloat(); setColor(0xFF37474F.toInt()) }
+            setOnClickListener { onClick() }
+        } else {
+            background = null
+        }
+        layoutParams = LinearLayout.LayoutParams(0, dp(ctx, 36), 1f).apply {
+            val m = dp(ctx, 2)
+            setMargins(m, m, m, m)
+        }
+    }
+
     fun card(ctx: Context) = LinearLayout(ctx).apply {
         orientation = LinearLayout.VERTICAL
         val p = dp(ctx, 10)

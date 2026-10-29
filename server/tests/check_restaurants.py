@@ -55,7 +55,8 @@ def make_cabinet(tmp):
         mid = st.add_menu(rid, "m.xlsx", "m.xlsx", 1, True, {}, None)
         st.activate_menu(rid, mid)
         tid = st.add_table(rid, "5" if rid == 1 else "3")
-        keys[rid] = {"device": st.new_table_key(rid, tid), "waiter": st.add_waiter(rid, "Офик %d" % rid)[1]}
+        wid, code = st.add_waiter(rid, "Офик %d" % rid)
+        keys[rid] = {"device": st.new_table_key(rid, tid), "waiter": code, "pin": st.new_waiter_pin(rid, wid)}
     st.update_restaurant(2, {"assistant": "Маша", "greeting": "Привет из учебного ресторана!"})
     return keys
 
@@ -206,6 +207,44 @@ async def run(port, keys):
     bad = await connect(port, "tbl_wrong")
     e = await bad.wait("error")
     check(e and e.get("where") == "auth", "неверный ключ платы не пускают")
+
+    # общие часы ресторана 1 (общий пароль официанта): официант входит по PIN из кабинета
+    wt = await connect(port, "wai-legacy")
+    await wt.send({"type": "hello", "role": "waiter", "watch": "w1"})
+    await wt.wait("waiter_init")
+    wv = await wl.wait("watches", pred=lambda m: any(x["watch"] == "w1" for x in m["list"]))
+    check(wv and wv["list"][0]["name"] == "", "страница официанта видит часы, в которые никто не вошёл")
+    await wt.send({"type": "watch_login", "pin": keys[2]["pin"]})
+    f = await wt.wait("login_fail")
+    check(f and f["left"] == 4, "PIN официанта другого ресторана на этих часах не подходит")
+    await wt.send({"type": "watch_login", "pin": keys[1]["pin"]})
+    ok = await wt.wait("login_ok")
+    check(ok and ok["name"] == "Офик 1", "вход на часах по PIN")
+    wv = await wl.wait("watches", pred=lambda m: any(x["name"] == "Офик 1" for x in m["list"]))
+    check(wv is not None, "страница официанта видит, кто носит часы")
+    await dl.send({"type": "text", "table": "7", "text": "Позовите официанта"})
+    q = await wt.wait("request")
+    await wt.send({"type": "request_take", "id": q["id"], "name": "кто-то"})
+    tk = await wl.wait("request_taken", pred=lambda m: m["id"] == q["id"])
+    check(tk and tk["by"] == "Офик 1", "«Принял» с часов — от имени вошедшего официанта")
+    await wt.send({"type": "watch_logout"})
+    check(await wt.wait("logout_ok") is not None, "«Сдать часы»")
+    wv = await wl.wait("watches", pred=lambda m: any(x["watch"] == "w1" and not x["name"] for x in m["list"]))
+    check(wv is not None, "после «Сдать часы» в них снова никто не вошёл")
+    wb = await connect(port, "wai-legacy")
+    await wb.send({"type": "hello", "role": "waiter", "watch": "w2"})
+    await wb.wait("waiter_init")
+    last = None
+    for _ in range(5):
+        await wb.send({"type": "watch_login", "pin": "00000"})      # такой PIN кабинет не выдаёт
+        last = await wb.wait("login_fail")
+    check(last and last["left"] == 0 and last["wait"] > 0, "после 5 неверных PIN часы ждут")
+    await wb.send({"type": "watch_login", "pin": keys[1]["pin"]})
+    f = await wb.wait("login_fail")
+    check(f and f["wait"] > 0, "пока часы ждут, не подходит даже верный PIN")
+    await d0.send({"type": "watch_login", "pin": keys[1]["pin"]})
+    e = await d0.wait("error")
+    check(e and e.get("where") == "auth", "плата не может входить по PIN")
 
 
 async def run_without_cabinet(port, keys):
