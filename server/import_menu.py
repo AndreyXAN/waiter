@@ -5,6 +5,9 @@
     лист «Меню»          Раздел | Фирм. | Блюдо | Примерный состав | Выход | Цена
     лист «Подача»        Раздел | Фирм. | Блюдо | Как презентовать гостю | Цена
     лист «Вино к блюдам» Раздел | Фирм. | Блюдо | Вино | Сорт · стиль · страна | Бутылка 750 мл | Бокал 150 мл | Почему подходит
+    лист «Бар»           Раздел | Фирм. | Напиток | Состав | Откуда состав | Объём | Цена | Цена, пояснение |
+                         Как презентовать гостю | Другие названия | Уточнить при заказе | Аллергены | Алкоголь |
+                         Проверить у бармена   (необязательный)
 
 Запуск:  python import_menu.py Меню_Династия_для_официантов.xlsx          (получится menu.xlsx рядом)
          python import_menu.py исходник.xlsx --out menu.xlsx --name 'ресторан «Династия»'
@@ -155,6 +158,34 @@ def wine_name(raw):
                   s(raw)).strip()
 
 
+def bar_rows(wb, problems):
+    """Лист «Бар»: напитки. Аллергены и «алкоголь» берём из листа, а не выводим по словам."""
+    out = []
+    for r in rows(wb, "Бар"):
+        (section, star, name, comp, source, vol, price, note, pitch, aliases, options, allergens, alcohol,
+         check) = (list(r) + [None] * 14)[:14]
+        name = s(name)
+        try:
+            price = int(float(price))
+        except (TypeError, ValueError):
+            problems.append(f"нет цены: {name}")
+            price = 0
+        features = ["содержит алкоголь" if s(alcohol).lower() == "да" else "без алкоголя"]
+        if has_any(f"{name}. {comp}", SPICY, NOT_SPICY):
+            features.append("острое")
+        if not pitch:
+            problems.append(f"нет фразы для подачи: {name}")
+        out.append({
+            "Название": name, "Категория": s(section), "Состав": s(comp), "Аллергены": s(allergens),
+            "Цена, ₽": price, "Вес / объём": s(vol), "Цена за": "", "Цена, пояснение": s(note), "Приготовление": "",
+            "История": s(pitch), "Хит": "да" if s(star) else "нет", "Доступно": "да",
+            "Особенности": ", ".join(features), "Внешний код (iiko)": "", "Уточнить при заказе": s(options),
+            "Другие названия": s(aliases), "Вино к блюду": "", "Почему это вино": "",
+            "_примерный": s(source).lower().startswith("пример"), "_проверить": s(check),
+        })
+    return out
+
+
 def rows(wb, sheet):
     if sheet not in wb.sheetnames:
         return []
@@ -254,6 +285,14 @@ def convert(src, out, venue_name):
             "Вино к блюду": "", "Почему это вино": "",
         })
 
+    # барная карта: из листа «Бар» (если есть)
+    drinks = bar_rows(wb, problems)
+    for d in drinks:
+        if d["Название"] in names:
+            problems.append(f"повтор названия: {d['Название']}")
+        names.add(d["Название"])
+    dishes += drinks
+
     # ---- запись
     ow = openpyxl.Workbook()
     ws = ow.active
@@ -285,20 +324,28 @@ def convert(src, out, venue_name):
     hp = ow.create_sheet("Справка")
     notes = [
         f"Меню сделано из файла «{src.split('/')[-1]}» скриптом import_menu.py.",
-        f"Блюд: {len(menu)}, вин: {len(wines)} (винная карта собрана из листа «Вино к блюдам»).",
+        f"Блюд: {len(menu)}, вин: {len(wines)} (винная карта собрана из листа «Вино к блюдам»), "
+        f"напитков бара: {len(drinks)} (лист «Бар»).",
         "ПРОВЕРИТЬ С ШЕФОМ: колонки «Аллергены» и «Особенности» (вегетарианское, острое, алкоголь) "
         "выведены автоматически по словам в составе. Составы в исходнике помечены как примерные.",
         "«Блюдо на огне»: цена за 100 г сырого веса (колонка «Цена за»), порция от 300 г.",
-        "Чего нет в исходнике: напитков (кофе, чай, лимонады, пиво, крепкое), стоп-листа, способов приготовления.",
+        ("ПРОВЕРИТЬ С БАРМЕНОМ: у " + str(sum(d["_примерный"] for d in drinks)) + " напитков состав примерный "
+         "(в меню его нет, составлен по названию); фразы для гостя написаны по названию и составу; "
+         "аллергены напитков проставлены вручную. Список ниже." if drinks else
+         "Чего нет в исходнике: напитков (кофе, чай, лимонады, пиво, крепкое)."),
+        "Чего нет в исходнике: стоп-листа, способов приготовления.",
         "Колонки не переименовывать. Пустые «Доступно» = в наличии; «нет» = в стоп-листе.",
-    ] + ([f"Замечания к исходнику: {p}" for p in problems] or ["Замечаний к исходнику нет."])
+    ] + ([f"Замечания к исходнику: {p}" for p in problems] or ["Замечаний к исходнику нет."]) + \
+        [f"Бар, проверить: {d['Название']}: " + "; ".join(x for x in (
+            "состав примерный" if d["_примерный"] else "", d["_проверить"]) if x)
+         for d in drinks if d["_примерный"] or d["_проверить"]]
     for n in notes:
         hp.append([n])
     hp.column_dimensions["A"].width = 120
     for row in hp.iter_rows():
         row[0].alignment = Alignment(wrap_text=True)
     ow.save(out)
-    return len(menu), len(wines), problems
+    return len(menu), len(wines), len(drinks), problems
 
 
 def main():
@@ -307,8 +354,8 @@ def main():
     ap.add_argument("--out", default="menu.xlsx")
     ap.add_argument("--name", default="ресторан «Династия»")
     a = ap.parse_args()
-    n, w, problems = convert(a.src, a.out, a.name)
-    print(f"Готово: {a.out}, блюд {n}, вин {w}")
+    n, w, b, problems = convert(a.src, a.out, a.name)
+    print(f"Готово: {a.out}, блюд {n}, вин {w}, напитков бара {b}")
     for p in problems:
         print("  замечание:", p)
 

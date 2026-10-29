@@ -1373,7 +1373,8 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     ids = chat_cards(heard, reply, state, history)[:5 if eco else 8]
     cards = "\n".join(dish_card(bot.by_id[i]) for i in ids)
     draft = reply.text if reply.intent not in ("out_of_scope", "unclear") else f"{reply.text} (программа не поняла фразу)"
-    persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
+    persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", ""),
+               "bar": bool(getattr(bot, "drink_cats", None))}
     brain = llm
     if model_key.startswith("giga"):
         brain = giga
@@ -1407,7 +1408,8 @@ async def chat_step(heard, reply, state, before, sess, model_key):
         return reply, via + "_kept", usage   # фраза из «Подачи» дословно (кроме «между рибаем и мачете»)
     if do == "say":
         text = trim_spoken(" ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split()))
-        why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
+        why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes] + bot.categories,
+                         [bot.by_id[i].name for i in ids])
         if why:
             log(f"   разговор: ответ отклонён ({why}): {text!r}")
             usage = dict(usage, rejected=f"{why}: {text}")   # для проверки на тестовых столах
@@ -1468,6 +1470,15 @@ def free_menu_text(heard):
                                                  else d.name)
     if not full:
         return "Разделы: " + "; ".join(groups) + ". Нужные блюда — в карточках."
+    # барная карта большая: полностью шлём либо бар (гость про напитки), либо кухню, другое — только разделами
+    bar = set(getattr(bot, "drink_cats", None) or [])
+    if bar:
+        toks = tokens(heard)
+        about_bar = bool(bot.drink_word(toks)) or any(c in bar for c in bot.match_categories(toks)) or \
+            any(w in low for w in ("выпит", "попит", "бар", "крепк", "покрепч", "безалког"))
+        lines = [f"{c}: " + "; ".join(n) for c, n in groups.items() if (c in bar) == about_bar]
+        rest = [c for c in groups if (c in bar) != about_bar]
+        return "\n".join(lines) + ("\nЕщё разделы (блюда в карточках): " + "; ".join(rest) if rest else "")
     return "\n".join(f"{c}: " + "; ".join(n) for c, n in groups.items())
 
 
@@ -1541,7 +1552,8 @@ async def free_step(heard, reply, state, before, sess, model_key):
     ids += [i for i in getattr(reply, "dish_ids", None) or [] if i not in ids][:3]
     cards = "\n".join(free_card(bot.by_id[i]) for i in ids[:7])
     ordered = ", ".join(f"{o['name']} × {o.get('qty', 1)}" for o in before.get("orders") or [])
-    persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", "")}
+    persona = {"name": bot.assistant_name.split(",")[0].strip() or "Катя", "venue": venue.get("name", ""),
+               "bar": bool(getattr(bot, "drink_cats", None))}
     brain = giga if model_key.startswith("giga") else llm
     if not brain:
         return None, f"chat_{model_key}_error", {"error": "модель не подключена"}
@@ -1659,7 +1671,8 @@ async def free_step(heard, reply, state, before, sess, model_key):
     if say:
         # «а дорадо большая?» — гость спрашивает про размер: вес назвать можно
         q_size = heard + (" вес" if has_word(toks, "больш", "маленьк", "размер", "наем", "наед", "хватит") else "")
-        why = check_chat(q_size, reply.text, cards, say, [d.name for d in bot.dishes], [bot.by_id[i].name for i in ids])
+        why = check_chat(q_size, reply.text, cards, say, [d.name for d in bot.dishes] + bot.categories,
+                         [bot.by_id[i].name for i in ids])
         low = say.lower().replace("ё", "е")
         if not why and any(w in low for w in FREE_BANNED):
             why = "обещание, которого Катя не выполнит"
