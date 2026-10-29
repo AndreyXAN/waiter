@@ -1413,8 +1413,9 @@ async def chat_step(heard, reply, state, before, sess, model_key):
             usage = dict(usage, rejected=f"{why}: {text}")   # для проверки на тестовых столах
             # модель сочла черновик невпопад, а свой ответ не прошёл проверку: честно говорим, что не подскажем
             return (bot.out_of_scope(state) if reply.intent not in WAITER_INTENTS else reply), via + "_rejected", usage
+        listed = bot.number_spoken(text, state)   # перечисление модели — по номерам и с паузами
         r = type("R", (), {})()
-        r.intent, r.text, r.actions, r.ask_review, r.dish_ids = "chat", text, [], False, ids
+        r.intent, r.text, r.actions, r.ask_review, r.dish_ids = "chat", listed or text, [], False, ids
         if state.get("pending") == "suggest_waiter" and "официант" not in text.lower():
             # черновик спрашивал «Позвать официанта?», а модель ответила по-своему: «да» дальше — не вызов
             state.pop("pending", None)
@@ -1513,6 +1514,9 @@ async def free_step(heard, reply, state, before, sess, model_key):
     model = CHAT_MODELS.get(model_key)
     toks = tokens(heard)
     if reply.intent in FREE_KEEP:
+        return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
+    if getattr(reply, "numbered", False) and not has_word(toks, *REQUEST_VERBS, "аллерг", "посовет", "совет"):
+        # «какие пасты есть?»: правила перечисляют весь раздел по номерам, с паузами и по 4 (модель сливает в строку)
         return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     # простая фраза об одном названном блюде («сколько стоит рибай», «давайте карбонару»): правила точны, модель не нужна
     low = heard.lower()
@@ -1669,6 +1673,11 @@ async def free_step(heard, reply, state, before, sess, model_key):
         if why:
             notes.append(f"отклонено ({why}): {say}")
             say = ""
+    numbered_ids = None
+    if say:
+        listed = bot.number_spoken(say, state2)   # перечисление модели — по номерам и с паузами
+        if listed:
+            say, numbered_ids = listed, list(state2["suggested"])
     if suggest and not say:
         say = f"К нему советую {suggest.name}." if tail else f"Советую {suggest.name}. Принести?"
         state2["suggested"] = [suggest.id]
@@ -1694,7 +1703,9 @@ async def free_step(heard, reply, state, before, sess, model_key):
     r.actions = actions
     named = list(named_dishes(say)) if say else []
     r.dish_ids = named or ids[:3]
-    if named:
+    if numbered_ids:
+        r.dish_ids = numbered_ids
+    elif named:
         state2["suggested"] = named
         state2["last_dish"] = named[0]
     state.clear()

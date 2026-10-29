@@ -295,6 +295,7 @@ LIST_PICK_FILLER = {"а", "и", "ну", "про", "номер", "номером"
                     "расскажи", "расскажите", "хочу", "можно", "мне", "блюдо", "позиция", "позицию", "пункт"}
 MORE_LIST_WORDS = {"да", "давай", "давайте", "ага", "угу", "конечно", "хорошо", "ок", "пожалуйста", "а", "и", "еще",
                    "какие", "что", "там", "ну", "можно", "есть", "слушаю", "интересно", "ладно"}
+LIST_GENERIC_WORDS = {"ролл", "пицца", "суши", "салат", "десерт", "кальцоне", "суп", "паста"}
 LIST_CHUNK = 4      # за раз называем 4 блюда, дальше «Назвать остальные?» (5 называем все: «остальное одно» странно)
 TTS_PAUSE = " sil<[350]> "   # разметка Яндекса: пауза 0,35 с сверх обычной паузы на точке
 _TTS_PAUSE_RE = re.compile(r"(?<=\.) (?=(?:%s) — |Назвать остальные\?)" %
@@ -336,7 +337,8 @@ def numbered(names, start=0, final=True, masc=False):
         k = start + i
         o = ords[k] if k < len(ords) else f"номер {k + 1}"
         o = ("и " + o if final and i == len(names) - 1 and len(names) > 1 else o)
-        parts.append(f"{o[0].upper() + o[1:]} — «{n.strip('«»')}».")
+        n, desc = n if isinstance(n, tuple) else (n, "")    # (название, пояснение нейросети «сухое из Италии»)
+        parts.append(f"{o[0].upper() + o[1:]} — «{n.replace('«', '').replace('»', '')}»" + (f", {desc}" if desc else "") + ".")
     return " ".join(parts)
 
 
@@ -1521,6 +1523,73 @@ class Assistant:
             t += " " + tail
         # нумерованный список нейросеть не пересказывает: сольёт названия в одну строку
         return Reply("recommend", t, [], ids, verbatim=True, numbered=len(names) > 2 or start > 0)
+
+    def number_spoken(self, text, state):
+        """Список блюд в ответе нейросети («У нас есть: ризони, карбонара, неро...») — по номерам и с паузами,
+        как say_list. Возвращает новый текст или "" (меньше трёх блюд или это не один список)."""
+        text = text.replace("«", "").replace("»", "")
+        low = text.lower().replace("ё", "е")
+        hits = []
+        quoted = {}
+        for d in self.dishes:
+            q = re.search(r"«([^»]+)»", d.name)
+            if q:
+                quoted.setdefault(q.group(1).lower().replace("ё", "е"), []).append(d)
+        for d in self.dishes:
+            name = d.name.lower().replace("ё", "е").replace("«", "").replace("»", "")
+            names = {name}
+            first, _, rest = name.partition(" ")
+            if rest and first in LIST_GENERIC_WORDS and len(rest.split()[0]) > 2:
+                names.add(rest)     # «Золотой дракон с креветкой и угрём» без «Ролл»
+            q = re.search(r"«([^»]+)»", d.name)
+            if q and len(quoted[q.group(1).lower().replace("ё", "е")]) == 1:
+                names.add(q.group(1).lower().replace("ё", "е"))   # «Золотой дракон», если такой один
+            for nm in names:
+                for m in re.finditer(r"(?<!\w)" + re.escape(nm) + r"(?!\w)", low):
+                    hits.append((m.start(), m.end(), d))
+        hits.sort(key=lambda h: (h[0], -(h[1] - h[0])))
+        items, end = [], -1
+        for h in hits:   # «Цезарь с курицей» внутри «Цезарь с курицей и беконом» не считаем
+            if h[0] >= end and all(h[2].id != x[2].id for x in items):
+                items.append(h)
+                end = h[1]
+        if len(items) < 3:
+            return ""
+        for a, b in zip(items, items[1:]):
+            gap = text[a[1]:b[0]]
+            if len(gap) > 90 or re.search(r"[.!?]\s", gap):
+                return ""   # блюда в разных предложениях: это рассказ, а не перечисление
+            g = gap.strip(" ,;")
+            if g and not re.match(r"^(?:и|или)?\s*$", g) and not g.startswith(("—", "-", ":", "(")):
+                return ""   # между названиями ещё что-то («Филадельфия, Калифорния и ...»): не разобрать
+        last_end = re.search(r"[.!?](\s|$)", text[items[-1][1]:])
+        tail_at = items[-1][1] + (last_end.end() if last_end else len(text) - items[-1][1])
+        lead = text[:items[0][0]].rstrip(" :,—-«")
+        suffix = text[tail_at:].strip()
+        descs = []
+        for i, (a, b, d) in enumerate(items):
+            stop = items[i + 1][0] if i + 1 < len(items) else tail_at
+            desc = text[b:stop].strip(" «»")
+            desc = re.sub(r"^[\s—\-:,]+", "", desc)
+            desc = re.sub(r"[\s,;.!?]*(?:\b(?:и|или|а также)\s*)?[\s«»]*$", "", desc)
+            said = text[a:b]    # как назвала нейросеть («Золотой дракон»): короче полного названия, на слух лучше
+            descs.append((said[0].upper() + said[1:], desc))
+        sel = [d for _, _, d in items]
+        ids = [d.id for d in sel]
+        masc = all(d.category == "Напитки" for d in sel)
+        forms = ("напиток", "напитка", "напитков") if masc else \
+            ("вино", "вина", "вин") if all(d.category == WINE_CATEGORY for d in sel) else ("блюдо", "блюда", "блюд")
+        now = descs if len(descs) <= LIST_CHUNK + 1 else descs[:LIST_CHUNK]
+        if lead and not text[:items[0][0]].rstrip(" «").endswith(":"):
+            lead += " " + count_words(len(descs), forms, masc)    # «Из роллов есть шесть блюд.»
+        out = (lead + ". " if lead else "") + numbered(now, final=len(now) == len(descs), masc=masc)
+        state["suggested"] = ids
+        state["last_dish"] = ids[0]
+        if len(now) < len(descs):
+            state["pending"] = "more_list"
+            state["more_list"] = {"lead": "Дальше", "ids": ids[len(now):], "start": len(now), "tail": "", "all": ids}
+            return out + f" Есть ещё {count_words(len(descs) - len(now), forms, masc)}. Назвать остальные?"
+        return out + (" " + suffix if suffix else "")
 
     def suggest(self, sel, state, lead="Советую", n=3, rotate=True, group=None):
         """Совет как у официанта: первое блюдо с «вкусной» фразой из «Подачи», ещё пара названий, без цен."""
