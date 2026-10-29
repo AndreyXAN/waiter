@@ -856,6 +856,9 @@ class Assistant:
 
         # --- 2б. что мы уже заказали (из памяти стола) ---
         joined0 = " ".join(toks)
+        # «что ты передала официанту?» — повторяем, что ушло официанту
+        if has_word(toks, "передал", "отправил") and ("что" in toks or "чего" in toks) and len(toks) <= 12:
+            return self.orders_reply(state)
         if has_word(toks, "заказал", "заказано") or "наш заказ" in joined0 or "мой заказ" in joined0 or \
                 "в заказе" in joined0 or "что заказ" in joined0:
             return self.orders_reply(state)
@@ -1299,13 +1302,15 @@ class Assistant:
 
     def orders_reply(self, state):
         orders = state.get("orders", [])
-        if not orders:
+        asked = state.get("asked", [])      # просьбы без блюда: кофе, салфетки
+        if not orders and not asked:
             return Reply("orders", "Через меня заказов пока не было. Если заказывали у официанта, он подскажет.")
         total = {}
         for o in orders:
             total[o["name"]] = total.get(o["name"], 0) + o["qty"]
-        listed = join_names([f"{n}, {portions(q)}" if q > 1 else n for n, q in total.items()])
-        return Reply("orders", f"Через меня вы передали официанту: {listed}.")
+        listed = [f"{n}, {portions(q)}" if q > 1 else n for n, q in total.items()]
+        listed += [a for a in asked if a not in listed]
+        return Reply("orders", f"Через меня вы передали официанту: {join_names(listed)}.")
 
     def remember(self, reply, state, dish):
         if dish is not None:
@@ -1366,7 +1371,7 @@ class Assistant:
             state["pending"] = "review"
             state.setdefault("review_source", "spontaneous")
             return Reply("review_wait", "С радостью послушаю. Расскажите, как вам у нас?")
-        if has_word(toks, "пробова", "попробова", "ели", "поел", "принесли", "рано") and \
+        if (has_word(toks, "пробова", "попробова", "ели", "поел", "принесли", "рано") or "ел" in toks) and \
                 ("не" in toks or "еще" in toks or "рано" in low):
             # «пока ещё ничего не пробовал»: спросим в другой раз, это не отзыв
             state["review_asked"] = False
@@ -1838,7 +1843,8 @@ class Assistant:
             if not dishes and self.drink_word(ptoks):
                 label = " ".join(t for t in ptoks if not starts(t, *REQUEST_VERBS, "официант", "передат", "передай",
                                                                 "заказ") and t not in
-                                 ("пожалуйста", "мне", "нам", "нас", "еще", "а", "и"))
+                                 ("пожалуйста", "мне", "нам", "нас", "еще", "а", "и", "нет", "да", "ну", "я", "мы",
+                                  "бы", "вот", "тогда", "лучше", "просто", "можно"))   # «нет, я кофе хочу» → «кофе»
                 if label and ("drink", label) not in services:
                     services.append(("drink", label))
                 continue
@@ -1912,6 +1918,7 @@ class Assistant:
                     sorted({a for _, h in risky for a in h}))
         for key, label in services:
             actions.append(action("service", label))
+            state["asked"] = (state.get("asked", []) + [label])[-10:]
         if services:
             phrases.append("Передала официанту: " + join_names([lbl for _, lbl in services]) + ".")
         if missing:
