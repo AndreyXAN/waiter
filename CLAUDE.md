@@ -12,6 +12,9 @@
   (нужны websockets, grpc, cryptography).
 - Приложение официанта /waiter — PWA (манифест, служба, значки встроены в server.py) с push-уведомлениями.
   Ключ VAPID создаётся на сервере сам (/var/lib/waiter/vapid.json), подписки — push_subs.json рядом.
+  В приложении официант собирает заказ по меню iiko и отправляет его в iiko (cabinet/iiko.py, его же грузит Катя);
+  заказ Кати открывается там же для проверки. Запись в iiko — только создание заказа и только в залы IIKO_ORDER_HALLS
+  (/etc/waiter/env; сейчас тестовый зал «Тест»). Остальное в iiko — только чтение (решение Андрея).
 - Итог обновления: https://81-26-176-15.sslip.io/deploy-status.txt (result: OK / CHECK_FAILED / ROLLED_BACK / BROKEN).
   Проверять через 1–2 минуты после push и сообщать Андрею результат.
 - `cabinet/` — кабинет ресторанов (отдельная служба waiter-cabinet). Перед push: `cd cabinet && python3 check_cabinet.py`.

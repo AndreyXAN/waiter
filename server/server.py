@@ -49,6 +49,9 @@
                     по умолчанию первый созданный в кабинете
     FIRMWARE_FILE   файл прошивки для плат на столах, по умолчанию firmware/firmware.bin рядом с server.py.
                     Платы со старой версией сами скачают его, когда за столом минуту тихо (см. firmware_info)
+    IIKO_API_LOGIN, IIKO_APP_ID, IIKO_CLIENT_SECRET  ключи iiko (касса): меню iiko в приложении официанта
+    IIKO_ORDER_HALLS  залы iiko через запятую, куда официант может отправить заказ из приложения (например «Тест»).
+                    Пусто — заказы в iiko не отправляются. Подробности в cabinet/iiko.py.
 """
 
 import array
@@ -118,7 +121,7 @@ AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
 WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe",
-               "watch_login", "watch_logout"}
+               "watch_login", "watch_logout", "iiko_menu", "iiko_order"}
 
 
 def connection_path(ws, path=None):
@@ -405,7 +408,8 @@ def cart_reply(state):
     r = type("R", (), {})()
     r.intent = "cart_order"
     r.text = f"Отправила официанту ваш заказ: {line}. Он подойдёт, всё уточнит, и заказ уйдёт на кухню."
-    r.actions = [{"type": "order", "text": line}]
+    r.actions = [{"type": "order", "text": line,
+                  "items": [{"name": c["name"], "qty": c.get("qty", 1), "notes": []} for c in cart]}]
     r.ask_review = False
     r.dish_ids = [c["id"] for c in cart]
     return r
@@ -843,6 +847,16 @@ class Cabinet:
         return {r["number"] for r in self.q("SELECT t.number FROM waiter_tables wt JOIN tables t ON t.id = wt.table_id "
                                             "WHERE wt.waiter_id = ?", wid)}
 
+    def iiko_org(self, rid):
+        """Ресторан iiko, с которым связан ресторан кабинета ("" — не связан)."""
+        rows = self.q("SELECT iiko_org_id FROM restaurants WHERE id = ?", rid)
+        return (rows[0]["iiko_org_id"] or "") if rows else ""
+
+    def iiko_tables(self, rid):
+        """{номер стола в кабинете: id стола в iiko} — столы, перенесённые из iiko."""
+        return {r["number"]: r["iiko_id"] for r in self.q("SELECT number, iiko_id FROM tables WHERE restaurant_id = ? "
+                                                          "AND iiko_id IS NOT NULL AND iiko_id != ''", rid)}
+
     def restaurant(self, rid):
         rows = self.q("SELECT r.*, m.file AS menu_file FROM restaurants r "
                       "LEFT JOIN menus m ON m.restaurant_id = r.id AND m.active = 1 AND m.ok = 1 WHERE r.id = ?", rid)
@@ -1045,14 +1059,124 @@ async def devices_changed():
         await broadcast_waiters({"type": "devices", "tables": tables_of(rid)}, rid)
 
 
-async def new_request(table, kind, text, guest=""):
+async def new_request(table, kind, text, guest="", items=None):
     _req_counter[0] += 1
     req = {"id": _req_counter[0], "table": table, "kind": kind, "text": text, "guest": guest,
            "time": time.strftime("%H:%M:%S")}
+    if items:
+        # блюда заказа: приложение официанта откроет по ним заказ для iiko
+        req["items"] = [{"name": str(it.get("name") or ""), "qty": int(it.get("qty") or 1),
+                         "notes": [str(n) for n in it.get("notes") or []]} for it in items]
     open_requests.append(req)
     await broadcast_waiters(dict(req, type="request"), key_rid(table))
     if webpush:
         asyncio.create_task(webpush.notify_request(req))
+
+
+# --------------------------------------------------------------------------
+# iiko (касса): меню iiko и заказ из приложения официанта
+# --------------------------------------------------------------------------
+# Официант собирает заказ стола в приложении по меню iiko (или открывает заказ, который записала Катя) и
+# отправляет его в iiko. Клиент iiko — cabinet/iiko.py (тот же, что у кабинета): он только читает, кроме создания
+# заказа, и создаёт заказ только на столах залов из IIKO_ORDER_HALLS. Связь ресторана и столов с iiko — в кабинете.
+def _load_iiko():
+    import importlib.util
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "cabinet", "iiko.py"), os.path.join(here, "..", "cabinet", "iiko.py")):
+        if os.path.exists(path):
+            spec = importlib.util.spec_from_file_location("iiko", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod if hasattr(mod, "match_items") else None     # старый iiko.py (только чтение) — без заказов
+    return None
+
+
+try:
+    iiko = _load_iiko()
+except Exception as _err:      # без iiko Катя работает как раньше
+    print("iiko: модуль не загрузился:", _err)
+    iiko = None
+IIKO = iiko.from_env() if iiko else None
+IIKO_MENU_S = 600          # меню iiko перечитываем раз в 10 минут
+IIKO_STOP_S = 60           # стоп-лист — раз в минуту
+IIKO_TABLES_S = 300        # залы и столы — раз в 5 минут
+IIKO_ORDER_WAIT_S = 15     # сколько ждать ответа кассы о созданном заказе
+_iiko_cache = {}           # (что, организация) -> (время, данные)
+_iiko_busy = set()         # (ресторан, стол): заказ уже отправляется
+
+
+def iiko_cached(what, org, ttl, fn):
+    hit = _iiko_cache.get((what, org))
+    if hit and time.time() - hit[0] < ttl:
+        return hit[1]
+    data = fn(org)
+    _iiko_cache[(what, org)] = (time.time(), data)
+    return data
+
+
+def iiko_order_tables(rid, org):
+    """Столы ресторана (номера в кабинете), куда можно отправить заказ: перенесены из iiko и их зал разрешён."""
+    if not IIKO.order_halls:
+        return []
+    allowed = {t["id"] for s in iiko_cached("sections", org, IIKO_TABLES_S, IIKO.sections)
+               if iiko.norm(s["name"]) in IIKO.order_halls for t in s["tables"]}
+    return sorted((n for n, tid in cabinet.iiko_tables(rid).items() if tid in allowed), key=lambda x: (len(x), x))
+
+
+def iiko_menu_for(rid):
+    """Меню iiko для приложения официанта: блюда со стоп-листом и столы, куда можно отправить заказ."""
+    if not IIKO:
+        return {"on": False, "message": "iiko не подключена: на сервере нет ключей iiko."}
+    org = cabinet.iiko_org(rid)
+    if not org:
+        return {"on": False, "message": "Ресторан не связан с iiko (кабинет, вкладка «iiko»)."}
+    try:
+        _source, dishes = iiko_cached("menu", org, IIKO_MENU_S, IIKO.menu)
+        stop = iiko_cached("stop", org, IIKO_STOP_S, IIKO.stop_list)
+        tables = iiko_order_tables(rid, org)
+    except iiko.IikoError as err:
+        return {"on": False, "message": str(err)}
+    return {"on": True, "tables": tables, "halls": sorted(IIKO.order_halls),
+            "dishes": [{"id": d["id"], "name": d["name"], "group": d.get("group") or "", "price": d.get("price"),
+                        "weight": d.get("weight"), "stop": d["id"] in stop, "left": stop.get(d["id"])}
+                       for d in dishes]}
+
+
+def iiko_send_order(rid, number, items, comment):
+    """Создать заказ стола в iiko. items: [{"id", "qty", "comment"}] из меню iiko. Возвращает (удалось, текст)."""
+    if not IIKO:
+        return False, "iiko не подключена."
+    org = cabinet.iiko_org(rid)
+    table_id = cabinet.iiko_tables(rid).get(number)
+    if not org or not table_id:
+        return False, f"Стол {number} не связан со столом iiko (перенесите столы из iiko в кабинете)."
+    try:
+        _source, dishes = iiko_cached("menu", org, IIKO_MENU_S, IIKO.menu)
+        by_id = {d["id"]: d for d in dishes}
+        lines = []
+        for it in items[:50]:
+            d = by_id.get(str(it.get("id") or ""))
+            if not d:
+                return False, "В заказе блюдо, которого нет в меню iiko. Обновите меню и соберите заказ заново."
+            lines.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": int(it.get("qty") or 0),
+                          "comment": str(it.get("comment") or "")[:255]})
+        res = IIKO.create_table_order(org, table_id, lines, comment)
+        log(f"iiko: заказ на стол {number} ({res['hall']} {res['table']}) отправлен, {len(lines)} поз.")
+        state, err = "InProgress", ""
+        deadline = time.time() + IIKO_ORDER_WAIT_S
+        while res["correlation_id"] and state == "InProgress" and time.time() < deadline:
+            time.sleep(1.5)
+            state, err = IIKO.command_status(org, res["correlation_id"])
+    except iiko.WriteRefused as err:
+        return False, str(err)
+    except (iiko.IikoError, ValueError, TypeError) as err:
+        return False, str(err) or "Не удалось отправить заказ в iiko."
+    if state == "Success":
+        return True, f"Заказ на стол {number} принят кассой iiko."
+    if state == "Error":
+        log(f"iiko: касса не приняла заказ на стол {number}: {err}")
+        return False, "Касса iiko не приняла заказ" + (f": {err}" if err else ".")
+    return True, f"Заказ на стол {number} отправлен в iiko; касса ещё не ответила, проверьте на кассе."
 
 
 # --------------------------------------------------------------------------
@@ -1790,7 +1914,7 @@ async def flush_order(table, why):
     if not act:
         return ""
     log(f"*** ЗАЯВКА официанту: стол {table}: order {act['text']} ({why})")
-    await new_request(table, "order", act["text"], "")
+    await new_request(table, "order", act["text"], "", act.get("items"))
     return phrase + " Детали уточнит официант."
 
 
@@ -1884,7 +2008,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if dry:
             continue
         log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {a['text']}")
-        await new_request(table, a["type"], a["text"], heard)
+        await new_request(table, a["type"], a["text"], heard, a.get("items") if a["type"] == "order" else None)
     log(f"Гость (стол {table}): {heard!r}")
     log(f"Помощник [{reply.intent}]: {reply.text}")
     dialog_log(table, "reply", guest=heard, intent=reply.intent, via=via, reply=reply.text, src=src,
@@ -2376,6 +2500,38 @@ async def handle(ws, path=None):
                     open_requests.remove(r)
                     log(f"Заявка {rid} (стол {r['table']}) выполнена")
                 await broadcast_waiters({"type": "request_done", "id": rid}, rest)
+
+            elif kind == "iiko_menu":
+                # приложение официанта: меню iiko для заказа
+                menu = await asyncio.to_thread(iiko_menu_for, rest) if rest is not None else {"on": False}
+                await send_json(ws, dict(menu, type="iiko_menu"))
+
+            elif kind == "iiko_order":
+                # официант отправляет заказ стола в iiko (свой или записанный Катей, тогда request_id)
+                number = str(msg.get("table") or "")[:40]
+                items = msg.get("items") if isinstance(msg.get("items"), list) else []
+                busy_key = (rest, number)
+                if rest is None or not number or not items:
+                    ok, text = False, "Выберите стол и блюда."
+                elif busy_key in _iiko_busy:
+                    ok, text = False, "Заказ на этот стол уже отправляется, подождите."
+                else:
+                    _iiko_busy.add(busy_key)
+                    try:
+                        ok, text = await asyncio.to_thread(iiko_send_order, rest, number,
+                                                           [i for i in items if isinstance(i, dict)],
+                                                           str(msg.get("comment") or "")[:500])
+                    finally:
+                        _iiko_busy.discard(busy_key)
+                log(f"iiko: {who or 'официант'}, стол {number}: {text}")
+                rid_req = msg.get("request_id")
+                await send_json(ws, {"type": "iiko_order_result", "ok": ok, "message": text, "table": number,
+                                     "request_id": rid_req})
+                if ok and rid_req is not None:
+                    for r in [r for r in open_requests if r["id"] == rid_req and key_rid(r["table"]) == rest]:
+                        open_requests.remove(r)
+                        log(f"Заявка {rid_req} (стол {r['table']}) отправлена в iiko")
+                    await broadcast_waiters({"type": "request_done", "id": rid_req}, rest)
 
             elif kind == "request_take":
                 # официант нажал «Принял» (на часах): остальные видят, что заявка уже не их

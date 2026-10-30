@@ -26,6 +26,7 @@ KEY=/root/.ssh/waiter_deploy_key
 KNOWN=$STATE/known_hosts
 FILES="server.py menu_logic.py llm.py feedback.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html"
 FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
+IIKO_CHANGED=0                # обновился cabinet/iiko.py, которым пользуется и Катя
 CAB_NOTE=""                   # итог обновления кабинета ресторанов (строка «cabinet:» в deploy-status.txt)
 
 [ -f "$CONF" ] || { echo "Нет $CONF. Сначала: sudo bash deploy/autodeploy/install.sh"; exit 1; }
@@ -113,6 +114,8 @@ deploy_cabinet() {
   for f in $CAB_FILES; do [ -f "$CAB_APP/$f" ] && cp -a "$CAB_APP/$f" "$bk/"; done
   ls -1dt "$BACKUPS"/cabinet-*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
   install -d -m 755 "$CAB_APP"
+  # iiko.py нужен и Кате (заказ в iiko из приложения официанта): изменился — Катю тоже перезапускаем
+  cmp -s "$REPO/cabinet/iiko.py" "$CAB_APP/iiko.py" || IIKO_CHANGED=1
   for f in $CAB_FILES; do install -m 644 "$REPO/cabinet/$f" "$CAB_APP/$f"; done
   systemctl restart waiter-cabinet
   if cabinet_healthy; then
@@ -129,6 +132,7 @@ deploy_cabinet
 # ---------------------------------------------------------------- изменилось ли что-то у Кати
 server_changed() {
   local f
+  [ "$IIKO_CHANGED" = 1 ] && return 0
   for f in $FILES requirements.txt; do
     if [ -f "$SRC/$f" ] || [ -f "$APP/$f" ]; then cmp -s "$SRC/$f" "$APP/$f" || return 0; fi
   done
