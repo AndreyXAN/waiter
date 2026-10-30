@@ -1732,6 +1732,10 @@ async def free_step(heard, reply, state, before, sess, model_key):
         if why:
             notes.append(f"отклонено ({why}): {say}")
             say = ""
+    if say and any(a["type"] == "cancel" for a in actions):
+        # «Хорошо, отменила: салат» уже сказали правила — повтор модели «ваш салат отменён» убираем
+        parts = [p for p in re.split(r"(?<=[.!?])\s+", say) if "отмен" not in p.lower()]
+        say = " ".join(parts)
     numbered_ids = None
     if say:
         listed = bot.number_spoken(say, state2)   # перечисление модели — по номерам и с паузами

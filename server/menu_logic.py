@@ -379,7 +379,7 @@ STOP = set("""
 блюдо блюда блюде блюду блюдом порция порции порцию
 сделан сделана сделано сделаны приготовлен приготовлена состоит входит входят добавляют кладут положили
 самое самый самая самые очень сегодня сейчас еще ещё уже просто
-про под при над такое такой такая
+про под при над такое такой такая такого такому таким таком такую такие таких такими
 сырое сырой сырая сырые сырым сырого штук штуки штучек кусочков кусочка кусков
 так тоже сам сама сами само все всех всего весь вся который которая которое которые которых
 молодец молодцы умница тест теста
@@ -1133,6 +1133,19 @@ class Assistant:
                 # «можно мне цезарь?»: цезарей два — спрашиваем, какой
                 names = join_names([d.name for d in ambiguous[:3]])
                 return Reply("clarify", f"Какой именно: {names}?", [], [d.id for d in ambiguous[:3]])
+
+        last = self.by_id.get(state.get("last_dish"))
+        if not found and last and last.category == WINE_CATEGORY and has_word(toks, "бокал", "бутыл") and \
+                has_word(toks, "закаж", "заказа", "принес", "принест", "давай", "хочу", "хотим", "налей", "можно") and \
+                not self.is_cancel(toks) and "?" not in text:
+            # «можешь заказать бокальчик такого» сразу после совета вина — это заказ того вина
+            r = self.request_reply(f"хочу {last.name}", tokens(f"хочу {last.name}"), state)
+            if r:
+                if r.intent == "order" and r.actions and r.actions[0]["type"] == "order":
+                    size = "бутылка" if has_word(toks, "бутыл") else "бокал"
+                    r.actions[0]["text"] += f" | {size}"
+                    r.text = r.text.replace("Он подойдёт", f"{size.capitalize()}. Он подойдёт", 1)
+                return self.remember(r, state, last)
 
         # --- 4а. вино к блюду («какое вино к тар-тару?») ---
         if has_word(toks, "вин", "бокал", "выпит", "запит") and not (dish and dish.category == WINE_CATEGORY):
