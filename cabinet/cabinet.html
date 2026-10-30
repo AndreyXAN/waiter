@@ -321,7 +321,7 @@ async function waiters(pane) {
   pane.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Официанты (${ws.length})</h2><button class="primary" id="add">Добавить официанта</button></div>
     <div class="card"><div class="list">${ws.length ? ws.map(w => `<div class="item"><div class="grow">
         <b>${esc(w.name)}</b>${w.active ? "" : ` <span class="warn">не работает</span>`}
-        <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}${w.table_ids.length ? "столы: " + w.table_ids.map(tname).filter(Boolean).map(esc).join(", ") : "все столы"} · код …${esc(w.code_hint)} · ${w.has_pin ? "PIN часов есть" : `<span class="warn">нет PIN часов</span>`}</div></div>
+        <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}${w.table_ids.length ? "столы: " + w.table_ids.map(tname).filter(Boolean).map(esc).join(", ") : "все столы"} · код …${esc(w.code_hint)} · ${w.has_pin ? "ПИН есть" : `<span class="warn">нет ПИН</span>`}${w.iiko_id ? ` · <span class="good">связан с iiko</span>` : ""}</div></div>
         <button class="small" data-id="${w.id}">Изменить</button></div>`).join("")
       : `<p class="muted">Официантов пока нет. У каждого будет личный код: им официант входит в приложение на телефоне и на часах.</p>`}</div></div>`;
   document.getElementById("add").onclick = () => waiterDialog(null);

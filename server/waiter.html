@@ -263,7 +263,8 @@ $("me").addEventListener("click", () => { renderBoards(); show("s-more"); });
 function renderOrders() {
   const box = $("reqs"); box.innerHTML = "";
   if (!requests.length) {
-    box.append(el("div", "empty", "Новых заявок нет. Заказы столов ведите в iikoWaiter, заказы Кати появятся здесь."));
+    box.append(el("div", "empty", "Новых заявок нет." + (iikoMenu && iikoMenu.on
+      ? " Заказы столов ведите в iikoWaiter, заказы Кати появятся здесь." : " Заявки гостей от Кати появятся здесь.")));
     return;
   }
   const g = el("div", "grid2");
@@ -280,7 +281,7 @@ function renderOrders() {
       c.append(el("div", "st", "Откройте стол в iikoWaiter")); g.append(c); return;
     }
     const a = el("div", "req-actions");
-    if (r.kind === "order" && r.items && r.items.length) {
+    if (r.kind === "order" && r.items && r.items.length && iikoMenu && iikoMenu.on) {    // без iiko — как раньше
       const o = el("button", "", "Проверить"); o.type = "button"; o.style.background = "var(--accent)"; o.style.color = "var(--on-accent)";
       o.addEventListener("click", () => openReview(r)); a.append(o);
     } else if (!r.taken_by) {
@@ -615,6 +616,7 @@ function connect() {
     } else if (m.type === "iiko_menu") {
       iikoMenu = Object.assign(m, { at: Date.now() });
       if (ord) { fillFromKatya(); renderOrder(); }
+      renderOrders();       // ресторан без iiko: у заказа Кати «Принял / Готово», а не «Проверить»
     } else if (m.type === "iiko_order_result") {
       gotOrderResult(m);
     } else if (m.type === "watches") {
