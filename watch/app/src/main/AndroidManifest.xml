@@ -48,6 +48,24 @@
                 android:value="Live restaurant table requests for a waiter" />
         </service>
 
+        <!-- плашка «Заявки Кати» для циферблата; обновляется сразу при новой заявке, раз в 5 минут на всякий случай -->
+        <service
+            android:name=".RequestsComplication"
+            android:exported="true"
+            android:icon="@drawable/ic_bell"
+            android:label="@string/complication_name"
+            android:permission="com.google.android.wearable.permission.BIND_COMPLICATION_PROVIDER">
+            <intent-filter>
+                <action android:name="android.support.wearable.complications.ACTION_COMPLICATION_UPDATE_REQUEST" />
+            </intent-filter>
+            <meta-data
+                android:name="android.support.wearable.complications.SUPPORTED_TYPES"
+                android:value="SHORT_TEXT,LONG_TEXT" />
+            <meta-data
+                android:name="android.support.wearable.complications.UPDATE_PERIOD_SECONDS"
+                android:value="300" />
+        </service>
+
         <receiver
             android:name=".BootReceiver"
             android:exported="true">

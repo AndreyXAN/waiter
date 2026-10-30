@@ -49,7 +49,10 @@ class WaiterService : Service() {
     private var authFailed = false
     private val seen = mutableSetOf<String>()     // о каких заявках уже вибрировали
     private var netCb: ConnectivityManager.NetworkCallback? = null
-    private val onStoreChanged: () -> Unit = { updateStatusNotification() }
+    private val onStoreChanged: () -> Unit = {
+        updateStatusNotification()
+        RequestsComplication.refresh(this)
+    }
 
     private val reconnect = Runnable { connect() }
     private val remind = object : Runnable {
@@ -69,6 +72,7 @@ class WaiterService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
         createChannels()
         val n = statusNotification()
         if (Build.VERSION.SDK_INT >= 34) {
@@ -101,12 +105,14 @@ class WaiterService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
         main.removeCallbacksAndMessages(null)
         Store.unlisten(onStoreChanged)
         netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         gen++
         ws?.cancel()
         Store.setStatus(false, "Выключено")
+        RequestsComplication.refresh(this)
         super.onDestroy()
     }
 
@@ -415,6 +421,9 @@ class WaiterService : Service() {
         private const val NOTIF_BASE = 1000
         private const val REMIND_MS = 60_000L
         private const val REMINDERS = 3
+
+        var running = false           // служба жива; читается и меняется в главном потоке
+            private set
 
         fun start(ctx: Context, action: String? = null, id: Int = -1, pin: String? = null) {
             val i = Intent(ctx, WaiterService::class.java)
