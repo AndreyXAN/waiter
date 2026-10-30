@@ -13,6 +13,11 @@
 IIKO_ORDER_HALLS (например «Тест»; пусто — запись выключена совсем), зал проверяется по самой iiko
 перед каждой отправкой. Закрывать, менять или удалять заказы модуль не умеет.
 
+Второе исключение (решение Андрея 30.10.2026, чтобы на кассе был виден настоящий официант): официант сам
+открывает стол на кассе или в iikoWaiter, а приложение и Катя добавляют блюда в этот открытый заказ
+(add_to_table_order). Только в заказ со статусом «New» (без пречека), только того же официанта, только
+в залах из IIKO_ORDER_HALLS. Удалять блюда, менять заказ, печатать пречек и закрывать модуль не умеет.
+
 Ключи (секреты) — только на сервере, в репозиторий не попадают. Кабинет читает их из /etc/waiter/iiko.env
 (root, 600; служба подключает его строкой EnvironmentFile, остальные секреты Кати кабинету не нужны):
     IIKO_API_LOGIN       API-логин ресторана (iikoWeb → «Настройки Cloud API»)
@@ -49,7 +54,8 @@ READ_ONLY_PATHS = frozenset({
     "/api/employees/v1/employee/list",              # сотрудники (официанты)
     "/api/employees/v1/positions/list",             # должности сотрудников
 })
-ORDER_CREATE = "/api/1/order/create"                # единственная запись, см. create_table_order
+ORDER_CREATE = "/api/1/order/create"                # запись: новый заказ, см. create_table_order
+ORDER_ADD = "/api/1/order/add_items"                # запись: блюда в открытый заказ, см. add_to_table_order
 
 
 class IikoError(Exception):
@@ -297,20 +303,7 @@ class Client:
         "price_category_id"}]; если все блюда из одного внешнего меню, его id уходит в заказ (цены этого меню).
         Возвращает {"order_id", "correlation_id", "hall", "table"}. Зал проверяется по iiko перед отправкой."""
         target = self.order_table(org_id, table_id)
-        lines = []
-        for it in items:
-            amount = round(float(it.get("amount") or 0), 3)        # дробное — весовые блюда, 0.3 кг
-            amount = int(amount) if amount == int(amount) else amount
-            if not it.get("product_id") or not 0 < amount <= 50:
-                raise IikoError("Неверная позиция заказа.")
-            line = {"type": "Product", "productId": it["product_id"], "amount": amount}
-            if it.get("size_id"):
-                line["productSizeId"] = it["size_id"]
-            if it.get("comment"):
-                line["comment"] = str(it["comment"])[:255]
-            lines.append(line)
-        if not lines:
-            raise IikoError("В заказе нет блюд.")
+        lines = order_lines(items)
         order = {"tableIds": [table_id], "items": lines}
         menus = {(it.get("menu_id") or "", it.get("price_category_id") or "") for it in items}
         if len(menus) == 1:
@@ -327,6 +320,21 @@ class Client:
         info = res.get("orderInfo") or {}
         return {"order_id": info.get("id") or "", "correlation_id": res.get("correlationId") or "",
                 "hall": target["hall"], "table": target["table"]["number"]}
+
+    def add_to_table_order(self, org_id, table_id, order_id, items):
+        """Добавить блюда в открытый заказ стола (его открыл официант на кассе или в iikoWaiter, заказ за ним).
+        items — как у create_table_order. Возвращает {"order_id", "correlation_id", "hall", "table", "number"}.
+        Зал, стол и статус заказа проверяются по iiko перед отправкой."""
+        target = self.order_table(org_id, table_id)
+        lines = order_lines(items)
+        order = next((o for o in self.table_orders(org_id, [table_id]) if o["id"] == order_id), None)
+        if not order or order["table_id"] != table_id:
+            raise IikoError("Этого заказа на столе уже нет (закрыт или перенесён). Обновите заказы.")
+        if order["status"] != "New":
+            raise WriteRefused("По заказу напечатан пречек: блюда добавляют на кассе.")
+        res = self._send(ORDER_ADD, {"organizationId": org_id, "orderId": order_id, "items": lines})
+        return {"order_id": order_id, "correlation_id": res.get("correlationId") or "", "hall": target["hall"],
+                "table": target["table"]["number"], "number": order["number"]}
 
     def table_orders(self, org_id, table_ids):
         """Открытые заказы столов: [{"id", "table_id", "status", "sum", "guests", "created", "waiter", "number",
@@ -350,7 +358,8 @@ class Client:
             out.append({"id": o.get("id") or "", "table_id": (od.get("tableIds") or [""])[0], "status": od.get("status"),
                         "sum": od.get("sum") or 0, "guests": (od.get("guestsInfo") or {}).get("count") or 0,
                         "created": od.get("whenCreated") or "", "number": od.get("number"),
-                        "waiter": ((od.get("waiter") or {}).get("name") or "").strip(), "items": items})
+                        "waiter": ((od.get("waiter") or {}).get("name") or "").strip(),
+                        "waiter_id": (od.get("waiter") or {}).get("id") or "", "items": items})
         return out
 
     def command_status(self, org_id, correlation_id):
@@ -358,6 +367,25 @@ class Client:
         res = self.post("/api/1/commands/status", {"organizationId": org_id, "correlationId": correlation_id})
         exc = res.get("exception") or {}
         return res.get("state") or "", (exc.get("message") or exc.get("description") or "") if isinstance(exc, dict) else str(exc)
+
+
+def order_lines(items):
+    """Позиции [{"product_id", "amount", "size_id", "comment"}] -> позиции заказа iiko (без цен)."""
+    lines = []
+    for it in items:
+        amount = round(float(it.get("amount") or 0), 3)        # дробное — весовые блюда, 0.3 кг
+        amount = int(amount) if amount == int(amount) else amount
+        if not it.get("product_id") or not 0 < amount <= 50:
+            raise IikoError("Неверная позиция заказа.")
+        line = {"type": "Product", "productId": it["product_id"], "amount": amount}
+        if it.get("size_id"):
+            line["productSizeId"] = it["size_id"]
+        if it.get("comment"):
+            line["comment"] = str(it["comment"])[:255]
+        lines.append(line)
+    if not lines:
+        raise IikoError("В заказе нет блюд.")
+    return lines
 
 
 def match_items(items, dishes):
