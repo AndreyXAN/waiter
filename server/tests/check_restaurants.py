@@ -400,8 +400,26 @@ async def run_iiko(port, keys, db):
     check(q2 and q2.get("waiter") == "Офик 1" and q2.get("waiter_id"),
           "заявка Кати адресована официанту, который открыл стол в iiko: %s" % (q2 or {}).get("waiter"))
 
+    # гости сели и коснулись светильника, стол в iiko свободен: всем официантам «гости сели»
+    FakeIiko.test_orders[:] = []
+    w.got = [m for m in w.got if m.get("type") not in ("request", "request_done")]
+    await d.send({"type": "start", "greet": True, "rate": 16000})
+    g = await w.wait("request")
+    check(g and g["kind"] == "guests" and g["table"] == "Тест 1", "новые гости: официантам ушло «гости сели»")
+    await d.send({"type": "start", "greet": True, "rate": 16000})
+    await asyncio.sleep(0.5)
+    check(not [m for m in w.got if m.get("type") == "request"], "повторное касание не зовёт официанта ещё раз")
+    FakeIiko.test_orders[:] = [{"id": "o-t2", "order": {"tableIds": ["t-test1"], "status": "New", "number": 51,
+                                                        "waiter": {"id": "e-1", "name": "Офик 1"}, "items": []}}]
+    gd = await w.wait("request_done", 10, pred=lambda m: g and m.get("id") == g["id"])
+    check(gd and gd.get("by") == "Офик 1", "официант открыл стол в iiko: «гости сели» снято у всех")
+    w.got = [m for m in w.got if m.get("type") != "request"]
+    await d.send({"type": "start", "greet": True, "rate": 16000})
+    await asyncio.sleep(0.5)
+    check(not [m for m in w.got if m.get("type") == "request"], "стол открыт: касание светильника официанта не зовёт")
+
     await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})
-    e = await d.wait("error")
+    e = await d.wait("error", pred=lambda m: m.get("where") == "auth")
     check(e and e.get("where") == "auth" and len(orders_sent()) == 1, "плата стола не может отправить заказ в iiko")
     w2 = await connect(port, keys[2]["waiter"])
     await w2.send({"type": "hello", "role": "waiter"})
@@ -469,7 +487,7 @@ def main():
         port = free_port()
         procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server-iiko",
                                   IIKO_API_LOGIN="login", IIKO_APP_ID="app", IIKO_CLIENT_SECRET="secret",
-                                  IIKO_BASE="http://127.0.0.1:%d" % fake.server_address[1], IIKO_ORDER_HALLS="Тест"))
+                                  IIKO_BASE="http://127.0.0.1:%d" % fake.server_address[1], IIKO_ORDER_HALLS="Тест", IIKO_WATCH_S="1"))
         asyncio.run(run_iiko(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
         fake.shutdown()
         print("Без кабинета")

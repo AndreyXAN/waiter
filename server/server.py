@@ -1136,6 +1136,7 @@ IIKO_STOP_S = 60           # стоп-лист — раз в минуту
 IIKO_TABLES_S = 300        # залы и столы — раз в 5 минут
 IIKO_ORDER_WAIT_S = 15     # сколько ждать ответа кассы о созданном заказе
 IIKO_ORDERS_S = 10         # открытые заказы столов — не чаще раза в 10 секунд
+IIKO_WATCH_S = int(os.environ.get("IIKO_WATCH_S", "15"))         # «гости сели»: как часто смотреть, открыл ли официант стол в iiko
 IIKO_STAFF_S = 600         # сотрудники iiko (кто может отправлять заказы) — раз в 10 минут
 _iiko_cache = {}           # (что, организация) -> (время, данные)
 _iiko_busy = set()         # (ресторан, стол): заказ уже отправляется
@@ -1209,6 +1210,68 @@ def iiko_table_waiter(rid, number):
     last = max(orders, key=lambda o: o["created"])
     w = cabinet.waiter_by_iiko(rid, last["waiter_id"])
     return {"name": (w and w["name"]) or last["waiter"] or "?", "waiter_id": w["id"] if w else None}
+
+
+def iiko_table_state(rid, number):
+    """Стол в iiko сейчас: "open" (есть открытый заказ), "free" или None (стол не связан с iiko / iiko не ответила)."""
+    org = cabinet.iiko_org(rid) if IIKO else ""
+    table_id = cabinet.iiko_tables(rid).get(number) if org else None
+    if not table_id:
+        return None
+    try:
+        return "open" if IIKO.table_orders(org, [table_id]) else "free"
+    except iiko.IikoError as err:
+        log(f"iiko: не прочитан стол {number}: {err}")
+        return None
+
+
+def guest_welcome():
+    """Приветствие новых гостей, когда официанта ещё нет: Катя уже позвала его и предлагает рассказать о блюдах."""
+    v = current_brain().venue
+    place = f" в {v['name']}" if v.get("name") else ""
+    t = (f"Здравствуйте! Добро пожаловать{place}. Меня зовут {v.get('assistant') or 'Катя'}. "
+         "Я уже позвала официанта, он скоро подойдёт.")
+    sp = v.get("specials") or []
+    if sp:
+        t += " А пока расскажу: сегодня у нас " + ("спецпредложение: " if len(sp) == 1 else "спецпредложения: ") + \
+            "; ".join(sp) + "."
+    return t + " Могу рассказать о любом блюде из меню. Что вам подсказать?"
+
+
+async def guests_arrived(table):
+    """Нажали светильник. Стол свободен в iiko и официанта ещё не звали — это новые гости: память стола
+    с чистого листа, всем официантам в смене уходит «гости сели» (снимется, когда официант откроет стол в iiko)."""
+    if any(r["kind"] == "guests" and str(r["table"]) == str(table) for r in open_requests):
+        return False
+    try:
+        state = await asyncio.wait_for(asyncio.to_thread(iiko_table_state, key_rid(table), key_number(table)), 4)
+    except asyncio.TimeoutError:
+        state = None            # iiko думает долго — гостей не задерживаем, всё как раньше
+    if state != "free":
+        return False
+    sessions.reset(table)
+    for r in [r for r in open_requests if str(r["table"]) == str(table)]:
+        open_requests.remove(r)
+        await broadcast_waiters({"type": "request_done", "id": r["id"]}, key_rid(table))
+    await new_request(table, "guests", "Гости сели за стол и ждут официанта")
+    log(f"Стол {key_number(table)}: новые гости, всем официантам ушло «гости сели»")
+    return True
+
+
+async def guests_watch():
+    """Раз в IIKO_WATCH_S: висит «гости сели», а официант уже открыл стол в iiko — вызов снимается у всех."""
+    while True:
+        await asyncio.sleep(IIKO_WATCH_S)
+        waiting = [r for r in open_requests if r["kind"] == "guests"]
+        for r in waiting:
+            rid, number = key_rid(r["table"]), key_number(r["table"])
+            if await asyncio.to_thread(iiko_table_state, rid, number) != "open":
+                continue
+            who = await asyncio.to_thread(iiko_table_waiter, rid, number)
+            if r in open_requests:
+                open_requests.remove(r)
+            log(f"Стол {number}: официант {(who or {}).get('name') or '?'} открыл заказ в iiko, вызов «гости сели» снят")
+            await broadcast_waiters({"type": "request_done", "id": r["id"], "by": (who or {}).get("name") or ""}, rid)
 
 
 def iiko_menu_for(rid):
@@ -1300,7 +1363,7 @@ def iiko_send_order(rid, number, items, comment, waiter="", waiter_id=None):
 PUSH_FILE = os.path.join(DATA_DIR, "push_subs.json")
 VAPID_FILE = os.path.join(DATA_DIR, "vapid.json")
 PUSH_MAX = 1000
-PUSH_KIND = {"call_waiter": "Вызов официанта", "bill": "Счёт", "order": "Заказ", "cancel": "Отмена заказа",
+PUSH_KIND = {"guests": "Гости сели, ждут официанта", "call_waiter": "Вызов официанта", "bill": "Счёт", "order": "Заказ", "cancel": "Отмена заказа",
              "service": "Просьба", "review": "Отзыв гостя"}
 
 
@@ -1437,7 +1500,10 @@ class WebPush:
 
     async def notify_request(self, req):
         number = key_number(req["table"])
-        subs = self.targets(key_rid(req["table"]), number, req.get("waiter_id"))
+        if req["kind"] == "guests":     # гости сели, стол ничей: всем официантам ресторана, кто в приложении
+            subs = {ep: s for ep, s in self.subs.items() if s.get("rid") == key_rid(req["table"])}
+        else:
+            subs = self.targets(key_rid(req["table"]), number, req.get("waiter_id"))
         if not subs:
             return
         payload = json.dumps({"title": f"Стол {number} · {PUSH_KIND.get(req['kind'], req['kind'])}",
@@ -2490,12 +2556,15 @@ async def handle(ws, path=None):
                     # новое нажатие кнопки
                     convo.update(on=bool(msg.get("conversation")), turns=0, silences=0, prompted=False, unheard=0)
                 convo["active"] = True
+                new_guests = False
+                if msg.get("greet") and not msg.get("followup"):
+                    new_guests = await guests_arrived(table)
                 if not yandex.enabled:
                     await send_json(ws, {"type": "error", "where": "stt",
                                          "message": "на сервере не задан YC_API_KEY: распознавание речи недоступно"})
                     continue
                 if msg.get("greet") and not msg.get("followup"):
-                    await speak(ws, GREETING)
+                    await speak(ws, guest_welcome() if new_guests else GREETING)
                     await send_json(ws, {"type": "greeting_done"})
                 queue = asyncio.Queue()
                 rx["bytes"] = 0
@@ -3329,6 +3398,7 @@ async def main():
         log(f"Сервер слушает ws://{HOST}:{PORT}  (остановить: Ctrl+C)")
         firmware_info()
         asyncio.create_task(firmware_watch())
+        asyncio.create_task(guests_watch())
         log(f"Панель «Платы»: {PUBLIC_URL or ''}/devices " + ("(пароль ADMIN_TOKEN)" if ADMIN_TOKEN else
             "— НЕТ ADMIN_TOKEN: команды платам выключены, просмотр только через /devices/api по LOGS_TOKEN"))
         if feedback is None:
