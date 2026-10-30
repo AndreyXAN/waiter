@@ -2637,6 +2637,8 @@ async def handle(ws, path=None):
         return
     log("Подключился клиент", peer, f"(ресторан {rest}, стол {fixed_table})" if fixed_table else
         (f"(ресторан {rest}, официант {who})" if who else ""))
+    if rights == "device" and fixed_table is not None:
+        keyed_devices[ws] = (parse_qs(urlparse(connection_path(ws, path)).query).get("token") or [""])[0].strip()
     table = "?"
     queue = None
     stt_task = None
@@ -2894,6 +2896,11 @@ async def handle(ws, path=None):
                         log(f"Стол {table}: прошивка версии {fw_by_ws[ws]}{note}")
                         await dev_set_online(table, True)
                         await offer_firmware(ws, table)
+                    if msg.get("lamp"):
+                        log(f"Стол {table}: светильник {str(msg['lamp'])[:8]}")
+                    if msg.get("paired") and fixed_table is not None:
+                        # светильник только что привязали к столу с телефона: подтверждает голосом
+                        await speak(ws, f"Готово! Я светильник стола {fixed_table}. Коснитесь меня, и я помогу гостям.")
 
             elif kind == "status":
                 # плата: состояние раз в 5 секунд (для панели «Платы»)
@@ -3143,6 +3150,8 @@ async def handle(ws, path=None):
         if watch_wearer.pop(ws, None) is not None:
             await watches_changed(rest)
         admins.discard(ws)
+        keyed_devices.pop(ws, None)
+        lamp_key_misses.pop(ws, None)
         board = fw_by_ws.pop(ws, None) is not None
         gone = [k for k, v in devices.items() if v["ws"] is ws]
         for k in gone:
@@ -3517,6 +3526,31 @@ async def offer_firmware(ws, table):
     return True
 
 
+keyed_devices = {}   # соединение платы с ключом стола из кабинета -> ключ
+LAMP_KEYS_WATCH_S = float(os.environ.get("LAMP_KEYS_WATCH_S", "10"))
+lamp_key_misses = {}
+
+
+async def lamp_keys_watch():
+    """Раз в 10 с (LAMP_KEYS_WATCH_S): светильник отвязали или привязали к столу другой — его ключ больше не действует.
+    Отключаем его: светильник включит свою сеть и будет ждать новой привязки с телефона."""
+    while True:
+        await asyncio.sleep(LAMP_KEYS_WATCH_S)
+        for ws, tok in list(keyed_devices.items()):
+            # база кабинета при ошибке чтения отвечает «пусто»: отключаем, только если ключа нет дважды подряд
+            gone = cabinet.device(tok) is None and os.path.exists(cabinet.path)
+            lamp_key_misses[ws] = lamp_key_misses.get(ws, 0) + 1 if gone else 0
+            if lamp_key_misses[ws] >= 2:
+                keyed_devices.pop(ws, None)
+                lamp_key_misses.pop(ws, None)
+                log("Ключ стола отозван в кабинете: отключаю плату", getattr(ws, "remote_address", None))
+                try:
+                    await send_json(ws, {"type": "error", "where": "auth", "message": "светильник отвязан от стола"})
+                    await ws.close(4001, "auth")
+                except Exception:
+                    pass
+
+
 async def firmware_watch():
     """Раз в минуту: появилась новая прошивка, предлагаем её всем подключённым платам."""
     last = None
@@ -3680,6 +3714,7 @@ async def main():
         firmware_info()
         asyncio.create_task(firmware_watch())
         asyncio.create_task(guests_watch())
+        asyncio.create_task(lamp_keys_watch())
         log(f"Панель «Платы»: {PUBLIC_URL or ''}/devices " + ("(пароль ADMIN_TOKEN)" if ADMIN_TOKEN else
             "— НЕТ ADMIN_TOKEN: команды платам выключены, просмотр только через /devices/api по LOGS_TOKEN"))
         if feedback is None:

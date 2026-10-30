@@ -57,6 +57,14 @@
   с сервером, зависла или перезагрузилась, плата сама возвращается к прежней прошивке.
   Номер стола, Wi-Fi и пароли плата запоминает: прошивка с сервера (одна на все столы) их не меняет.
   Первый раз эту прошивку нужно залить по USB, дальше можно по воздуху.
+
+  ПРИВЯЗКА К СТОЛУ С ТЕЛЕФОНА (вкладка lamp_setup.ino). У каждого светильника свой номер из 4 цифр
+  (из заводского номера чипа). Пока светильник не привязан (нет ключа) или долго без Wi-Fi, он включает
+  свою сеть Katya-НОМЕР без пароля, а при касании говорит свой номер и что делать. В кабинете ресторана:
+  Столы → стол → «Привязать светильник», телефон подключают к сети Katya-НОМЕР и жмут «Отправить
+  светильнику». Светильник получает Wi-Fi ресторана и одноразовый билет, меняет билет на ключ стола
+  и перезапускается уже за столом. Поэтому WIFI_SSID и DEVICE_TOKEN ниже можно не заполнять.
+  Настройки с телефона главнее настроек из скетча; забыть ключ стола — команда /unpair.
 */
 
 #include <WiFi.h>
@@ -72,6 +80,9 @@
 #include "esp_app_desc.h"
 #include "esp_timer.h"
 #include <WebServer.h>         // аварийная страница на самой плате
+#include <DNSServer.h>         // своя сеть светильника для привязки: любой адрес ведёт на его страницу
+#include <HTTPClient.h>        // обмен билета привязки на ключ стола
+#include "voice_ru.h"          // голосовые подсказки привязки (делает firmware/tools/make_voice.py)
 
 // ---------- Журнал: всё, что плата пишет в Serial, копируется в память и уходит на сервер (панель «Платы») ----------
 const int LOG_LINES = 300;                // столько последних строк помним
@@ -136,11 +147,12 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 4
+#define FW_VERSION 5
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
-// при прошивке с сервера остаются те, что плата уже помнит.
+// при прошивке с сервера остаются те, что плата уже помнит. Wi-Fi и ключ стола можно не заполнять:
+// светильник получит их с телефона при привязке к столу (см. выше), и тогда они главнее этих.
 const char *WIFI_SSID     = "ИМЯ_ВАШЕЙ_СЕТИ";     // сеть 2,4 ГГц
 const char *WIFI_PASSWORD = "ПАРОЛЬ_СЕТИ";
 const char *OTA_PASSWORD  = "";                   // пароль обновления из Arduino IDE по сети (латиница и цифры,
@@ -243,6 +255,8 @@ int otaFailedVer = 0;                  // версия, которая не пр
 char gRemoteCmd[80] = "";              // команда ждёт выполнения в loop (не в обработчике WebSocket)
 volatile bool gRemoteCmdNew = false;
 volatile bool gStopReq = false;        // /stop: прервать тест микрофона или сенсора
+volatile bool gAuthBad = false;        // сервер не принял ключ (светильник отвязали в кабинете)
+bool wsOn = false;                     // связь с сервером запущена (без ключа не запускаем)
 const char *gResetWhy = "";
 WebServer web(80);                     // аварийная страница на плате
 bool webOn = false;
@@ -776,7 +790,7 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
       Log.println("Подключено к серверу");
       String hello = String("{\"type\":\"hello\",\"role\":\"device\",\"table\":") + TABLE_NUMBER +
                      ",\"vad\":true,\"fw\":" + FW_VERSION + (otaTrial ? ",\"fw_trial\":true" : "") +
-                     (otaFailedVer ? String(",\"fw_failed\":") + otaFailedVer : String("")) + "}";
+                     (otaFailedVer ? String(",\"fw_failed\":") + otaFailedVer : String("")) + lampHello() + "}";
       ws.sendTXT(hello);
       break;
     }
@@ -832,6 +846,7 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
         Log.printf("На сервере нет прошивки новее версии %d\n", FW_VERSION);
       } else if (msgIs(p, length, "error")) {
         Log.printf("Ошибка сервера: %.*s\n", (int)(length > 300 ? 300 : length), p);
+        if (findIn(p, length, "\"auth\"")) gAuthBad = true;
         gFinal = true;
         gDone = true;
         if (!findIn(p, length, "\"tts\"")) gError = true;
@@ -871,6 +886,7 @@ void sendFollowup() {
 }
 
 void startDialog() {
+  if (lampPress()) return;                // не привязан или нет Wi-Fi: говорит свой номер и что делать
   if (!ws.isConnected()) {
     Log.println("Нет связи с сервером");
     beep(300, 250);
@@ -1205,6 +1221,17 @@ bool handleCommand(String line) {
     Log.printf("Прошивка версии %d, место %s%s. Обновление из Arduino IDE: %s\n", FW_VERSION,
                   esp_ota_get_running_partition()->label, otaTrial ? ", НА ПРОВЕРКЕ" : "",
                   otaLanOn ? "включено" : "выключено (нет OTA_PASSWORD)");
+  } else if (line.startsWith("/unpair")) {
+    // забыть ключ стола: светильник снова ждёт привязки с телефона (Wi-Fi остаётся)
+    prefs.putBool("phone", true);
+    prefs.putString("ssid", WIFI_SSID);
+    prefs.putString("pass", WIFI_PASSWORD);
+    prefs.putString("token", "");
+    Log.println("Ключ стола забыт, перезагружаюсь: светильник будет ждать привязки с телефона");
+    delay(300);
+    ESP.restart();
+  } else if (line.startsWith("/lamp")) {
+    lampSayNumber(VOICE_UNPAIRED);
   } else if (line.startsWith("/ota")) {
     if (!ws.isConnected()) Log.println("Нет связи с сервером");
     else {
@@ -1213,7 +1240,7 @@ bool handleCommand(String line) {
     }
   } else {
     Log.println("Команды: /status, /vol N, /volmin N, /autovol on|off, /noise, /noiseq Т Ш, /selftest, /tone, /mic [с], "
-                "/touch, /sens X, /micshift N, /say, /fw, /ota, /stop, /reboot");
+                "/touch, /sens X, /micshift N, /say, /fw, /ota, /lamp, /unpair, /stop, /reboot");
   }
   return true;
 }
@@ -1284,7 +1311,10 @@ static void putIfChanged(const char *key, const char *val) {
 void loadSettings() {
   const esp_partition_t *run = esp_ota_get_running_partition();
   String key = String("srv_") + run->label;
-  bool fromServer = prefs.isKey("table") && prefs.getString(key.c_str(), "") == elfId(esp_app_get_description());
+  // настройки с телефона (привязка к столу) главнее скетча; иначе прошивка с сервера берёт то, что плата помнит
+  bool fromPhone = prefs.getBool("phone", false);
+  bool fromServer = fromPhone ||
+                    (prefs.isKey("table") && prefs.getString(key.c_str(), "") == elfId(esp_app_get_description()));
   if (fromServer) {
     TABLE_NUMBER = prefs.getInt("table", TABLE_NUMBER);
     prefs.getString("ssid", cfgSsid, sizeof(cfgSsid));
@@ -1302,8 +1332,12 @@ void loadSettings() {
     putIfChanged("token", DEVICE_TOKEN);
     putIfChanged("otapw", OTA_PASSWORD);
   }
+  // заглушки из скетча = не заполнено
+  if (strcmp(WIFI_SSID, "ИМЯ_ВАШЕЙ_СЕТИ") == 0) WIFI_SSID = "";
+  if (strcmp(DEVICE_TOKEN, "ПАРОЛЬ_УСТРОЙСТВА") == 0) DEVICE_TOKEN = "";
   Log.printf("Прошивка версии %d (%s), место %s. Стол %d, настройки %s\n", FW_VERSION, FW_MARK, run->label,
-                TABLE_NUMBER, fromServer ? "из памяти платы (прошивка с сервера)" : "из скетча");
+                TABLE_NUMBER, fromPhone ? "с телефона (привязка к столу)" :
+                fromServer ? "из памяти платы (прошивка с сервера)" : "из скетча");
 }
 
 static void otaTrialTimeout(void *) {
@@ -1479,9 +1513,9 @@ void serviceMode(const char *why) {
   if (WiFi.status() != WL_CONNECTED) wifiConnect();
   if (!otaLanOn) otaLanSetup();
   if (!webOn) webSetup();
-  if (!ws.isConnected()) wsConnect();
+  if (!wsOn && !lampUnpaired()) wsConnect();
   for (;;) {
-    ws.loop();
+    if (wsOn) ws.loop();
     logPump();
     statusPump();
     if (webOn) web.handleClient();
@@ -1525,6 +1559,7 @@ static const char *stateName() {
 
 String statusJson() {
   String j = "{\"fw\":" + String(FW_VERSION) + ",\"trial\":" + (otaTrial ? "true" : "false");
+  j += ",\"lamp\":\"" + String(lampNumber()) + "\"";
   j += ",\"up\":" + String(millis() / 1000);
   j += ",\"reset\":"; jsonStr(j, gResetWhy);
   j += ",\"state\":"; jsonStr(j, stateName());
@@ -1598,7 +1633,7 @@ void runRemoteCmd() {
 
 // Вызывается внутри длинных тестов (/mic, /touch): связь с сервером, журнал и страница не замирают
 void remotePoll() {
-  ws.loop();
+  if (wsOn) ws.loop();
   logPump();
   if (webOn) web.handleClient();
 }
@@ -1643,7 +1678,10 @@ void webSetup() {
     Log.println("Аварийная страница на плате выключена: нет OTA_PASSWORD");
     return;
   }
-  web.on("/", []() { if (webAuth()) web.send_P(200, "text/html; charset=utf-8", WEB_PAGE); });
+  web.on("/", []() {
+    if (lampFromAp()) return lampHomePage();     // телефон в сети светильника: страница привязки
+    if (webAuth()) web.send_P(200, "text/html; charset=utf-8", WEB_PAGE);
+  });
   web.on("/api/status", []() { if (webAuth()) web.send(200, "application/json", statusJson()); });
   web.on("/api/log", []() {
     if (!webAuth()) return;
@@ -1725,6 +1763,25 @@ void wifiConnect() {
   Log.println(WiFi.localIP());
 }
 
+// Подключение к Wi-Fi не дольше ms: true — подключились. Дальше Wi-Fi переподключается сам
+bool wifiTry(uint32_t ms) {
+  Log.printf("Подключаюсь к Wi-Fi «%s»", WIFI_SSID);
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < ms) {
+    delay(300);
+    Log.print(".");
+  }
+  if (WiFi.status() != WL_CONNECTED) {
+    Log.println("\nНе удаётся подключиться к Wi-Fi: проверьте имя сети, пароль и что сеть 2,4 ГГц.");
+    return false;
+  }
+  Log.print("\nWi-Fi подключён: ");
+  Log.println(WiFi.localIP());
+  return true;
+}
+
 void wsConnect() {
   String path = "/";
   if (strlen(DEVICE_TOKEN) > 0) path = String("/?token=") + DEVICE_TOKEN;
@@ -1732,6 +1789,7 @@ void wsConnect() {
   else ws.begin(SERVER_HOST, SERVER_PORT, path.c_str());
   ws.onEvent(onWsEvent);
   ws.setReconnectInterval(3000);
+  wsOn = true;
   // проверка связи раз в 15 с. Ответ ждём до 8 с и рвём связь только после 3 пропусков подряд:
   // при слабом Wi-Fi (−75…−85 дБм) ответ на проверку стоит в очереди за звуком, и прежние 3 с × 2
   // обрывали связь посреди разговора ровно через 21 с после подключения
@@ -1769,18 +1827,22 @@ void setup() {
   }
   selfTest();
 
-  wifiConnect();
-  otaLanSetup();
+  lampBoot();
+  // без Wi-Fi или без ключа стола светильник не ждёт вечно, а включает свою сеть для привязки с телефона
+  bool online = WIFI_SSID[0] && wifiTry(30000);
+  if (online) otaLanSetup();
   webSetup();
-  wsConnect();
+  if (!lampUnpaired()) wsConnect();
+  if (!online || lampUnpaired()) lampApStart();
   Log.println("Готово. Нажмите кнопку или напишите вопрос в Serial Monitor.");
 }
 
 void loop() {
-  ws.loop();
+  if (wsOn) ws.loop();
   handleSerial();
   panelLoop();
   otaLoop();
+  lampLoop();
 
   if (gPlayReady) {
     gPlayReady = false;

@@ -5,6 +5,13 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <title>Кабинет ресторана</title>
+<link rel="manifest" href="/cabinet/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Кабинет">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151514" media="(prefers-color-scheme: dark)">
 <style>
   :root {
     --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
@@ -19,7 +26,7 @@
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text);
          font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
-  header { padding: 12px 16px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  header { padding: max(12px, env(safe-area-inset-top)) 16px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
            border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2; }
   header b { font-size: 17px; }
   header .who { color: var(--muted); font-size: 14px; display: flex; gap: 10px; align-items: center; }
@@ -72,6 +79,9 @@
   #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
            border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
   #pane { display: grid; gap: 16px; }
+  ol.steps { margin: 0; padding-left: 22px; display: grid; gap: 8px; }
+  ol.steps li.done { color: var(--good); }
+  .big { font-size: 18px; padding: 12px 16px; width: 100%; }
   .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
   @media (max-width: 480px) { .stats { grid-template-columns: 1fr 1fr 1fr; } .stat b { font-size: 20px; } }
 </style>
@@ -254,6 +264,8 @@ async function overview(pane) {
     [c.tables > 0, "Добавьте столы", "tables"],
     [c.waiters > 0, "Добавьте официантов и выдайте им коды входа", "waiters"],
     [c.dishes > 0, "Загрузите меню и включите его", "menu"],
+    [!!cur.restaurant.wifi_ssid, "Укажите Wi‑Fi ресторана: его получат светильники", "settings"],
+    [c.lamps > 0, "Привяжите светильники к столам", "tables"],
   ];
   pane.innerHTML = `<div class="stats">
       <div class="stat"><b>${c.tables}</b><span class="muted">столов</span></div>
@@ -262,7 +274,7 @@ async function overview(pane) {
     <div class="card"><h2>С чего начать</h2><div class="list">
       ${steps.map(([done, text, t]) => `<div class="item"><div class="grow ${done ? "good" : ""}">${done ? "✓" : "○"} ${text}</div>
         ${done ? "" : `<button class="small" data-go="${t}">Перейти</button>`}</div>`).join("")}</div></div>
-    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Катя отвечает гостям по меню, включённому здесь. Ключ платы вписывается в настройки платы вместо пароля устройства. Личный код официанта — его пароль на странице официанта; PIN из 5 цифр — вход на общих часах ресторана.</p>`;
+    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Катя отвечает гостям по меню, включённому здесь. Светильник привязывается к столу с телефона: Столы → стол → «Привязать светильник». Личный код официанта — его пароль на странице официанта; PIN из 5 цифр — вход на общих часах ресторана.</p>`;
   pane.querySelectorAll("[data-go]").forEach(b => b.onclick = () => { tab = b.dataset.go; reload(); });
 }
 
@@ -276,7 +288,7 @@ async function tables(pane) {
     <div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Столы (${ts.length})</h2><button id="add">Добавить стол</button></div>
     ${ts.length ? `<div class="grid-tables">${ts.map(t => `<div class="tbl" data-id="${t.id}"><b>${esc(t.number)}</b>
         <span class="muted">${esc(t.zone || "без зоны")}${t.seats ? " · " + t.seats + " мест" : ""}</span>
-        <span class="muted ${t.has_key ? "good" : ""}">${t.has_key ? "плата: ключ …" + esc(t.device_key_hint) : "без платы"}</span></div>`).join("")}</div>`
+        <span class="muted ${t.has_key ? "good" : ""}">${t.lamp ? "светильник " + esc(t.lamp) : t.has_key ? "плата: ключ …" + esc(t.device_key_hint) : "без светильника"}</span></div>`).join("")}</div>`
       : `<p class="muted">Столов пока нет.</p>`}`;
   document.getElementById("tc").onsubmit = async ev => {
     ev.preventDefault();
@@ -291,16 +303,26 @@ function tableDialog(t) {
     <div class="row"><label>Номер<input name="number" required maxlength="40" value="${esc(t ? t.number : "")}"></label>
     <label>Мест<input name="seats" type="number" min="0" max="100" value="${t ? t.seats : ""}"></label></div>
     <label>Зона (зал, веранда…)<input name="zone" maxlength="50" value="${esc(t ? t.zone : "")}"></label>
-    ${t ? `<div class="card"><b>Плата на столе</b>
-      <span class="muted">${t.has_key ? "Ключ выдан (заканчивается на …" + esc(t.device_key_hint) + "). Новый ключ отключит старый." : "Ключ ещё не выдан."}</span>
-      <div class="row"><button type="button" id="key">${t.has_key ? "Выдать новый ключ" : "Выдать ключ платы"}</button>
-      <button type="button" class="danger" id="del">Удалить стол</button></div></div>` : ""}`,
+    ${t ? `<div class="card"><b>Светильник на столе</b>
+      <span class="muted ${t.lamp ? "good" : ""}">${t.lamp ? "✓ Привязан светильник " + esc(t.lamp) + "." : t.has_key ? "Плата с ключом …" + esc(t.device_key_hint) + " (настроена вручную)." : "Светильник не привязан."}</span>
+      <button type="button" class="primary" id="lamp">${t.lamp ? "Привязать другой светильник" : "Привязать светильник"}</button>
+      ${t.has_key ? `<button type="button" id="unlamp">Отвязать светильник</button>` : ""}
+      <details><summary class="muted">Для мастера: ключ платы вручную</summary>
+      <p class="muted">${t.has_key ? "Ключ выдан (заканчивается на …" + esc(t.device_key_hint) + "). Новый ключ отключит старый." : "Ключ ещё не выдан."}</p>
+      <button type="button" id="key">${t.has_key ? "Выдать новый ключ" : "Выдать ключ платы"}</button></details>
+      <div class="row"><button type="button" class="danger" id="del">Удалить стол</button></div></div>` : ""}`,
     async d => {
       const body = { number: d.number, zone: d.zone, seats: Number(d.seats || 0) };
       if (t) await api("PUT", R() + "/tables/" + t.id, body); else await api("POST", R() + "/tables", body);
       reload();
     });
   if (!t) return;
+  document.getElementById("lamp").onclick = () => lampDialog(t);
+  const un = document.getElementById("unlamp");
+  if (un) un.onclick = async () => {
+    if (!confirm("Отвязать светильник от стола " + t.number + "? Он перестанет работать здесь и будет ждать новой привязки.")) return;
+    try { await api("DELETE", R() + "/tables/" + t.id + "/lamp"); document.getElementById("dlg").close(); reload(); } catch (e) { fail(e); }
+  };
   document.getElementById("key").onclick = async () => {
     if (t.has_key && !confirm("Старый ключ перестанет работать. Плату на этом столе придётся перенастроить. Продолжить?")) return;
     try { const r = await api("POST", R() + "/tables/" + t.id + "/key");
@@ -311,6 +333,48 @@ function tableDialog(t) {
     if (!confirm("Удалить стол " + t.number + "?")) return;
     try { await api("DELETE", R() + "/tables/" + t.id); document.getElementById("dlg").close(); reload(); } catch (e) { fail(e); }
   };
+}
+
+// ---------- привязка светильника с телефона
+// Светильник без привязки раздаёт свою сеть Katya-XXXX (XXXX — его номер, он называет его при касании).
+// Телефон подключается к ней, приложение открывает страницу светильника и передаёт ему Wi-Fi ресторана
+// и одноразовый билет. Светильник подключается к Wi-Fi, меняет билет на ключ стола и говорит «Готово».
+async function lampDialog(t) {
+  if (!cur.restaurant.wifi_ssid) {
+    document.getElementById("dlg").close();
+    toast("Сначала укажите Wi‑Fi ресторана в настройках", 5000);
+    tab = "settings"; return reload();
+  }
+  let p;
+  try { p = await api("POST", R() + "/tables/" + t.id + "/lamp"); } catch (e) { return fail(e); }
+  const since = Math.floor(Date.now() / 1000) - 5;
+  const url = p.url + "?t=" + encodeURIComponent(p.ticket) + "&s=" + encodeURIComponent(p.ssid) +
+              "&p=" + encodeURIComponent(p.pass) + "&n=" + encodeURIComponent(t.number);
+  dialog("Светильник для стола " + t.number, `
+    <ol class="steps">
+      <li>Коснитесь светильника на этом столе. Он скажет свой номер и сеть, например «Светильник 4721, сеть Katya‑4721».</li>
+      <li>Откройте настройки Wi‑Fi телефона и подключитесь к этой сети Katya‑…. Если телефон скажет «Нет подключения к интернету», всё равно оставайтесь в ней.</li>
+      <li>Вернитесь сюда и нажмите кнопку:</li>
+    </ol>
+    <a class="btn primary big" style="text-align:center" id="send" href="${esc(url)}" target="_blank" rel="noopener">Отправить светильнику</a>
+    <p class="muted">Светильник получит Wi‑Fi «${esc(p.ssid)}», стол и ресторан. Затем верните телефон в обычную сеть: здесь появится отметка, а светильник скажет «Готово».</p>
+    <div class="card" id="lampState"><span class="muted">Ждём светильник…</span></div>`, null);
+  const box = document.getElementById("lampState"), dlg = document.getElementById("dlg");
+  const stop = Date.now() + 20 * 60 * 1000;
+  const poll = async () => {
+    if (!dlg.open || !box.isConnected || Date.now() > stop) return;
+    try {
+      const ts = await api("GET", R() + "/tables");
+      const x = ts.find(z => z.id === t.id);
+      if (x && x.lamp && x.lamp_at >= since) {
+        box.innerHTML = `<b class="good">✓ Светильник ${esc(x.lamp)} привязан к столу ${esc(x.number)}</b>`;
+        reload();
+        return;
+      }
+    } catch (e) {}       // телефон ещё в сети светильника: интернета нет, пробуем дальше
+    setTimeout(poll, 3000);
+  };
+  setTimeout(poll, 3000);
 }
 
 // ---------- официанты
@@ -516,7 +580,12 @@ async function settings(pane) {
     <div class="row"><label>Имя помощника<input name="assistant" maxlength="40" value="${esc(r.assistant)}"></label>
     <label>Голос<select name="voice">${me.voices.map(v => `<option ${v === r.voice ? "selected" : ""}>${v}</option>`).join("")}</select></label></div>
     <label>Приветствие гостям<textarea name="greeting" maxlength="300" placeholder="Например: Здравствуйте! Я Катя, помогу с меню.">${esc(r.greeting)}</textarea></label>
+    <h2 style="margin-top:8px">Wi‑Fi для светильников</h2>
+    <div class="row"><label>Сеть (2,4 ГГц)<input name="wifi_ssid" maxlength="32" autocomplete="off" value="${esc(r.wifi_ssid)}"></label>
+    <label>Пароль<input name="wifi_pass" type="password" maxlength="63" autocomplete="new-password" placeholder="${r.wifi_pass_set ? "сохранён, оставьте пустым" : ""}"></label></div>
+    <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="wifi_open" style="width:auto"> Сеть без пароля</label>
     <button class="primary">Сохранить</button>
+    <p class="muted">Сеть и пароль светильник получает при привязке к столу. Сменили пароль Wi‑Fi — сохраните новый здесь и привяжите светильники заново.</p>
     <p class="muted">Имя помощника и приветствие при посадке гостей Катя берёт отсюда (обновляются за несколько секунд). Голос пока общий для всех ресторанов.</p></form></div>`;
   document.getElementById("sf").onsubmit = async ev => {
     ev.preventDefault();
@@ -555,6 +624,8 @@ async function people(pane) {
 }
 
 // ---------------------------------------------------------------- старт
+// приложение на телефоне: «На экран Домой» (iPhone) или «Установить приложение» (Android)
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/cabinet/sw.js", { scope: "/cabinet/" }).catch(() => {});
 const m = location.hash.match(/invite=([\w-]+)/);
 if (m) showInvite(m[1]); else start();
 </script>
