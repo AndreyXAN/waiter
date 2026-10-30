@@ -176,6 +176,7 @@
     <div id="p-msg" class="muted" style="min-height:20px"></div>
     <div id="p-pad" class="pinpad"></div>
     <button id="p-len" type="button" class="link">Запоминать длину ПИН-кода?</button>
+    <button id="p-code" type="button" class="link" style="margin-top:4px">Первый вход: по личному коду</button>
   </div>
 </div>
 
@@ -753,6 +754,7 @@ function showPin(mode, msg) {
   $("p-title").textContent = mode === "set" ? "Придумайте ПИН-код (4–6 цифр)" : "Введите ПИН-код";
   $("p-msg").textContent = msg || (mode === "set" ? "Можно тот же, что в iikoWaiter" : "");
   $("p-len").style.display = mode === "login" ? "" : "none";
+  $("p-code").style.display = mode === "login" ? "" : "none";
   $("p-len").textContent = pinLen ? "Длина ПИН-кода: " + pinLen + " (сбросить)" : "Запоминать длину ПИН-кода?";
   drawDots();
   document.querySelectorAll(".scr").forEach((s) => s.classList.toggle("on", s.id === "s-pin"));
@@ -784,6 +786,7 @@ $("p-len").addEventListener("click", () => {
   pinLen = pinLen ? 0 : (pin.length >= 4 ? pin.length : 4); store("pinlen", String(pinLen)); showPin("login");
 });
 $("lock").addEventListener("click", () => { pinOk = ""; showPin("login"); });
+$("p-code").addEventListener("click", () => askKey("Личный код официанта из кабинета. После входа придумаете ПИН."));
 function unlocked(name) {
   if (name) { myName = name; $("me").textContent = name.trim().charAt(0).toUpperCase(); $("m-name").textContent = name; }
   show("s-orders"); pollOrders(true);
