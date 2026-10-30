@@ -46,6 +46,9 @@
   textarea { min-height: 70px; resize: vertical; }
   .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
   .row > label { flex: 1 1 160px; }
+  .showpw { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+  .showpw input { width: auto; }
+  .row > .showpw { flex-basis: 100%; }
   .muted { color: var(--muted); font-size: 14px; }
   .bad { color: var(--bad); }
   .good { color: var(--good); }
@@ -95,6 +98,17 @@
 <dialog id="dlg"><form method="dialog" id="dlgForm"></form></dialog>
 <div id="toast"></div>
 <script>
+// «Показать пароль» под каждым полем пароля, и под теми, что страница нарисует позже
+function addShowPw() {
+  document.querySelectorAll('input[type="password"]:not([data-showpw])').forEach((inp) => {
+    inp.dataset.showpw = "1";
+    const box = document.createElement("input"); box.type = "checkbox";
+    box.addEventListener("change", () => { inp.type = box.checked ? "text" : "password"; });
+    const lab = document.createElement("label"); lab.className = "showpw"; lab.append(box, " Показать пароль");
+    (inp.closest("label") || inp).after(lab);
+  });
+}
+addShowPw(); new MutationObserver(addShowPw).observe(document.body, { childList: true, subtree: true });
 "use strict";
 const API = "/cabinet/api/";
 const ROLE = { owner: "владелец", admin: "администратор", super: "администратор сервиса" };

@@ -109,6 +109,9 @@
   .dots { display: flex; gap: 10px; min-height: 16px; }
   .dots i { width: 14px; height: 14px; border-radius: 50%; background: var(--tile); }
   .dots i.on { background: var(--warn); }
+  .dots b { min-width: 14px; font-size: 22px; line-height: 16px; text-align: center; color: var(--warn); }
+  .showpin { display: flex; gap: 8px; align-items: center; color: var(--muted); font-size: 15px; }
+  .showpin input { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); }
   .pinpad { display: grid; grid-template-columns: repeat(3, 72px); gap: 14px 28px; margin-top: 30px; }
   .pinpad button { height: 56px; font-size: 28px; font-weight: 600; border-radius: 50%; }
   .pinpad button:active { background: var(--card); }
@@ -118,6 +121,8 @@
   #login input { background: var(--card); border: 0; border-radius: 12px; padding: 14px; font-size: 18px; outline: 0; }
   #toast { position: fixed; left: 16px; right: 16px; bottom: calc(96px + env(safe-area-inset-bottom)); max-width: 480px; margin: 0 auto;
            padding: 12px 14px; border-radius: 12px; background: #f2f2f7; color: #000; display: none; z-index: 20; font-weight: 600; }
+  #login .showpw { display: flex; gap: 8px; align-items: center; color: var(--muted); }
+  #login .showpw input { width: 20px; height: 20px; padding: 0; accent-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -136,6 +141,7 @@
   <div class="pinbox">
     <div id="p-title">Введите ПИН-код</div>
     <div id="p-dots" class="dots"></div>
+    <label class="showpin"><input id="p-show" type="checkbox"> Показать ПИН</label>
     <div id="p-msg" class="muted" style="min-height:20px"></div>
     <div id="p-pad" class="pinpad"></div>
     <button id="p-len" type="button" class="link">Запоминать длину ПИН-кода?</button>
@@ -192,6 +198,17 @@
 <div id="toast"></div>
 
 <script>
+// «Показать пароль» под каждым полем пароля, и под теми, что страница нарисует позже
+function addShowPw() {
+  document.querySelectorAll('input[type="password"]:not([data-showpw])').forEach((inp) => {
+    inp.dataset.showpw = "1";
+    const box = document.createElement("input"); box.type = "checkbox";
+    box.addEventListener("change", () => { inp.type = box.checked ? "text" : "password"; });
+    const lab = document.createElement("label"); lab.className = "showpw"; lab.append(box, " Показать пароль");
+    (inp.closest("label") || inp).after(lab);
+  });
+}
+addShowPw(); new MutationObserver(addShowPw).observe(document.body, { childList: true, subtree: true });
 "use strict";
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
@@ -545,7 +562,8 @@ function showPin(mode, msg) {
 function drawDots() {
   const d = $("p-dots"); d.innerHTML = "";
   const n = Math.max(pinLen || 4, pin.length);
-  for (let i = 0; i < n; i++) d.append(el("i", i < pin.length ? "on" : ""));
+  const show = $("p-show").checked;   // «Показать ПИН»: цифры вместо точек
+  for (let i = 0; i < n; i++) d.append(i < pin.length && show ? el("b", "", pin[i]) : el("i", i < pin.length ? "on" : ""));
 }
 function pinKey(k) {
   if (k === "⌫") pin = pin.slice(0, -1);
@@ -564,6 +582,8 @@ for (const k of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "OK", "0", "⌫"])
   const b = el("button", "", k); b.type = "button"; if (k === "OK") b.style.fontSize = "18px";
   b.addEventListener("click", () => pinKey(k)); $("p-pad").append(b);
 }
+$("p-show").checked = load("showpin", "") === "1";
+$("p-show").addEventListener("change", () => { store("showpin", $("p-show").checked ? "1" : ""); drawDots(); });
 $("p-len").addEventListener("click", () => {
   pinLen = pinLen ? 0 : (pin.length >= 4 ? pin.length : 4); store("pinlen", String(pinLen)); showPin("login");
 });

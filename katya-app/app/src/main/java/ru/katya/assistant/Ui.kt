@@ -52,6 +52,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -81,6 +82,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -595,17 +597,21 @@ private fun QtyButton(label: String, onClick: () -> Unit) {
 private fun PinDialog(pin: String, onDismiss: () -> Unit, onOk: () -> Unit) {
     var value by remember { mutableStateOf("") }
     var wrong by remember { mutableStateOf(false) }
+    var show by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Вход для персонала") },
         text = {
-            OutlinedTextField(
-                value = value, onValueChange = { value = it.take(8); wrong = false },
-                label = { Text(if (wrong) "Неверный PIN" else "PIN (по умолчанию 0000)") },
-                isError = wrong, singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
-            )
+            Column {
+                OutlinedTextField(
+                    value = value, onValueChange = { value = it.take(8); wrong = false },
+                    label = { Text(if (wrong) "Неверный PIN" else "PIN (по умолчанию 0000)") },
+                    isError = wrong, singleLine = true,
+                    visualTransformation = secret(show),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                )
+                ShowSecret("Показать PIN", show) { show = it }
+            }
         },
         confirmButton = { TextButton(onClick = { if (value == pin) onOk() else wrong = true }) { Text("Войти") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } },
@@ -622,6 +628,7 @@ private fun SettingsDialog(vm: KatyaViewModel) {
     var serverUrl by remember { mutableStateOf(s0.serverUrl) }
     var deviceKey by remember { mutableStateOf(s0.deviceKey) }
     var hook by remember { mutableStateOf(s0.webhookUrl) }
+    var showKey by remember { mutableStateOf(false) }
     var pin by remember { mutableStateOf(s0.staffPin) }
     val voices = remember { vm.availableVoices() }
     var voiceName by remember { mutableStateOf(vm.currentVoiceName()) }
@@ -659,7 +666,8 @@ private fun SettingsDialog(vm: KatyaViewModel) {
                     "(или пароль устройств). Без ключа Катя работает офлайн на демо-меню.", fontSize = 13.sp, color = Muted)
                 OutlinedTextField(serverUrl, { serverUrl = it }, label = { Text("Адрес сервера") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 OutlinedTextField(deviceKey, { deviceKey = it }, label = { Text("Ключ стола") }, singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
+                    visualTransformation = secret(showKey), modifier = Modifier.fillMaxWidth())
+                ShowSecret("Показать ключ", showKey) { showKey = it }
                 Text(
                     if (vm.serverMode) (if (vm.serverConnected) "● Сервер на связи" else "○ ${vm.serverStatus.ifBlank { "Нет связи" }}") else "Сейчас: офлайн-демо",
                     fontSize = 13.sp, color = if (vm.serverMode && vm.serverConnected) Leaf else Terracotta,
@@ -682,6 +690,17 @@ private fun SettingsDialog(vm: KatyaViewModel) {
                 TextButton(onClick = { vm.showSettings = false }, modifier = Modifier.align(Alignment.End)) { Text("Отмена") }
             }
         }
+    }
+}
+
+// пароль скрыт точками, пока не отмечено «Показать»
+private fun secret(show: Boolean): VisualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation()
+
+@Composable
+private fun ShowSecret(label: String, value: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.clickable { onChange(!value) }, verticalAlignment = Alignment.CenterVertically) {
+        Checkbox(checked = value, onCheckedChange = onChange)
+        Text(label, color = Ink, fontSize = 14.sp)
     }
 }
 

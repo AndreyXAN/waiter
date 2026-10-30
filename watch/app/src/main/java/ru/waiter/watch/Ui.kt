@@ -8,6 +8,7 @@ import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -61,6 +62,15 @@ object Ui {
             val m = dp(ctx, 2)
             setMargins(m, m, m, m)
         }
+    }
+
+    /** Галочка «Показать пароль / PIN»: без неё введённое скрыто точками. */
+    fun showBox(ctx: Context, s: String, checked: Boolean, onChange: (Boolean) -> Unit) = CheckBox(ctx).apply {
+        text = s
+        textSize = 13f
+        setTextColor(Color.WHITE)
+        isChecked = checked
+        setOnCheckedChangeListener { _, on -> onChange(on) }
     }
 
     fun card(ctx: Context) = LinearLayout(ctx).apply {
