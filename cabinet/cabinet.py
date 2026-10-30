@@ -31,6 +31,11 @@ from urllib.parse import parse_qs, urlparse
 import menu_check
 from store import Store, check_password, norm_email
 
+try:
+    import iiko
+except ImportError:     # старый скрипт автообновления ставит только прежний список файлов кабинета, без iiko.py
+    iiko = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST = os.environ.get("CABINET_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CABINET_PORT", "8770"))
@@ -46,6 +51,7 @@ LOGIN_FAILS = {}            # ip или почта -> [время неудачн
 LOGIN_LIMIT = (10, 900)     # не больше 10 неудачных попыток за 15 минут
 
 store = None
+IIKO = None             # клиент iiko (только чтение); создаётся по ключам из окружения, проверка подставляет свой
 
 
 def log(*args):
@@ -100,6 +106,20 @@ def restaurant_dir(rid):
     d = os.path.join(DATA, "restaurants", str(int(rid)))
     os.makedirs(d, exist_ok=True)
     return d
+
+
+def iiko_client():
+    global IIKO
+    if IIKO is None:
+        IIKO = (iiko and iiko.from_env()) or False
+    return IIKO or None
+
+
+def norm_name(name):
+    """Название блюда для сравнения меню iiko и Кати: без регистра, «ё», кавычек и лишних пробелов."""
+    s = (name or "").lower().replace("ё", "е")
+    s = "".join(ch if ch.isalnum() else " " for ch in s)
+    return " ".join(s.split())
 
 
 def public_restaurant(r, role):
@@ -385,6 +405,9 @@ class Handler(BaseHTTPRequestHandler):
         # ---------- меню
         if head == "menu":
             return self.api_menu(method, user, rid, parts[1:])
+        # ---------- iiko (только чтение из iiko)
+        if head == "iiko":
+            return self.api_iiko(method, user, rid, parts[1:])
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_tables(self, method, rid, parts):
@@ -491,6 +514,97 @@ class Handler(BaseHTTPRequestHandler):
                                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                                  [("Content-Disposition", "attachment; filename=\"menu-%d.xlsx\"" % m["id"])])
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+
+    def api_iiko(self, method, user, rid, parts):
+        """Связь с кассой iiko. Из iiko только читаем; меняется лишь база кабинета (связь, столы)."""
+        client = iiko_client()
+        r = store.restaurant(rid)
+        if not parts and method == "GET":
+            out = {"configured": bool(client), "org_id": r["iiko_org_id"], "org_name": r["iiko_org_name"],
+                   "can_link": bool(user["is_super"]), "orgs": []}
+            if client and user["is_super"]:
+                try:
+                    out["orgs"] = client.organizations()
+                except iiko.IikoError as e:
+                    out["error"] = str(e)
+            return self.send(HTTPStatus.OK, out)
+        need(client, "Ключи iiko на сервере не настроены.")
+        if parts == ["link"] and method == "POST":
+            # ключ iiko на сервере один на всех, поэтому связывать рестораны может только администратор сервиса
+            need(user["is_super"], "Связать ресторан с iiko может только администратор сервиса.", HTTPStatus.FORBIDDEN)
+            org_id = text_field(self.json_body(), "org_id", 100)
+            name = ""
+            if org_id:
+                org = next((o for o in self.iiko_call(client.organizations) if o["id"] == org_id), None)
+                need(org, "Ключ iiko не видит такого ресторана.")
+                name = org["name"]
+            store.set_iiko_org(rid, org_id, name)
+            log("iiko: ресторан", rid, "связан с", name or "(никем)")
+            return self.send(HTTPStatus.OK, {"ok": True})
+        need(r["iiko_org_id"], "Ресторан ещё не связан с iiko.")
+        org_id = r["iiko_org_id"]
+        if parts == ["tables"] and method == "GET":
+            have = {t["number"] for t in store.tables(rid)}
+            sections = self.iiko_call(client.sections, org_id)
+            for s in sections:
+                for t in s["tables"]:
+                    t["in_cabinet"] = t["number"] in have
+            return self.send(HTTPStatus.OK, {"sections": sections})
+        if parts == ["tables", "import"] and method == "POST":
+            seen, rows, skipped = set(), [], []
+            for s in self.iiko_call(client.sections, org_id):
+                for t in s["tables"]:
+                    if not t["number"] or len(t["number"]) > 10:
+                        skipped.append("%s: стол без номера" % s["name"])
+                    elif t["number"] in seen:
+                        skipped.append("%s: стол %s (такой номер уже есть в другом зале)" % (s["name"], t["number"]))
+                    else:
+                        seen.add(t["number"])
+                        rows.append({"id": t["id"], "number": t["number"], "zone": s["name"][:50],
+                                     "seats": min(t["seats"], 100)})
+            need(len(store.tables(rid)) + len(rows) <= 500, "Слишком много столов.")
+            added, linked = store.import_iiko_tables(rid, rows)
+            log("iiko: столы ресторана", rid, "добавлено", added, "связано", linked)
+            return self.send(HTTPStatus.OK, {"added": added, "linked": linked, "skipped": skipped})
+        if parts == ["menu"] and method == "GET":
+            return self.send(HTTPStatus.OK, self.iiko_menu_compare(client, rid, org_id))
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def iiko_call(self, fn, *args):
+        try:
+            return fn(*args)
+        except iiko.IikoError as e:
+            raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+
+    def iiko_menu_compare(self, client, rid, org_id):
+        """Сравнение меню iiko с включённым меню Кати и стоп-лист iiko. Ничего не меняет."""
+        dishes = self.iiko_call(client.dishes, org_id)
+        stop = self.iiko_call(client.stop_list, org_id)
+        by_id = {d["id"]: d for d in dishes}
+        katya = []
+        active = [m for m in store.menus(rid) if m["active"]]
+        if active:
+            m = store.menu(rid, active[0]["id"])
+            katya = [{"name": d.name, "price": d.price}
+                     for d in menu_check.load_menu(os.path.join(restaurant_dir(rid), m["file"]))]
+        ik = {norm_name(d["name"]): d for d in dishes}
+        kt = {norm_name(d["name"]): d for d in katya}
+        price_diff = []
+        for k in sorted(set(ik) & set(kt)):
+            pi, pk = ik[k]["price"], kt[k]["price"]
+            if pi is not None and pk and abs(float(pi) - float(pk)) >= 1:
+                price_diff.append({"name": kt[k]["name"], "iiko": pi, "katya": pk})
+        limit = 300
+        return {
+            "iiko_count": len(dishes), "katya_count": len(katya), "has_katya_menu": bool(active),
+            "matched": len(set(ik) & set(kt)),
+            "only_iiko": [ik[k] for k in sorted(set(ik) - set(kt))][:limit],
+            "only_katya": [kt[k] for k in sorted(set(kt) - set(ik))][:limit],
+            "price_diff": price_diff[:limit],
+            "stop": sorted(({"name": by_id[p]["name"] if p in by_id else "(нет в меню iiko)", "balance": b}
+                            for p, b in stop.items()), key=lambda x: x["name"])[:limit],
+        }
 
 
 def make_server(host=HOST, port=PORT, data=None):

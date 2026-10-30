@@ -229,7 +229,7 @@ function showHome() {
 }
 
 // ---------------------------------------------------------------- ресторан
-const TABS = [["overview", "Обзор"], ["tables", "Столы"], ["waiters", "Официанты"], ["menu", "Меню"], ["settings", "Настройки"], ["people", "Доступ"]];
+const TABS = [["overview", "Обзор"], ["tables", "Столы"], ["waiters", "Официанты"], ["menu", "Меню"], ["iiko", "iiko"], ["settings", "Настройки"], ["people", "Доступ"]];
 
 async function openRestaurant(rid, toTab) {
   try { cur = await api("GET", "r/" + rid); } catch (e) { fail(e); return showHome(); }
@@ -243,7 +243,7 @@ async function openRestaurant(rid, toTab) {
   if (many) document.getElementById("back").onclick = showHome;
   app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; openRestaurant(rid); });
   const pane = document.getElementById("pane");
-  try { await ({ overview, tables, waiters, menu, settings, people })[tab](pane, rid); } catch (e) { fail(e); }
+  try { await ({ overview, tables, waiters, menu, iiko, settings, people })[tab](pane, rid); } catch (e) { fail(e); }
 }
 const R = () => "r/" + cur.restaurant.id;
 const reload = () => openRestaurant(cur.restaurant.id);
@@ -413,6 +413,68 @@ async function menu(pane) {
     ev.preventDefault();
     try { const r = await api("POST", R() + "/menu/" + active.id + "/ask", fdata(ev.target));
           document.getElementById("ans").innerHTML = `<div class="qa"><b>${esc(r.q)}</b><div>${esc(r.a)}</div></div>`; } catch (e) { fail(e); }
+  };
+}
+
+// ---------- iiko (касса): только чтение из iiko
+async function iiko(pane) {
+  const st = await api("GET", R() + "/iiko");
+  const note = `<p class="muted">Кабинет только читает данные из iiko и ничего в ней не меняет: ни заказов, ни меню, ни стоп-листа.</p>`;
+  if (!st.configured) {
+    pane.innerHTML = `<div class="card"><h2>iiko</h2><p>Ключи iiko на сервере не настроены.</p>${note}</div>`;
+    return;
+  }
+  let link = "";
+  if (st.can_link) {
+    link = st.error ? `<p class="bad">${esc(st.error)}</p>` : `<form id="link" class="row">
+        <label>Ресторан в iiko<select name="org_id"><option value="">— не связан —</option>
+        ${st.orgs.map(o => `<option value="${esc(o.id)}" ${o.id === st.org_id ? "selected" : ""}>${esc(o.name)}</option>`).join("")}</select></label>
+        <button class="primary">Сохранить</button></form>`;
+  }
+  pane.innerHTML = `<div class="card"><h2>Связь с iiko</h2>
+      <div>${st.org_id ? `Связан с рестораном iiko <b>${esc(st.org_name)}</b>.` : "Ресторан пока не связан с iiko."}</div>
+      ${link}${note}</div>
+    ${st.org_id ? `<div class="card"><h2>Залы и столы в iiko</h2><div id="itables"><button id="loadT">Показать столы из iiko</button></div></div>
+    <div class="card"><h2>Меню и стоп-лист iiko</h2><div id="imenu"><button id="loadM">Сравнить с меню Кати</button></div></div>` : ""}`;
+  const lf = document.getElementById("link");
+  if (lf) lf.onsubmit = async ev => {
+    ev.preventDefault();
+    try { await api("POST", R() + "/iiko/link", fdata(ev.target)); toast("Сохранено"); reload(); } catch (e) { fail(e); }
+  };
+  if (!st.org_id) return;
+  document.getElementById("loadT").onclick = async () => {
+    const box = document.getElementById("itables");
+    box.innerHTML = `<p class="muted">Читаю iiko…</p>`;
+    try {
+      const r = await api("GET", R() + "/iiko/tables");
+      const missing = r.sections.reduce((n, s) => n + s.tables.filter(t => !t.in_cabinet).length, 0);
+      box.innerHTML = (r.sections.length ? r.sections.map(s => `<div style="margin-bottom:10px"><b>${esc(s.name)}</b> · ${s.tables.length} столов
+          <div class="chips" style="margin-top:6px">${s.tables.map(t => `<span class="chip ${t.in_cabinet ? "on" : ""}" title="${esc(t.name)}">${esc(t.number)}</span>`).join("")}</div></div>`).join("")
+          : `<p class="muted">В iiko нет залов со столами.</p>`)
+        + `<p class="muted">Зелёные — такие номера уже есть в кабинете.</p>`
+        + (missing ? `<button class="primary" id="impT">Добавить в кабинет недостающие столы (${missing})</button>` : `<p class="good">✓ Все столы iiko есть в кабинете.</p>`);
+      const b = document.getElementById("impT");
+      if (b) b.onclick = async () => {
+        try { const x = await api("POST", R() + "/iiko/tables/import");
+              toast("Добавлено столов: " + x.added + (x.skipped.length ? ". Пропущено: " + x.skipped.join("; ") : ""), 6000);
+              tab = "tables"; reload(); } catch (e) { fail(e); }
+      };
+    } catch (e) { box.innerHTML = ""; fail(e); }
+  };
+  document.getElementById("loadM").onclick = async () => {
+    const box = document.getElementById("imenu");
+    box.innerHTML = `<p class="muted">Читаю iiko…</p>`;
+    const names = (xs, f) => xs.length ? `<ul class="report">${xs.map(x => `<li>${f(x)}</li>`).join("")}</ul>` : `<p class="muted">нет</p>`;
+    const rub = p => p === null || p === undefined ? "" : " · " + p + " ₽";
+    try {
+      const r = await api("GET", R() + "/iiko/menu");
+      box.innerHTML = `<div>В iiko <b>${r.iiko_count}</b> блюд и товаров, в меню Кати <b>${r.katya_count}</b>, совпадают по названию <b>${r.matched}</b>.</div>
+        ${r.has_katya_menu ? "" : `<p class="warn">Меню Кати не включено: сравнивать не с чем.</p>`}
+        <details open><summary>Сейчас в стоп-листе iiko (${r.stop.length})</summary>${names(r.stop, x => esc(x.name) + (x.balance > 0 ? " · осталось " + x.balance : ""))}</details>
+        <details><summary>Цена в iiko другая (${r.price_diff.length})</summary>${names(r.price_diff, x => `${esc(x.name)}: iiko ${x.iiko} ₽, у Кати ${x.katya} ₽`)}</details>
+        <details><summary>Есть в iiko, нет у Кати (${r.only_iiko.length})</summary>${names(r.only_iiko, x => esc(x.name) + (x.group ? ` <span class="muted">(${esc(x.group)})</span>` : "") + rub(x.price))}</details>
+        <details><summary>Есть у Кати, нет в iiko (${r.only_katya.length})</summary>${names(r.only_katya, x => esc(x.name) + rub(x.price))}</details>`;
+    } catch (e) { box.innerHTML = ""; fail(e); }
   };
 }
 
