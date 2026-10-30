@@ -27,6 +27,7 @@
   main { padding: 16px; max-width: 560px; margin: 0 auto; display: grid; gap: 14px; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; }
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row > .showpw { flex-basis: 100%; order: 1; display: flex; gap: 8px; align-items: center; }
   label { color: var(--muted); font-size: 14px; }
   input[type=number] { width: 4.5em; }
   input[type=text], input[type=number] { font: inherit; padding: 10px; border-radius: 8px;
@@ -85,6 +86,17 @@
 </main>
 
 <script>
+// «Показать пароль» под каждым полем пароля, и под теми, что страница нарисует позже
+function addShowPw() {
+  document.querySelectorAll('input[type="password"]:not([data-showpw])').forEach((inp) => {
+    inp.dataset.showpw = "1";
+    const box = document.createElement("input"); box.type = "checkbox";
+    box.addEventListener("change", () => { inp.type = box.checked ? "text" : "password"; });
+    const lab = document.createElement("label"); lab.className = "showpw"; lab.append(box, " Показать пароль");
+    (inp.closest("label") || inp).after(lab);
+  });
+}
+addShowPw(); new MutationObserver(addShowPw).observe(document.body, { childList: true, subtree: true });
 "use strict";
 const $ = (id) => document.getElementById(id);
 

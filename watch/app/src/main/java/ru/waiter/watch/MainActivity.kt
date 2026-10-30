@@ -109,11 +109,13 @@ class MainActivity : Activity() {
     // ---------- вход по PIN: 5 цифр, отправляется сам после пятой ----------
 
     private var typed = ""
+    private var showPin = false     // «Показать PIN»: цифры вместо точек
 
     private fun drawPin() {
         list.addView(Ui.text(this, "Введите PIN", 14f, bold = true, center = true))
-        val dots = (0 until 5).joinToString(" ") { if (it < typed.length) "●" else "○" }
+        val dots = (0 until 5).joinToString(" ") { if (it >= typed.length) "○" else if (showPin) typed[it].toString() else "●" }
         list.addView(Ui.text(this, dots, 20f, center = true))
+        list.addView(Ui.showBox(this, "Показать PIN", showPin) { showPin = it; draw() })
         val (msg, color) = when {
             !Store.online -> Store.status to Ui.RED
             Store.loginBusy -> "Проверяю…" to Ui.MUTED

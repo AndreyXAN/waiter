@@ -30,6 +30,11 @@ class SettingsActivity : Activity() {
         // пароль не показываем и не подставляем: на часах его легко случайно стереть; пустое поле = прежний пароль
         val key = field(if (cfg.key.isEmpty()) "Пароль сервера" else "Новый пароль сервера (пусто = не менять)", "",
             InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD)
+        col.addView(Ui.showBox(this, "Показать пароль", false) { on ->
+            key.inputType = InputType.TYPE_CLASS_TEXT or
+                (if (on) InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD else InputType.TYPE_TEXT_VARIATION_PASSWORD)
+            key.setSelection(key.text.length)
+        })
         val server = field("Сервер", cfg.server, InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI)
         col.addView(Ui.button(this, "Сохранить", Ui.GREEN) {
             if (key.text.isNotBlank()) cfg.key = key.text.toString()

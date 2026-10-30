@@ -3246,6 +3246,7 @@ DEVICES_PAGE = r'''<!doctype html>
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 14px; font-size: 14px; }
   .grid b { font-weight: 600; }
   .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .row > .showpw { flex-basis: 100%; order: 1; display: flex; gap: 8px; align-items: center; }
   button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card);
            color: var(--text); padding: 8px 12px; cursor: pointer; }
   button.primary { background: var(--accent); color: var(--accent-text); border: 0; font-weight: 600; }
@@ -3318,6 +3319,17 @@ DEVICES_PAGE = r'''<!doctype html>
 </main>
 <div id="toast"></div>
 <script>
+// «Показать пароль» под каждым полем пароля, и под теми, что страница нарисует позже
+function addShowPw() {
+  document.querySelectorAll('input[type="password"]:not([data-showpw])').forEach((inp) => {
+    inp.dataset.showpw = "1";
+    const box = document.createElement("input"); box.type = "checkbox";
+    box.addEventListener("change", () => { inp.type = box.checked ? "text" : "password"; });
+    const lab = document.createElement("label"); lab.className = "showpw"; lab.append(box, " Показать пароль");
+    (inp.closest("label") || inp).after(lab);
+  });
+}
+addShowPw(); new MutationObserver(addShowPw).observe(document.body, { childList: true, subtree: true });
 const $ = (id) => document.getElementById(id);
 function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function load(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
