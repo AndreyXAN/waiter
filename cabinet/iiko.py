@@ -46,6 +46,8 @@ READ_ONLY_PATHS = frozenset({
     "/api/1/stop_lists",                            # стоп-лист
     "/api/1/commands/status",                       # дошёл ли созданный заказ до кассы (только читает)
     "/api/1/order/by_table",                        # открытые заказы столов (только читает)
+    "/api/employees/v1/employee/list",              # сотрудники (официанты)
+    "/api/employees/v1/positions/list",             # должности сотрудников
 })
 ORDER_CREATE = "/api/1/order/create"                # единственная запись, см. create_table_order
 
@@ -187,6 +189,8 @@ class Client:
             for d in self.external_items(self.post("/api/2/menu/by_id", body), org_id):
                 if d["id"] not in seen:
                     seen.add(d["id"])
+                    # из какого меню и по какой цене: это же уходит в заказ, чтобы касса взяла цену этого меню
+                    d["menu_id"], d["price_category_id"] = str(em["id"]), body.get("priceCategoryId")
                     out.append(d)
         return ("внешнее меню " + ", ".join("«%s»" % n for n in names)) if names else "", out
 
@@ -240,6 +244,37 @@ class Client:
                         out[pid] = min(out.get(pid, it.get("balance") or 0), it.get("balance") or 0)
         return out
 
+    def employees(self, org_id):
+        """Работающие сотрудники ресторана: [{"id", "name", "code", "role_id", "role"}]. Только чтение.
+        ПИН-кодов iiko не отдаёт: официант задаёт свой ПИН в приложении при первом входе."""
+        roles = {}
+        try:
+            res = self.post("/api/employees/v1/positions/list", {"limit": 1000, "offset": 0})
+            roles = {p["id"]: (p.get("name") or "").strip() for p in res.get("items") or [] if p.get("id")}
+        except IikoError:
+            pass        # без названий должностей список всё равно нужен
+        fields = ["id", "name", "firstName", "lastName", "code", "mainRoleId", "isFired", "isSystem",
+                  "mainOrganizationId", "organizationIds"]
+        out, offset = [], 0
+        while True:
+            res = self.post("/api/employees/v1/employee/list", {"fields": fields, "limit": 500, "offset": offset,
+                                                                "filters": [{"field": "isFired", "value": "false"}]})
+            items = res.get("items") or []
+            for e in items:
+                orgs = set(e.get("organizationIds") or []) | {e.get("mainOrganizationId")}
+                orgs.discard(None)
+                orgs.discard("")
+                # сотрудник другого ресторана сети не нужен; без ресторана вовсе — оставляем
+                if not e.get("id") or e.get("isFired") or e.get("isSystem") or (orgs and org_id not in orgs):
+                    continue
+                name = (e.get("name") or " ".join(x for x in (e.get("firstName"), e.get("lastName")) if x) or "").strip()
+                out.append({"id": e["id"], "name": name or "Без имени", "code": (e.get("code") or "").strip(),
+                            "role_id": e.get("mainRoleId") or "", "role": roles.get(e.get("mainRoleId"), "")})
+            offset += len(items)
+            if not items or offset >= (res.get("totalCount") or 0) or offset >= 5000:
+                break
+        return sorted(out, key=lambda e: e["name"].lower())
+
     # ---------------------------------------------------------------- заказ (единственная запись)
 
     def order_table(self, org_id, table_id):
@@ -258,7 +293,8 @@ class Client:
         raise WriteRefused("Стола нет в залах iiko (удалён или от другого ресторана).")
 
     def create_table_order(self, org_id, table_id, items, comment=""):
-        """Создать заказ на столе iiko. items: [{"product_id", "amount", "size_id", "comment"}].
+        """Создать заказ на столе iiko. items: [{"product_id", "amount", "size_id", "comment", "menu_id",
+        "price_category_id"}]; если все блюда из одного внешнего меню, его id уходит в заказ (цены этого меню).
         Возвращает {"order_id", "correlation_id", "hall", "table"}. Зал проверяется по iiko перед отправкой."""
         target = self.order_table(org_id, table_id)
         lines = []
@@ -276,10 +312,18 @@ class Client:
         if not lines:
             raise IikoError("В заказе нет блюд.")
         order = {"tableIds": [table_id], "items": lines}
+        menus = {(it.get("menu_id") or "", it.get("price_category_id") or "") for it in items}
+        if len(menus) == 1:
+            menu_id, pc_id = menus.pop()
+            if menu_id:
+                order["menuId"] = menu_id
+            if pc_id:
+                order["priceCategoryId"] = pc_id
         if comment:
             order["comment"] = str(comment)[:500]
+        # checkStopList: касса сама откажет, если блюдо закончилось, пока официант собирал заказ
         res = self._send(ORDER_CREATE, {"organizationId": org_id, "terminalGroupId": target["terminal_group_id"],
-                                        "order": order})
+                                        "order": order, "createOrderSettings": {"checkStopList": True}})
         info = res.get("orderInfo") or {}
         return {"order_id": info.get("id") or "", "correlation_id": res.get("correlationId") or "",
                 "hall": target["hall"], "table": target["table"]["number"]}
@@ -329,5 +373,6 @@ def match_items(items, dishes):
             missing.append(it.get("name") or "?")
             continue
         out.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": it.get("qty") or 1,
+                    "menu_id": d.get("menu_id"), "price_category_id": d.get("price_category_id"),
                     "comment": "; ".join(it.get("notes") or [])})
     return out, missing

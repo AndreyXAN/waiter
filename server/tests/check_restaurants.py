@@ -270,6 +270,9 @@ class FakeIiko(BaseHTTPRequestHandler):
             "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [{"productId": "stop-1", "balance": 0}]}]}]},
             "/api/1/order/create": {"correlationId": "c-1", "orderInfo": {"id": "o-1"}},
             "/api/1/commands/status": {"state": "Success"},
+            "/api/employees/v1/positions/list": {"items": [{"id": "r-w", "name": "Официант"}]},
+            "/api/employees/v1/employee/list": {"items": [
+                {"id": "e-1", "name": "Офик 1", "mainRoleId": "r-w", "mainOrganizationId": "org-1"}], "totalCount": 1},
             "/api/1/order/by_table": {"orders": [
                 {"id": "o-open", "order": {"tableIds": ["t-it5"], "status": "New", "sum": 500, "guestsInfo": {"count": 2},
                                            "whenCreated": "2026-10-30 12:12:00.000", "items": [
@@ -354,6 +357,11 @@ async def run_iiko(port, keys, db):
     check(q and q["table"] == "Тест 1" and q.get("items") and q["items"][0]["qty"] == 2,
           "заявка Кати пришла официанту с блюдами: %s" % (q or {}).get("items"))
     carb = [i for i, n in FakeIiko.dishes if "арбонар" in n.lower()]
+    await w.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": carb[0] if carb else "x", "qty": 1}]})
+    r = await w.wait("iiko_order_result", 20)
+    check(r and not r["ok"] and not orders_sent(), "официант, не связанный с сотрудником iiko, заказ не отправит: "
+          + (r or {}).get("message", ""))
+    st.import_iiko_waiters(1, [{"id": "e-1", "name": "Офик 1"}])          # кабинет: «Перенести официантов из iiko»
     await w.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "nope", "qty": 1}]})
     r = await w.wait("iiko_order_result", 20)
     check(r and not r["ok"] and not orders_sent(), "блюдо не из меню iiko не отправляется")
@@ -367,6 +375,8 @@ async def run_iiko(port, keys, db):
     check(sent and sent[0]["order"]["tableIds"] == ["t-test1"] and sent[0]["order"]["items"][0]["amount"] == 2
           and sent[0]["order"]["items"][0]["comment"] == "без пармезана" and sent[0]["order"]["items"][1]["amount"] == 0.3,
           "в iiko стол «Тест 1», 2 порции с комментарием и 0,3 весового")
+    check(sent and sent[0]["order"].get("menuId") == "1" and sent[0].get("createOrderSettings") == {"checkStopList": True},
+          "в заказе id внешнего меню, касса проверяет стоп-лист")
     check(await w.wait("request_done") is not None, "заявка Кати закрыта после отправки в iiko")
 
     await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})

@@ -56,7 +56,7 @@
          text-align: center; cursor: pointer; }
   .tbl b { font-size: 22px; }
   .secret { font: 600 18px/1.3 ui-monospace, Menlo, Consolas, monospace; background: var(--new); padding: 10px;
-            border-radius: 8px; word-break: break-all; user-select: all; }
+            border-radius: 8px; word-break: break-all; user-select: all; white-space: pre-line; }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
   .stat { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; text-align: center; }
   .stat b { display: block; font-size: 26px; }
@@ -419,7 +419,7 @@ async function menu(pane) {
 // ---------- iiko (касса): только чтение из iiko
 async function iiko(pane) {
   const st = await api("GET", R() + "/iiko");
-  const note = `<p class="muted">Кабинет только читает данные из iiko и ничего в ней не меняет: ни заказов, ни меню, ни стоп-листа.</p>`;
+  const note = `<p class="muted">Кабинет только читает данные из iiko и ничего в ней не меняет: ни заказов, ни сотрудников, ни меню, ни стоп-листа.</p>`;
   if (!st.configured) {
     pane.innerHTML = `<div class="card"><h2>iiko</h2><p>Ключи iiko на сервере не настроены.</p>${note}</div>`;
     return;
@@ -435,6 +435,7 @@ async function iiko(pane) {
       <div>${st.org_id ? `Связан с рестораном iiko <b>${esc(st.org_name)}</b>.` : "Ресторан пока не связан с iiko."}</div>
       ${link}${note}</div>
     ${st.org_id ? `<div class="card"><h2>Залы и столы в iiko</h2><div id="itables"><button id="loadT">Показать столы из iiko</button></div></div>
+    <div class="card"><h2>Официанты из iiko</h2><div id="iwait"><button id="loadW">Показать сотрудников iiko</button></div></div>
     <div class="card"><h2>Меню и стоп-лист iiko</h2><div id="imenu"><button id="loadM">Сравнить с меню Кати</button></div></div>` : ""}`;
   const lf = document.getElementById("link");
   if (lf) lf.onsubmit = async ev => {
@@ -459,6 +460,31 @@ async function iiko(pane) {
         try { const x = await api("POST", R() + "/iiko/tables/import");
               toast("Добавлено столов: " + x.added + (x.skipped.length ? ". Пропущено: " + x.skipped.join("; ") : ""), 6000);
               tab = "tables"; reload(); } catch (e) { fail(e); }
+      };
+    } catch (e) { box.innerHTML = ""; fail(e); }
+  };
+  document.getElementById("loadW").onclick = async () => {
+    const box = document.getElementById("iwait");
+    box.innerHTML = `<p class="muted">Читаю iiko…</p>`;
+    try {
+      const r = await api("GET", R() + "/iiko/waiters");
+      box.innerHTML = (r.people.length ? `<div class="list">${r.people.map(p => `<label class="row" style="gap:8px">
+            <input type="checkbox" value="${esc(p.id)}" ${p.waiter || p.in_cabinet ? "checked" : ""}>
+            <span>${esc(p.name)} <span class="muted">${esc(p.role || "должность не указана")}</span>${p.in_cabinet ? ` <span class="good">✓ в кабинете</span>` : ""}</span></label>`).join("")}</div>`
+          : `<p class="muted">iiko не вернула работающих сотрудников этого ресторана.</p>`)
+        + `<p class="muted">Отмечены официанты. Новым выдаётся код первого входа; при первом входе в приложение официант задаёт свой ПИН (тот же, что в iikoWaiter). Имена берутся из iiko. В iiko ничего не меняется.</p>`
+        + (r.gone.length ? `<p class="warn">В iiko больше не работают: ${r.gone.map(esc).join(", ")}. При переносе они будут выключены в кабинете.</p>` : "")
+        + (r.people.length ? `<button class="primary" id="impW">Перенести отмеченных в кабинет</button>` : "");
+      const b = document.getElementById("impW");
+      if (b) b.onclick = async () => {
+        const ids = [...box.querySelectorAll("input[type=checkbox]:checked")].map(x => x.value);
+        try {
+          const x = await api("POST", R() + "/iiko/waiters/import", { ids });
+          const msg = "Связано: " + x.linked + ", добавлено: " + x.added.length + (x.off ? ", выключено: " + x.off : "");
+          if (x.added.length) showSecret("Коды первого входа", x.added.map(a => a.name + ": " + a.code).join("\n"),
+            msg + ". Коды показываются один раз, передайте их официантам. Официант входит по коду и задаёт свой ПИН.");
+          else toast(msg, 6000);
+        } catch (e) { fail(e); }
       };
     } catch (e) { box.innerHTML = ""; fail(e); }
   };
