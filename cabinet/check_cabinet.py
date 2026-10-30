@@ -322,6 +322,10 @@ def check_iiko_order():
             {"type": "Product", "productId": "p-pelm", "amount": 1, "productSizeId": "sz"}]}},
           "в iiko уходит только стол, блюда, количество и комментарии (без цен)")
     check(on.command_status(FakeIiko.ORG, res["correlation_id"]) == ("Success", ""), "статус заказа читается")
+    on.create_table_order(FakeIiko.ORG, "t30", [{"product_id": FakeIiko.BORSCH, "amount": 0.3}])
+    check(fake.bodies["/api/1/order/create"]["order"]["items"][0]["amount"] == 0.3, "дробное количество (весовое блюдо)")
+    check("/api/1/order/by_table" in iiko.READ_ONLY_PATHS and on.table_orders(FakeIiko.ORG, []) == [],
+          "открытые заказы столов — только чтение")
     for bad in ([], [{"product_id": FakeIiko.BORSCH, "amount": 0}], [{"product_id": "", "amount": 1}],
                 [{"product_id": FakeIiko.BORSCH, "amount": 500}]):
         n = fake.paths.count("/api/1/order/create")

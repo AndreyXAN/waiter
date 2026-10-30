@@ -270,6 +270,11 @@ class FakeIiko(BaseHTTPRequestHandler):
             "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [{"productId": "stop-1", "balance": 0}]}]}]},
             "/api/1/order/create": {"correlationId": "c-1", "orderInfo": {"id": "o-1"}},
             "/api/1/commands/status": {"state": "Success"},
+            "/api/1/order/by_table": {"orders": [
+                {"id": "o-open", "order": {"tableIds": ["t-it5"], "status": "New", "sum": 500, "guestsInfo": {"count": 2},
+                                           "whenCreated": "2026-10-30 12:12:00.000", "items": [
+                    {"product": {"id": "x", "name": "Три шоколада"}, "amount": 1, "status": "CookingStarted"}]}},
+                {"id": "o-closed", "order": {"tableIds": ["t-it5"], "status": "Closed", "items": []}}]},
         }.get(self.path)
         data = json.dumps(res if res is not None else {"errorDescription": "нет такого адреса"}).encode()
         self.send_response(200 if res is not None else 404)
@@ -301,6 +306,13 @@ async def run_iiko(port, keys, db):
     m = await w.wait("iiko_menu")
     check(m and m["on"] and m["tables"] == ["Тест 1"], "меню iiko в приложении; заказ можно только на «Тест 1»: %s"
           % ((m or {}).get("tables") or (m or {}).get("message")))
+    halls = {h["name"]: [t["label"] for t in h["tables"]] for h in (m or {}).get("halls", [])}
+    check(halls == {"Тест": ["Тест 1"], "Италия": ["Италия 5"]}, "залы и столы для экрана «Выберите стол»: %s" % halls)
+    await w.send({"type": "iiko_orders"})
+    o = await w.wait("iiko_orders")
+    check(o and o["on"] and [x["table"] for x in o["orders"]] == ["Италия 5"] and o["orders"][0]["hall"] == "Италия"
+          and o["orders"][0]["items"][0]["status"] == "CookingStarted" and o["orders"][0]["guests"] == 2,
+          "открытые заказы столов из iiko (закрытые не показываются)")
     stop = [d for d in (m or {}).get("dishes", []) if d["id"] == "stop-1"]
     check(stop and stop[0]["stop"], "блюдо из стоп-листа помечено")
 
@@ -323,12 +335,14 @@ async def run_iiko(port, keys, db):
     r = await w.wait("iiko_order_result", 20)
     check(r and not r["ok"] and not orders_sent(), "блюдо не из меню iiko не отправляется")
     await w.send({"type": "iiko_order", "table": "Тест 1", "request_id": q["id"] if q else None,
-                  "items": [{"id": carb[0] if carb else "x", "qty": 2, "comment": "без пармезана"}]})
+                  "items": [{"id": carb[0] if carb else "x", "qty": 2, "comment": "без пармезана"},
+                            {"id": carb[0] if carb else "x", "qty": 0.3}]})
     r = await w.wait("iiko_order_result", 20)
     sent = orders_sent()
     check(r and r["ok"] and len(sent) == 1, "заказ ушёл в iiko: " + (r or {}).get("message", ""))
     check(sent and sent[0]["order"]["tableIds"] == ["t-test1"] and sent[0]["order"]["items"][0]["amount"] == 2
-          and sent[0]["order"]["items"][0]["comment"] == "без пармезана", "в iiko стол «Тест 1», 2 порции, комментарий")
+          and sent[0]["order"]["items"][0]["comment"] == "без пармезана" and sent[0]["order"]["items"][1]["amount"] == 0.3,
+          "в iiko стол «Тест 1», 2 порции с комментарием и 0,3 весового")
     check(await w.wait("request_done") is not None, "заявка Кати закрыта после отправки в iiko")
 
     await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})

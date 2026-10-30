@@ -45,6 +45,7 @@ READ_ONLY_PATHS = frozenset({
     "/api/2/menu/by_id",                            # одно внешнее меню
     "/api/1/stop_lists",                            # стоп-лист
     "/api/1/commands/status",                       # дошёл ли созданный заказ до кассы (только читает)
+    "/api/1/order/by_table",                        # открытые заказы столов (только читает)
 })
 ORDER_CREATE = "/api/1/order/create"                # единственная запись, см. create_table_order
 
@@ -262,7 +263,8 @@ class Client:
         target = self.order_table(org_id, table_id)
         lines = []
         for it in items:
-            amount = int(it.get("amount") or 0)
+            amount = round(float(it.get("amount") or 0), 3)        # дробное — весовые блюда, 0.3 кг
+            amount = int(amount) if amount == int(amount) else amount
             if not it.get("product_id") or not 0 < amount <= 50:
                 raise IikoError("Неверная позиция заказа.")
             line = {"type": "Product", "productId": it["product_id"], "amount": amount}
@@ -281,6 +283,31 @@ class Client:
         info = res.get("orderInfo") or {}
         return {"order_id": info.get("id") or "", "correlation_id": res.get("correlationId") or "",
                 "hall": target["hall"], "table": target["table"]["number"]}
+
+    def table_orders(self, org_id, table_ids):
+        """Открытые заказы столов: [{"id", "table_id", "status", "sum", "guests", "created", "waiter", "number",
+        "items": [{"name", "amount", "status", "comment"}]}]. Только чтение."""
+        if not table_ids:
+            return []
+        res = self.post("/api/1/order/by_table", {"organizationIds": [org_id], "tableIds": list(table_ids)[:200],
+                                                  "statuses": ["New", "Bill"]})
+        out = []
+        for o in res.get("orders") or []:
+            od = o.get("order") or {}
+            if not od or od.get("status") not in ("New", "Bill"):
+                continue
+            items = []
+            for it in od.get("items") or []:
+                if it.get("deleted") or it.get("status") == "Deleted":
+                    continue
+                prod = it.get("product") or {}
+                items.append({"name": (prod.get("name") or it.get("name") or "").strip(), "amount": it.get("amount") or 0,
+                              "status": it.get("status") or "", "comment": (it.get("comment") or "").strip()})
+            out.append({"id": o.get("id") or "", "table_id": (od.get("tableIds") or [""])[0], "status": od.get("status"),
+                        "sum": od.get("sum") or 0, "guests": (od.get("guestsInfo") or {}).get("count") or 0,
+                        "created": od.get("whenCreated") or "", "number": od.get("number"),
+                        "waiter": ((od.get("waiter") or {}).get("name") or "").strip(), "items": items})
+        return out
 
     def command_status(self, org_id, correlation_id):
         """Что с отправленным заказом: ("InProgress" | "Success" | "Error", текст ошибки)."""
@@ -301,6 +328,6 @@ def match_items(items, dishes):
         if not d or not d.get("id"):
             missing.append(it.get("name") or "?")
             continue
-        out.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": int(it.get("qty") or 1),
+        out.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": it.get("qty") or 1,
                     "comment": "; ".join(it.get("notes") or [])})
     return out, missing
