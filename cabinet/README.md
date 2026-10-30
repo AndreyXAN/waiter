@@ -25,7 +25,11 @@
 - `cabinet.py` — веб-сервер (только стандартная библиотека Python) и API `/cabinet/api/...`.
 - `store.py` — база SQLite `cabinet.db`. Пароли — scrypt, ключи плат, коды, приглашения и сессии — только sha256.
 - `menu_check.py` — проверка меню; читает меню тем же `menu_logic.py`, что и Катя.
-- `iiko.py` — связь с iikoCloud API, только чтение. Ключи в `/etc/waiter/iiko.env` (root, права 600):
+- `iiko.py` — связь с iikoCloud API. Кабинет только читает. Единственная запись — заказ стола из приложения
+  официанта (/waiter, «Новый заказ» или заказ Кати «Проверить и отправить в iiko»): Катя создаёт его в iiko
+  только на столах залов из `IIKO_ORDER_HALLS` в `/etc/waiter/env` (например `IIKO_ORDER_HALLS=Тест`; пусто —
+  заказы в iiko не отправляются). Стол должен быть перенесён из iiko в кабинет.
+- Ключи iiko для кабинета — в `/etc/waiter/iiko.env` (root, права 600):
   `IIKO_API_LOGIN` (API-логин ресторана из iikoWeb), `IIKO_APP_ID` и `IIKO_CLIENT_SECRET` (приложение на портале
   разработчика iiko). Служба кабинета подключает этот файл; свои настройки она берёт из `/etc/waiter/cabinet.env`,
   а секреты Кати из `/etc/waiter/env` ей не видны.

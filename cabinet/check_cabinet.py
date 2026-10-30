@@ -212,6 +212,7 @@ def run(port):
     check(st == 403, "чужое меню не скачать")
 
     check_iiko(andrey, owner, rid)
+    check_iiko_order()
 
     print("Доступ")
     st, mem = owner.call("GET", "r/%d" % rid)
@@ -231,6 +232,7 @@ class FakeIiko:
 
     def __init__(self):
         self.paths = []
+        self.bodies = {}
         self.fail = None
         self.hall2 = '"Веранда"'         # в настоящей iiko названия залов в кавычках, номера в залах повторяются
         self.empty_nomenclature = False  # блюда только во внешнем меню (как у «Династии»)
@@ -240,6 +242,7 @@ class FakeIiko:
         import urllib.error
         path = req.full_url.split("iiko.services", 1)[1]
         self.paths.append(path)
+        self.bodies[path] = json.loads(req.data or b"{}")
         if self.fail:
             raise urllib.error.HTTPError(req.full_url, self.fail, "err", {},
                                          io.BytesIO(b'{"errorDescription": "License expired"}'))
@@ -262,6 +265,8 @@ class FakeIiko:
                 {"id": "p-old", "name": "Старое блюдо", "type": "Dish", "isDeleted": True}]},
             "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [
                 {"productId": self.BORSCH, "balance": 0}, {"productId": "p-ingredient", "balance": 0}]}]}]},
+            "/api/1/order/create": {"correlationId": "corr-1", "orderInfo": {"id": "ord-1", "creationStatus": "InProgress"}},
+            "/api/1/commands/status": {"state": "Success"},
             "/api/2/menu": {"externalMenus": [{"id": "55409", "name": "QR МЕНЮ"}], "priceCategories": [{"id": "pc1"}]},
             "/api/2/menu/by_id": {"itemCategories": [
                 {"name": "Супы", "items": [
@@ -277,6 +282,60 @@ class FakeIiko:
             assert json.loads(req.data) == {"externalMenuId": "55409", "organizationIds": [self.ORG],
                                             "priceCategoryId": "pc1"}, "неверный запрос внешнего меню"
         return io.BytesIO(json.dumps(res).encode())
+
+
+def check_iiko_order():
+    print("iiko: заказ из приложения официанта (только разрешённые залы)")
+    fake = FakeIiko()
+    off = iiko.Client("login", "app", "secret", opener=fake)
+    items = [{"product_id": FakeIiko.BORSCH, "amount": 2, "comment": "без сметаны"}]
+    try:
+        off.create_table_order(FakeIiko.ORG, "t30", items)
+        refused = False
+    except iiko.WriteRefused:
+        refused = True
+    check(refused and "/api/1/order/create" not in fake.paths, "без IIKO_ORDER_HALLS заказ в iiko не отправляется")
+    check(iiko.from_env({"IIKO_API_LOGIN": "x"}).order_halls == frozenset(), "по умолчанию залов для заказов нет")
+    on = iiko.from_env({"IIKO_API_LOGIN": "x", "IIKO_APP_ID": "a", "IIKO_CLIENT_SECRET": "s",
+                        "IIKO_ORDER_HALLS": " веранда , "})
+    on.opener = fake
+    check(on.order_halls == frozenset({"веранда"}), "залы для заказов читаются из IIKO_ORDER_HALLS")
+    for table in ("t5", "t-нет"):
+        try:
+            on.create_table_order(FakeIiko.ORG, table, items)
+            refused = False
+        except iiko.WriteRefused:
+            refused = True
+        check(refused and "/api/1/order/create" not in fake.paths, "стол %s не в разрешённом зале: заказ не отправлен" % table)
+    try:
+        on.post("/api/1/order/create", {})
+        refused = False
+    except iiko.WriteRefused:
+        refused = True
+    check(refused, "post() по-прежнему не отправляет создание заказа")
+    res = on.create_table_order(FakeIiko.ORG, "t30", items + [{"product_id": "p-pelm", "amount": 1, "size_id": "sz"}], "тест")
+    body = fake.bodies.get("/api/1/order/create")
+    check(res["order_id"] == "ord-1" and res["hall"] == '"Веранда"' and res["table"] == "30", "заказ на стол зала «Веранда» создан")
+    check(body == {"organizationId": FakeIiko.ORG, "terminalGroupId": "tg-1", "order": {
+        "tableIds": ["t30"], "comment": "тест", "items": [
+            {"type": "Product", "productId": FakeIiko.BORSCH, "amount": 2, "comment": "без сметаны"},
+            {"type": "Product", "productId": "p-pelm", "amount": 1, "productSizeId": "sz"}]}},
+          "в iiko уходит только стол, блюда, количество и комментарии (без цен)")
+    check(on.command_status(FakeIiko.ORG, res["correlation_id"]) == ("Success", ""), "статус заказа читается")
+    for bad in ([], [{"product_id": FakeIiko.BORSCH, "amount": 0}], [{"product_id": "", "amount": 1}],
+                [{"product_id": FakeIiko.BORSCH, "amount": 500}]):
+        n = fake.paths.count("/api/1/order/create")
+        try:
+            on.create_table_order(FakeIiko.ORG, "t30", bad)
+            ok = False
+        except iiko.IikoError:
+            ok = True
+        check(ok and fake.paths.count("/api/1/order/create") == n, "неверный заказ %s не отправлен" % bad)
+    lines, missing = iiko.match_items([{"name": "Борщ с говядиной", "qty": 2, "notes": ["без сметаны"]},
+                                       {"name": "Уха", "qty": 1}],
+                                      [{"id": FakeIiko.BORSCH, "name": "Борщ  с Говядиной", "size_id": None}])
+    check(lines == [{"product_id": FakeIiko.BORSCH, "size_id": None, "amount": 2, "comment": "без сметаны"}]
+          and missing == ["Уха"], "блюда Кати находятся в меню iiko по названию")
 
 
 def check_iiko(andrey, owner, rid):

@@ -15,7 +15,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import websockets
 
@@ -247,6 +249,102 @@ async def run(port, keys):
     check(e and e.get("where") == "auth", "плата не может входить по PIN")
 
 
+class FakeIiko(BaseHTTPRequestHandler):
+    """Подставная iiko (iikoCloud API) для проверки заказа из приложения официанта."""
+    dishes = []          # [(id, название)] — блюда внешнего меню
+    calls = []           # [(адрес, тело)]
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        FakeIiko.calls.append((self.path, body))
+        res = {
+            "/api/v2/access_token": {"token": "tok"},
+            "/api/1/terminal_groups": {"terminalGroups": [{"items": [{"id": "tg-1"}]}]},
+            "/api/1/reserve/available_restaurant_sections": {"restaurantSections": [
+                {"id": "s-test", "name": "Тест", "terminalGroupId": "tg-1", "tables": [{"id": "t-test1", "number": 1}]},
+                {"id": "s-it", "name": "Италия", "terminalGroupId": "tg-1", "tables": [{"id": "t-it5", "number": 5}]}]},
+            "/api/1/nomenclature": {"products": []},
+            "/api/2/menu": {"externalMenus": [{"id": "1", "name": "QR"}], "priceCategories": []},
+            "/api/2/menu/by_id": {"itemCategories": [{"name": "Всё", "items": [
+                {"itemId": i, "name": n, "itemSizes": [{"prices": [{"price": 100}]}]} for i, n in FakeIiko.dishes]}]},
+            "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [{"productId": "stop-1", "balance": 0}]}]}]},
+            "/api/1/order/create": {"correlationId": "c-1", "orderInfo": {"id": "o-1"}},
+            "/api/1/commands/status": {"state": "Success"},
+        }.get(self.path)
+        data = json.dumps(res if res is not None else {"errorDescription": "нет такого адреса"}).encode()
+        self.send_response(200 if res is not None else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+def orders_sent():
+    return [b for p, b in FakeIiko.calls if p == "/api/1/order/create"]
+
+
+async def run_iiko(port, keys, db):
+    """Заказ в iiko из приложения официанта: только столы зала «Тест» (IIKO_ORDER_HALLS)."""
+    st = Store(db)
+    st.set_iiko_org(1, "org-1", "Династия")
+    st.import_iiko_tables(1, [{"id": "t-test1", "number": "Тест 1", "zone": "Тест", "seats": 2},
+                              {"id": "t-it5", "number": "Италия 5", "zone": "Италия", "seats": 4}])
+    tid = [t["id"] for t in st.tables(1) if t["number"] == "Тест 1"][0]
+    dev_key = st.new_table_key(1, tid)
+    w = await connect(port, keys[1]["waiter"])
+    await w.send({"type": "hello", "role": "waiter"})
+    await w.wait("waiter_init")
+    await w.send({"type": "iiko_menu"})
+    m = await w.wait("iiko_menu")
+    check(m and m["on"] and m["tables"] == ["Тест 1"], "меню iiko в приложении; заказ можно только на «Тест 1»: %s"
+          % ((m or {}).get("tables") or (m or {}).get("message")))
+    stop = [d for d in (m or {}).get("dishes", []) if d["id"] == "stop-1"]
+    check(stop and stop[0]["stop"], "блюдо из стоп-листа помечено")
+
+    await w.send({"type": "iiko_order", "table": "Италия 5", "items": [{"id": "stop-1", "qty": 1}]})
+    r = await w.wait("iiko_order_result", 20)
+    check(r and not r["ok"] and not orders_sent(), "заказ на стол обычного зала в iiko не уходит: " + (r or {}).get("message", ""))
+
+    # Катя записала заказ за тестовым столом -> официант проверяет и отправляет его в iiko
+    d = await connect(port, dev_key)
+    await d.send({"type": "text", "text": "Сколько стоит карбонара?"})
+    ds = ((await d.wait("reply")) or {}).get("dishes") or []
+    await d.send({"type": "cart", "items": [{"id": str(ds[0]["id"]) if ds else "0", "qty": 2}]})
+    await d.send({"type": "text", "text": "Всё, я сделал весь заказ"})
+    await d.wait("reply")
+    q = await w.wait("request")
+    check(q and q["table"] == "Тест 1" and q.get("items") and q["items"][0]["qty"] == 2,
+          "заявка Кати пришла официанту с блюдами: %s" % (q or {}).get("items"))
+    carb = [i for i, n in FakeIiko.dishes if "арбонар" in n.lower()]
+    await w.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "nope", "qty": 1}]})
+    r = await w.wait("iiko_order_result", 20)
+    check(r and not r["ok"] and not orders_sent(), "блюдо не из меню iiko не отправляется")
+    await w.send({"type": "iiko_order", "table": "Тест 1", "request_id": q["id"] if q else None,
+                  "items": [{"id": carb[0] if carb else "x", "qty": 2, "comment": "без пармезана"}]})
+    r = await w.wait("iiko_order_result", 20)
+    sent = orders_sent()
+    check(r and r["ok"] and len(sent) == 1, "заказ ушёл в iiko: " + (r or {}).get("message", ""))
+    check(sent and sent[0]["order"]["tableIds"] == ["t-test1"] and sent[0]["order"]["items"][0]["amount"] == 2
+          and sent[0]["order"]["items"][0]["comment"] == "без пармезана", "в iiko стол «Тест 1», 2 порции, комментарий")
+    check(await w.wait("request_done") is not None, "заявка Кати закрыта после отправки в iiko")
+
+    await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})
+    e = await d.wait("error")
+    check(e and e.get("where") == "auth" and len(orders_sent()) == 1, "плата стола не может отправить заказ в iiko")
+    w2 = await connect(port, keys[2]["waiter"])
+    await w2.send({"type": "hello", "role": "waiter"})
+    await w2.wait("waiter_init")
+    await w2.send({"type": "iiko_menu"})
+    m2 = await w2.wait("iiko_menu")
+    check(m2 and not m2["on"], "ресторан без связи с iiko: меню iiko нет")
+    await w2.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": carb[0] if carb else "x", "qty": 1}]})
+    r = await w2.wait("iiko_order_result", 20)
+    check(r and not r["ok"] and len(orders_sent()) == 1, "официант другого ресторана не отправит заказ на чужой стол")
+
+
 async def run_without_cabinet(port, keys):
     """Кабинета нет: всё как раньше (один ресторан, общие пароли, меню из MENU_FILE)."""
     w = await connect(port, "wai-legacy")
@@ -263,8 +361,8 @@ async def run_without_cabinet(port, keys):
     check(await bad.wait("error") is not None, "без кабинета: ключ платы не действует")
 
 
-def start_server(tmp, port, cabinet_db, log_name):
-    env = dict(os.environ, HOST="127.0.0.1", PORT=str(port), YC_API_KEY="", LLM="0", LLM_CHAT="off",
+def start_server(tmp, port, cabinet_db, log_name, **extra):
+    env = dict(os.environ, **extra, HOST="127.0.0.1", PORT=str(port), YC_API_KEY="", LLM="0", LLM_CHAT="off",
                DEVICE_TOKEN="dev-legacy", WAITER_TOKEN="wai-legacy", ADMIN_TOKEN="", LOGS_TOKEN="",
                SESSIONS_FILE=os.path.join(tmp, log_name + "-sessions.json"), DIALOG_DAYS="0",
                MENU_FILE=os.path.join(SERVER, "tests", "menu_test.xlsx"),
@@ -292,6 +390,19 @@ def main():
         port = free_port()
         procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server"))
         asyncio.run(run(port, keys))
+        print("Заказ в iiko из приложения официанта")
+        sys.path.insert(0, SERVER)
+        from menu_logic import load_menu
+        FakeIiko.dishes = [("i-%d" % k, d.name) for k, d in enumerate(load_menu(os.path.join(SERVER, "menu.xlsx")))]
+        FakeIiko.dishes.append(("stop-1", "Блюдо в стопе"))
+        fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeIiko)
+        threading.Thread(target=fake.serve_forever, daemon=True).start()
+        port = free_port()
+        procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server-iiko",
+                                  IIKO_API_LOGIN="login", IIKO_APP_ID="app", IIKO_CLIENT_SECRET="secret",
+                                  IIKO_BASE="http://127.0.0.1:%d" % fake.server_address[1], IIKO_ORDER_HALLS="Тест"))
+        asyncio.run(run_iiko(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
+        fake.shutdown()
         print("Без кабинета")
         port = free_port()
         procs.append(start_server(tmp, port, os.path.join(tmp, "нет", "cabinet.db"), "server-old"))
@@ -301,7 +412,7 @@ def main():
             proc.terminate()
             proc.wait(5)
         if failed:
-            for name in ("server.log", "server-old.log"):
+            for name in ("server.log", "server-iiko.log", "server-old.log"):
                 if os.path.exists(os.path.join(tmp, name)):
                     print("---- журнал", name, "----")
                     print(open(os.path.join(tmp, name)).read()[-3000:])

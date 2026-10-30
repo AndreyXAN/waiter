@@ -1,18 +1,25 @@
 """
-Связь с iiko (касса ресторана) через iikoCloud API — ТОЛЬКО ЧТЕНИЕ.
+Связь с iiko (касса ресторана) через iikoCloud API — только чтение, кроме одного исключения.
 
-Рестораны работают по-настоящему, поэтому в iiko мы ничего не пишем и ничего не меняем: ни заказов, ни броней,
-ни стоп-листа, ни настроек вебхуков. Все запросы iikoCloud API — POST, поэтому по методу запроса чтение от записи
+Рестораны работают по-настоящему, поэтому в iiko мы ничего не меняем: ни меню, ни броней, ни стоп-листа,
+ни настроек вебхуков. Все запросы iikoCloud API — POST, поэтому по методу запроса чтение от записи
 не отличить; вместо этого здесь жёсткий список адресов, которые только читают (READ_ONLY_PATHS).
 Любой другой адрес post() отказывается вызывать ещё до отправки. check_cabinet.py проверяет, что в списке
 нет ничего похожего на запись. Добавлять в список адрес, который что-то меняет в iiko, нельзя
 без отдельного решения Андрея.
+
+Единственное исключение (решение Андрея 30.10.2026): официант в приложении подтверждает заказ гостя, и он
+создаётся в iiko на столе (create_table_order). Только создание заказа, только на столах залов из списка
+IIKO_ORDER_HALLS (например «Тест»; пусто — запись выключена совсем), зал проверяется по самой iiko
+перед каждой отправкой. Закрывать, менять или удалять заказы модуль не умеет.
 
 Ключи (секреты) — только на сервере, в репозиторий не попадают. Кабинет читает их из /etc/waiter/iiko.env
 (root, 600; служба подключает его строкой EnvironmentFile, остальные секреты Кати кабинету не нужны):
     IIKO_API_LOGIN       API-логин ресторана (iikoWeb → «Настройки Cloud API»)
     IIKO_APP_ID          ID нашего приложения на портале разработчика iiko (api.iiko.help/portal)
     IIKO_CLIENT_SECRET   секрет приложения оттуда же
+    IIKO_ORDER_HALLS     залы iiko через запятую, где официант может подтвердить заказ в iiko (не секрет;
+                         живёт в /etc/waiter/env у Кати). Пусто или нет — заказы в iiko не создаются.
 Новые ключи iiko (с июня 2026) берут токен через /api/v2/access_token с appId и clientSecret.
 """
 import base64
@@ -37,7 +44,9 @@ READ_ONLY_PATHS = frozenset({
     "/api/2/menu",                                  # список внешних меню (например, QR-меню)
     "/api/2/menu/by_id",                            # одно внешнее меню
     "/api/1/stop_lists",                            # стоп-лист
+    "/api/1/commands/status",                       # дошёл ли созданный заказ до кассы (только читает)
 })
+ORDER_CREATE = "/api/1/order/create"                # единственная запись, см. create_table_order
 
 
 class IikoError(Exception):
@@ -54,7 +63,16 @@ def from_env(env=None):
     login = (env.get("IIKO_API_LOGIN") or "").strip()
     if not login:
         return None
-    return Client(login, (env.get("IIKO_APP_ID") or "").strip(), (env.get("IIKO_CLIENT_SECRET") or "").strip())
+    return Client(login, (env.get("IIKO_APP_ID") or "").strip(), (env.get("IIKO_CLIENT_SECRET") or "").strip(),
+                  base=(env.get("IIKO_BASE") or "").strip() or BASE,      # другой адрес — только для проверок
+                  order_halls=(env.get("IIKO_ORDER_HALLS") or "").split(","))
+
+
+def norm(name):
+    """Название (блюда, зала) для сравнения: без регистра, «ё», кавычек и лишних пробелов."""
+    s = (name or "").lower().replace("ё", "е")
+    s = "".join(ch if ch.isalnum() else " " for ch in s)
+    return " ".join(s.split())
 
 
 def _jwt_exp(token):
@@ -68,8 +86,9 @@ def _jwt_exp(token):
 
 
 class Client:
-    def __init__(self, api_login, app_id="", client_secret="", base=BASE, opener=None):
+    def __init__(self, api_login, app_id="", client_secret="", base=BASE, opener=None, order_halls=()):
         self.api_login = api_login
+        self.order_halls = frozenset(norm(h) for h in order_halls if norm(h))   # пусто — запись выключена
         self.app_id = app_id
         self.client_secret = client_secret
         self.base = base.rstrip("/")
@@ -83,6 +102,9 @@ class Client:
     def post(self, path, body, auth=True):
         if path not in READ_ONLY_PATHS:
             raise WriteRefused("Адрес iiko %s не входит в список «только чтение»: такой запрос не отправляется." % path)
+        return self._send(path, body, auth)
+
+    def _send(self, path, body, auth=True):
         headers = {"Content-Type": "application/json"}
         if auth:
             headers["Authorization"] = "Bearer " + self._token()
@@ -143,7 +165,8 @@ class Client:
             tables = [{"id": t["id"], "number": str(t.get("number", "")).strip(), "name": (t.get("name") or "").strip(),
                        "seats": int(t.get("seatingCapacity") or 0)}
                       for t in s.get("tables", []) if not t.get("isDeleted")]
-            out.append({"id": s["id"], "name": (s.get("name") or "").strip(), "tables": tables})
+            out.append({"id": s["id"], "name": (s.get("name") or "").strip(), "tables": tables,
+                        "terminal_group_id": s.get("terminalGroupId") or (tids[0] if len(tids) == 1 else "")})
         return out
 
     def menu(self, org_id):
@@ -182,7 +205,7 @@ class Client:
                 price = next((p.get("price") for p in prices if p.get("organizationId") == org_id),
                              prices[0].get("price") if prices else None)
                 out.append({"id": it.get("itemId") or "", "name": (it.get("name") or "").strip(),
-                            "group": (cat.get("name") or "").strip(), "price": price,
+                            "group": (cat.get("name") or "").strip(), "price": price, "size_id": size.get("sizeId"),
                             "weight": size.get("portionWeightGrams"), "description": (it.get("description") or "").strip()})
         return out
 
@@ -215,3 +238,69 @@ class Client:
                     if pid:
                         out[pid] = min(out.get(pid, it.get("balance") or 0), it.get("balance") or 0)
         return out
+
+    # ---------------------------------------------------------------- заказ (единственная запись)
+
+    def order_table(self, org_id, table_id):
+        """Стол iiko, на который можно создать заказ: {"table", "hall", "terminal_group_id"}.
+        WriteRefused, если запись выключена или стол не в зале из IIKO_ORDER_HALLS."""
+        if not self.order_halls:
+            raise WriteRefused("Заказы в iiko выключены: на сервере не задан IIKO_ORDER_HALLS.")
+        for s in self.sections(org_id):
+            for t in s["tables"]:
+                if t["id"] == table_id:
+                    if norm(s["name"]) not in self.order_halls:
+                        raise WriteRefused("Зал iiko «%s» не в списке разрешённых для заказов." % s["name"])
+                    if not s["terminal_group_id"]:
+                        raise IikoError("iiko не сказала, к какой кассе относится зал «%s»." % s["name"])
+                    return {"table": t, "hall": s["name"], "terminal_group_id": s["terminal_group_id"]}
+        raise WriteRefused("Стола нет в залах iiko (удалён или от другого ресторана).")
+
+    def create_table_order(self, org_id, table_id, items, comment=""):
+        """Создать заказ на столе iiko. items: [{"product_id", "amount", "size_id", "comment"}].
+        Возвращает {"order_id", "correlation_id", "hall", "table"}. Зал проверяется по iiko перед отправкой."""
+        target = self.order_table(org_id, table_id)
+        lines = []
+        for it in items:
+            amount = int(it.get("amount") or 0)
+            if not it.get("product_id") or not 0 < amount <= 50:
+                raise IikoError("Неверная позиция заказа.")
+            line = {"type": "Product", "productId": it["product_id"], "amount": amount}
+            if it.get("size_id"):
+                line["productSizeId"] = it["size_id"]
+            if it.get("comment"):
+                line["comment"] = str(it["comment"])[:255]
+            lines.append(line)
+        if not lines:
+            raise IikoError("В заказе нет блюд.")
+        order = {"tableIds": [table_id], "items": lines}
+        if comment:
+            order["comment"] = str(comment)[:500]
+        res = self._send(ORDER_CREATE, {"organizationId": org_id, "terminalGroupId": target["terminal_group_id"],
+                                        "order": order})
+        info = res.get("orderInfo") or {}
+        return {"order_id": info.get("id") or "", "correlation_id": res.get("correlationId") or "",
+                "hall": target["hall"], "table": target["table"]["number"]}
+
+    def command_status(self, org_id, correlation_id):
+        """Что с отправленным заказом: ("InProgress" | "Success" | "Error", текст ошибки)."""
+        res = self.post("/api/1/commands/status", {"organizationId": org_id, "correlationId": correlation_id})
+        exc = res.get("exception") or {}
+        return res.get("state") or "", (exc.get("message") or exc.get("description") or "") if isinstance(exc, dict) else str(exc)
+
+
+def match_items(items, dishes):
+    """Позиции заказа Кати ([{"name", "qty", "notes"}]) -> позиции iiko по названию блюда.
+    Возвращает (позиции для create_table_order, [названия, которых нет в меню iiko])."""
+    by_name = {}
+    for d in dishes:
+        by_name.setdefault(norm(d["name"]), d)
+    out, missing = [], []
+    for it in items:
+        d = by_name.get(norm(it.get("name")))
+        if not d or not d.get("id"):
+            missing.append(it.get("name") or "?")
+            continue
+        out.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": int(it.get("qty") or 1),
+                    "comment": "; ".join(it.get("notes") or [])})
+    return out, missing

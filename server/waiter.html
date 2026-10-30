@@ -55,6 +55,29 @@
   .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
   input[type=number] { width: 4.5em; font: inherit; padding: 8px; border-radius: 8px; border: 1px solid var(--line);
                        background: var(--bg); color: var(--text); }
+  /* заказ в iiko: меню, корзина, отправка */
+  #order { position: fixed; inset: 0; background: var(--bg); z-index: 4; display: none; flex-direction: column; }
+  #order.open { display: flex; }
+  #order .bar { display: flex; gap: 8px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  #order select, #order input[type=search], .line input { font: inherit; padding: 8px; border-radius: 8px;
+           border: 1px solid var(--line); background: var(--card); color: var(--text); min-width: 0; }
+  #o-body { flex: 1; overflow-y: auto; padding: 10px 16px; display: grid; gap: 8px; align-content: start;
+            max-width: 640px; width: 100%; margin: 0 auto; }
+  #o-groups { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+  #o-groups button { white-space: nowrap; padding: 6px 10px; font-size: 14px; }
+  #o-groups button.sel { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  .dish { display: flex; justify-content: space-between; gap: 10px; align-items: center; padding: 10px 12px; }
+  .dish.stop { opacity: .55; }
+  .dish .pr { white-space: nowrap; font-weight: 600; }
+  .badge { font-size: 12px; color: var(--bad); font-weight: 600; }
+  #o-cart { border-top: 1px solid var(--line); background: var(--card); padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+            max-height: 48vh; overflow-y: auto; }
+  #o-cart > div { max-width: 608px; margin: 0 auto; display: grid; gap: 8px; }
+  .line { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; align-items: center; }
+  .line .qty { display: flex; align-items: center; gap: 6px; }
+  .line .qty button { padding: 4px 12px; }
+  .line input { grid-column: 1 / -1; font-size: 14px; padding: 6px 8px; }
+  .warn { color: var(--warn); font-size: 14px; }
   #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 608px; margin: 0 auto; padding: 12px 14px;
            border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 3; }
 </style>
@@ -73,6 +96,8 @@
   </div>
   <button id="sound" class="primary">Включить звук заявок</button>
 
+  <button id="neworder" class="primary" type="button">Новый заказ</button>
+
   <section>
     <h2>Заявки гостей</h2>
     <div id="watches" class="muted" style="display:none"></div>
@@ -88,7 +113,15 @@
     <div id="tables"></div>
   </section>
 </main>
-<div id="toast"></div>
+<div id="order">
+  <div class="bar">
+    <select id="o-table" style="flex:1"></select>
+    <button id="o-close" type="button" aria-label="Закрыть">✕</button>
+  </div>
+  <div id="o-body"></div>
+  <div id="o-cart"><div></div></div>
+</div>
+<div id="toast" style="z-index:5"></div>
 
 <script>
 "use strict";
@@ -165,11 +198,19 @@ function renderRequests() {
     if (r.guest) c.append(g);
     if (r.taken_by) { const tk = document.createElement("div"); tk.className = "req-guest"; tk.textContent = "Принял: " + r.taken_by; c.append(tk); }
     const row = document.createElement("div"); row.className = "row";
+    if (r.kind === "order" && r.items && r.items.length) {
+      // заказ, записанный Катей: официант проверяет его и отправляет в iiko
+      const o = document.createElement("button"); o.className = "primary"; o.textContent = "Проверить и отправить в iiko";
+      o.style.flexBasis = "100%";
+      o.addEventListener("click", () => openOrder(r));
+      row.append(o);
+    }
     if (!r.taken_by) {
       const t = document.createElement("button"); t.textContent = "Принял";
       t.addEventListener("click", () => send({ type: "request_take", id: r.id, name: myName || load("wname", "") || "официант" }));
       row.append(t);
     }
+    if (r.kind === "order" && r.items && r.items.length) b.className = "";
     b.style.flex = "1"; row.append(b);
     c.append(row);
     box.append(c);
@@ -286,12 +327,159 @@ function closeNotification(id) {
   }
 }
 
+
+// ---------- заказ в iiko ----------
+// Официант собирает заказ стола по меню iiko и отправляет его на кассу. Заказ, который записала Катя,
+// открывается здесь же уже собранным: официант проверяет, правит и отправляет. Сервер отправит заказ
+// только на столы разрешённых залов (на время проверки — зал «Тест»).
+let iikoMenu = null, ord = null, oGroup = "", oSearch = "", oConfirm = false, oSending = false;
+const norm = (t) => (t || "").toLowerCase().replace(/ё/g, "е").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+const rub = (p) => (p === null || p === undefined) ? "" : Math.round(p) + " ₽";
+
+function openOrder(req) {
+  ord = { table: req ? String(req.table) : load("otable", ""), lines: [], requestId: req ? req.id : null,
+          items: req ? req.items : null, missing: [], comment: "" };
+  oGroup = ""; oSearch = ""; oConfirm = false;
+  $("order").classList.add("open");
+  $("o-body").innerHTML = '<div class="empty">Загружаю меню iiko…</div>';
+  $("o-cart").firstElementChild.innerHTML = "";
+  $("o-table").innerHTML = "";
+  send({ type: "iiko_menu" });
+}
+function closeOrder() { $("order").classList.remove("open"); ord = null; }
+$("neworder").addEventListener("click", () => openOrder(null));
+$("o-close").addEventListener("click", () => {
+  if (ord && ord.lines.length && !confirm("Закрыть заказ? Он не отправлен в iiko.")) return;
+  closeOrder();
+});
+$("o-table").addEventListener("change", () => { ord.table = $("o-table").value; store("otable", ord.table); oConfirm = false; renderCart(); });
+
+function gotMenu(m) {
+  if (!ord) return;
+  iikoMenu = m;
+  if (!m.on) { $("o-body").innerHTML = ""; const e = document.createElement("div"); e.className = "empty"; e.textContent = m.message || "Меню iiko недоступно"; $("o-body").append(e); return; }
+  if (ord.items) {                      // заказ Кати: блюда по названию из меню iiko
+    const byName = new Map(m.dishes.map((d) => [norm(d.name), d]));
+    for (const it of ord.items) {
+      const d = byName.get(norm(it.name));
+      if (d) addLine(d, it.qty || 1, (it.notes || []).join("; "));
+      else ord.missing.push(it.name + (it.qty > 1 ? " × " + it.qty : ""));
+    }
+    ord.items = null;
+  }
+  const sel = $("o-table"); sel.innerHTML = "";
+  const opts = m.tables.slice();
+  if (ord.table && !opts.includes(ord.table)) opts.unshift(ord.table);
+  if (!ord.table) sel.append(new Option("Стол…", ""));
+  for (const t of opts) sel.append(new Option("Стол " + t + (m.tables.includes(t) ? "" : " (не в зале для iiko)"), t));
+  sel.value = ord.table;
+  renderMenu(); renderCart();
+}
+
+function addLine(d, qty, comment) {
+  const l = ord.lines.find((x) => x.id === d.id && !x.comment && !comment);
+  if (l) l.qty += qty; else ord.lines.push({ id: d.id, name: d.name, price: d.price, qty: qty, comment: comment || "" });
+  oConfirm = false;
+}
+
+function renderMenu() {
+  const body = $("o-body"); body.innerHTML = "";
+  const srch = document.createElement("input"); srch.type = "search"; srch.placeholder = "Поиск блюда"; srch.value = oSearch;
+  srch.addEventListener("input", () => { oSearch = srch.value; drawList(); });
+  const groups = document.createElement("div"); groups.id = "o-groups";
+  const names = [...new Set(iikoMenu.dishes.map((d) => d.group || "Без раздела"))];
+  for (const g of [""].concat(names)) {
+    const b = document.createElement("button"); b.type = "button"; b.textContent = g || "Все";
+    if (g === oGroup) b.className = "sel";
+    b.addEventListener("click", () => { oGroup = g; renderMenu(); });
+    groups.append(b);
+  }
+  const list = document.createElement("div"); list.style.display = "grid"; list.style.gap = "8px";
+  body.append(srch, groups, list);
+  function drawList() {
+    list.innerHTML = "";
+    const q = norm(oSearch);
+    const ds = iikoMenu.dishes.filter((d) => (!oGroup || (d.group || "Без раздела") === oGroup) && (!q || norm(d.name).includes(q)));
+    if (!ds.length) { list.innerHTML = '<div class="empty">Ничего не нашлось</div>'; return; }
+    for (const d of ds) {
+      const c = document.createElement("div"); c.className = "card dish" + (d.stop ? " stop" : "");
+      const left = document.createElement("div");
+      const n = document.createElement("div"); n.textContent = d.name;
+      const sub = document.createElement("div"); sub.className = "muted";
+      sub.textContent = [d.weight ? Math.round(d.weight) + " г" : "", oGroup ? "" : d.group].filter(Boolean).join(" · ");
+      left.append(n, sub);
+      if (d.stop) { const s = document.createElement("div"); s.className = "badge"; s.textContent = d.left > 0 ? "стоп-лист, осталось " + d.left : "стоп-лист"; left.append(s); }
+      const pr = document.createElement("span"); pr.className = "pr"; pr.textContent = rub(d.price);
+      c.append(left, pr);
+      c.addEventListener("click", () => {
+        if (d.stop && !(d.left > 0)) { toast(d.name + ": в стоп-листе iiko"); return; }
+        addLine(d, 1, ""); renderCart(); toast("+ " + d.name);
+      });
+      list.append(c);
+    }
+  }
+  drawList();
+}
+
+function renderCart() {
+  const box = $("o-cart").firstElementChild; box.innerHTML = "";
+  if (!ord) return;
+  if (ord.requestId !== null) { const h = document.createElement("div"); h.className = "muted"; h.textContent = "Заказ от Кати: проверьте блюда и количество"; box.append(h); }
+  if (ord.missing.length) {
+    const w = document.createElement("div"); w.className = "warn";
+    w.textContent = "Нет в меню iiko, добавьте вручную: " + ord.missing.join(", ");
+    box.append(w);
+  }
+  let sum = 0;
+  ord.lines.forEach((l, i) => {
+    sum += (l.price || 0) * l.qty;
+    const row = document.createElement("div"); row.className = "line";
+    const n = document.createElement("div"); n.textContent = l.name + (l.price ? " · " + rub(l.price * l.qty) : "");
+    const q = document.createElement("div"); q.className = "qty";
+    const minus = document.createElement("button"); minus.type = "button"; minus.textContent = "−";
+    const num = document.createElement("b"); num.textContent = l.qty;
+    const plus = document.createElement("button"); plus.type = "button"; plus.textContent = "+";
+    minus.addEventListener("click", () => { l.qty -= 1; if (l.qty <= 0) ord.lines.splice(i, 1); oConfirm = false; renderCart(); });
+    plus.addEventListener("click", () => { l.qty = Math.min(50, l.qty + 1); oConfirm = false; renderCart(); });
+    q.append(minus, num, plus);
+    const c = document.createElement("input"); c.placeholder = "Комментарий для кухни"; c.value = l.comment; c.maxLength = 200;
+    c.addEventListener("input", () => { l.comment = c.value; });
+    row.append(n, q, c);
+    box.append(row);
+  });
+  if (!ord.lines.length) { const e = document.createElement("div"); e.className = "muted"; e.textContent = "Нажмите на блюдо, чтобы добавить его в заказ."; box.append(e); return; }
+  const allowed = iikoMenu && iikoMenu.tables.includes(ord.table);
+  if (ord.table && !allowed) {
+    const w = document.createElement("div"); w.className = "warn";
+    w.textContent = "Стол " + ord.table + " не в зале, куда разрешено отправлять заказы (" + ((iikoMenu && iikoMenu.halls) || []).join(", ") + ").";
+    box.append(w);
+  }
+  const btn = document.createElement("button"); btn.className = "primary"; btn.type = "button";
+  btn.disabled = oSending || !ord.table || !allowed;
+  btn.textContent = oSending ? "Отправляю…" : oConfirm ? "Точно отправить? Нажмите ещё" : "Отправить в iiko · " + rub(sum);
+  if (oConfirm) btn.style.background = "var(--warn)";
+  btn.addEventListener("click", () => {
+    if (!oConfirm) { oConfirm = true; renderCart(); setTimeout(() => { if (oConfirm && !oSending) { oConfirm = false; renderCart(); } }, 4000); return; }
+    oConfirm = false; oSending = true; renderCart();
+    send({ type: "iiko_order", table: ord.table, request_id: ord.requestId,
+           items: ord.lines.map((l) => ({ id: l.id, qty: l.qty, comment: l.comment.trim() })) });
+  });
+  box.append(btn);
+}
+
+function gotOrderResult(m) {
+  oSending = false;
+  toast(m.message);
+  if (m.ok) closeOrder(); else renderCart();
+}
+
 // ---------- связь ----------
 function connect() {
   ws = new WebSocket(wsUrl(KEY));
   ws.onopen = () => { $("conn").classList.add("on"); send({ type: "hello", role: "waiter" }); };
   ws.onclose = (e) => {
     $("conn").classList.remove("on");
+    if (oSending) { oSending = false; toast("Связь прервалась. Проверьте на кассе, дошёл ли заказ, прежде чем отправлять снова."); renderCart(); }
     if (e.code === 4001) { askKey(KEY ? "Пароль не подошёл" : "Нужен пароль официанта"); return; }
     setTimeout(connect, 2000);
   };
@@ -323,6 +511,10 @@ function connect() {
       if (m.ok) { pushInfo(""); if (pushAsked) toast("Уведомления включены: заявки придут, даже когда приложение закрыто."); }
       else toast("Сервер не принял подписку на уведомления.");
       pushAsked = false;
+    } else if (m.type === "iiko_menu") {
+      gotMenu(m);
+    } else if (m.type === "iiko_order_result") {
+      gotOrderResult(m);
     } else if (m.type === "seat_done") {
       toast("Стол " + m.table + ": гости посажены, память очищена. " +
             (m.announced ? "Устройство поздоровалось." : "Приветствия не было: " + m.reason + "."));
