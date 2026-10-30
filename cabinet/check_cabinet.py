@@ -16,6 +16,7 @@ import threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cabinet          # noqa: E402
+import iiko             # noqa: E402
 import menu_check       # noqa: E402
 
 failed = []
@@ -210,6 +211,8 @@ def run(port):
     st, _ = owner.call("GET", "r/%d/menu/%d/file" % (rid2, res["id"]))
     check(st == 403, "чужое меню не скачать")
 
+    check_iiko(andrey, owner, rid)
+
     print("Доступ")
     st, mem = owner.call("GET", "r/%d" % rid)
     owner_id = next(m["id"] for m in mem["members"] if m["role"] == "owner")
@@ -219,6 +222,112 @@ def run(port):
     st, _ = owner.call("DELETE", "r/%d/members/%d" % (rid, admin_id))
     st, _ = admin.call("GET", "r/%d" % rid)
     check(st == 403, "убранный администратор теряет доступ")
+
+
+class FakeIiko:
+    """Подставная iiko: отвечает как iikoCloud API и записывает, какие адреса у неё спрашивали."""
+    ORG = "org-dynasty"
+    BORSCH = "p-borsch"
+
+    def __init__(self):
+        self.paths = []
+        self.fail = None
+
+    def __call__(self, req, timeout=None):
+        import io
+        import urllib.error
+        path = req.full_url.split("iiko.services", 1)[1]
+        self.paths.append(path)
+        if self.fail:
+            raise urllib.error.HTTPError(req.full_url, self.fail, "err", {},
+                                         io.BytesIO(b'{"errorDescription": "License expired"}'))
+        if path != "/api/v2/access_token":
+            assert req.headers.get("Authorization") == "Bearer tok-1", "запрос без токена"
+        res = {
+            "/api/v2/access_token": {"token": "tok-1"},
+            "/api/1/organizations": {"organizations": [{"id": self.ORG, "name": "Династия"}]},
+            "/api/1/terminal_groups": {"terminalGroups": [{"items": [{"id": "tg-1", "name": "Касса 1"}]}]},
+            "/api/1/reserve/available_restaurant_sections": {"restaurantSections": [
+                {"id": "s1", "name": "Основной зал", "tables": [
+                    {"id": "t1", "number": 1, "seatingCapacity": 4}, {"id": "t5", "number": 5},
+                    {"id": "t20", "number": 20, "seatingCapacity": 6}, {"id": "tx", "number": 21, "isDeleted": True}]},
+                {"id": "s2", "name": "Веранда", "tables": [{"id": "t30", "number": 30}, {"id": "t5b", "number": 5}]}]},
+            "/api/1/nomenclature": {"groups": [{"id": "g1", "name": "Супы"}], "products": [
+                {"id": self.BORSCH, "name": "Борщ  с говядиной", "type": "Dish", "parentGroup": "g1",
+                 "sizePrices": [{"price": {"currentPrice": 420, "isIncludedInMenu": True}}]},
+                {"id": "p-pelm", "name": "Пельмени", "type": "Dish", "sizePrices": [{"price": {"currentPrice": 500}}]},
+                {"id": "p-mod", "name": "Сметана", "type": "Modifier"},
+                {"id": "p-old", "name": "Старое блюдо", "type": "Dish", "isDeleted": True}]},
+            "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [{"productId": self.BORSCH, "balance": 0}]}]}]},
+        }[path]
+        return io.BytesIO(json.dumps(res).encode())
+
+
+def check_iiko(andrey, owner, rid):
+    print("iiko: только чтение")
+    fake = FakeIiko()
+    client = iiko.Client("login", "app", "secret", opener=fake)
+    for path in ("/api/1/order/create", "/api/1/webhooks/update_settings", "/api/1/stop_lists/add"):
+        try:
+            client.post(path, {})
+            refused = False
+        except iiko.WriteRefused:
+            refused = True
+        check(refused, "запрос %s в iiko не отправляется" % path)
+    check(fake.paths == [], "отказанные запросы до iiko не дошли")
+    write_words = ("create", "add", "close", "update", "change", "cancel", "delete", "remove", "set", "init",
+                   "send", "clock", "confirm", "print", "assign", "edit", "pay", "settings")
+    bad = [p for p in iiko.READ_ONLY_PATHS if any(w in p.lower() for w in write_words)]
+    check(not bad, "в списке адресов iiko только чтение (лишние: %s)" % bad)
+
+    cabinet.IIKO = False        # ключей iiko нет
+    st, res = owner.call("GET", "r/%d/iiko" % rid)
+    check(st == 200 and not res["configured"], "без ключей iiko кабинет так и говорит")
+    cabinet.IIKO = client
+    st, res = owner.call("GET", "r/%d/iiko" % rid)
+    check(st == 200 and res["configured"] and not res["can_link"] and not res["org_id"] and res["orgs"] == [],
+          "владелец видит, что iiko не связана, но списка ресторанов iiko не видит")
+    st, _ = owner.call("POST", "r/%d/iiko/link" % rid, {"org_id": fake.ORG})
+    check(st == 403, "владелец не связывает ресторан с iiko (ключ общий на сервер)")
+    st, res = andrey.call("GET", "r/%d/iiko" % rid)
+    check(st == 200 and [o["name"] for o in res["orgs"]] == ["Династия"], "администратор сервиса видит рестораны iiko")
+    st, _ = andrey.call("POST", "r/%d/iiko/link" % rid, {"org_id": "чужой"})
+    check(st == 400, "нельзя связать с рестораном, которого ключ не видит")
+    st, _ = owner.call("GET", "r/%d/iiko/tables" % rid)
+    check(st == 400, "без связи столы iiko не читаются")
+    st, _ = andrey.call("POST", "r/%d/iiko/link" % rid, {"org_id": fake.ORG})
+    check(st == 200, "ресторан связан с iiko")
+
+    st, res = owner.call("GET", "r/%d/iiko/tables" % rid)
+    nums = {s["name"]: [(t["number"], t["in_cabinet"]) for t in s["tables"]] for s in res.get("sections", [])}
+    check(st == 200 and nums == {"Основной зал": [("1", True), ("5", True), ("20", False)],
+                                 "Веранда": [("30", False), ("5", True)]},
+          "залы и столы iiko, удалённые не показываются, видно, какие уже есть в кабинете")
+    st, res = owner.call("POST", "r/%d/iiko/tables/import" % rid)
+    check(st == 200 and res["added"] == 2 and res["linked"] == 2 and len(res["skipped"]) == 1,
+          "добавлены недостающие столы, повтор номера в другом зале пропущен")
+    t20 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = '20'", rid)
+    t1 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = '1'", rid)
+    check(t20 and t20["zone"] == "Основной зал" and t20["seats"] == 6 and t20["iiko_id"] == "t20" and t1["iiko_id"] == "t1",
+          "у столов запомнены зал и стол iiko")
+    st, res = owner.call("POST", "r/%d/iiko/tables/import" % rid)
+    check(res["added"] == 0, "повторный импорт столы не дублирует")
+
+    st, res = owner.call("GET", "r/%d/iiko/menu" % rid)
+    check(st == 200 and res["iiko_count"] == 2 and res["katya_count"] == 15 and res["matched"] == 1,
+          "меню iiko сравнивается с меню Кати (модификаторы и удалённые не считаются)")
+    check(res.get("price_diff") == [{"name": "Борщ с говядиной", "iiko": 420, "katya": 390}], "видна разница в цене")
+    check([d["name"] for d in res.get("only_iiko", [])] == ["Пельмени"] and len(res.get("only_katya", [])) == 14,
+          "видно, чего нет у Кати и чего нет в iiko")
+    check(res.get("stop") == [{"name": "Борщ  с говядиной", "balance": 0}], "виден стоп-лист iiko")
+
+    check(fake.paths.count("/api/v2/access_token") == 1, "токен iiko берётся один раз и переиспользуется")
+    check(all(p in iiko.READ_ONLY_PATHS for p in fake.paths), "в iiko ушли только запросы на чтение")
+    fake.fail = 403
+    client.token = ""
+    st, res = owner.call("GET", "r/%d/iiko/tables" % rid)
+    check(st == 502 and "License expired" in res.get("error", ""), "ошибка iiko показывается понятным текстом")
+    cabinet.IIKO = None
 
 
 if __name__ == "__main__":

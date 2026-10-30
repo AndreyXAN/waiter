@@ -175,6 +175,13 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(waiters)")}
         if "pin_hash" not in cols:      # база создана до PIN-кодов часов
             self.db.execute("ALTER TABLE waiters ADD COLUMN pin_hash TEXT")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(restaurants)")}
+        if "iiko_org_id" not in cols:   # база создана до связи с iiko
+            self.db.execute("ALTER TABLE restaurants ADD COLUMN iiko_org_id TEXT NOT NULL DEFAULT ''")
+            self.db.execute("ALTER TABLE restaurants ADD COLUMN iiko_org_name TEXT NOT NULL DEFAULT ''")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(tables)")}
+        if "iiko_id" not in cols:
+            self.db.execute("ALTER TABLE tables ADD COLUMN iiko_id TEXT NOT NULL DEFAULT ''")
 
     # ---------------------------------------------------------------- общее
 
@@ -311,6 +318,10 @@ class Store:
             self.run("UPDATE restaurants SET %s WHERE id = ?" % ", ".join(k + " = ?" for k, _ in sets),
                      *[v for _, v in sets], rid)
 
+    def set_iiko_org(self, rid, org_id, org_name):
+        """Какой ресторан в iiko соответствует ресторану кабинета ('' — не связан)."""
+        self.run("UPDATE restaurants SET iiko_org_id = ?, iiko_org_name = ? WHERE id = ?", org_id, org_name, rid)
+
     def members(self, rid):
         return self.q("SELECT u.id, u.email, u.name, m.role FROM members m JOIN users u ON u.id = m.user_id "
                       "WHERE m.restaurant_id = ? ORDER BY m.role DESC, u.name", rid)
@@ -351,6 +362,25 @@ class Store:
                     self.add_table(rid, str(n))
                     added += 1
         return added
+
+    def import_iiko_tables(self, rid, iiko_tables):
+        """Столы из iiko ([{"id", "number", "zone", "seats"}]) в кабинет: недостающие номера добавляет,
+        у существующих запоминает id стола в iiko (и зал, если он не заполнен). Ничего не удаляет."""
+        have = {t["number"]: t for t in self.q("SELECT id, number, zone FROM tables WHERE restaurant_id = ?", rid)}
+        added = linked = 0
+        with self.tx():
+            for t in iiko_tables:
+                cur = have.get(t["number"])
+                if cur is None:
+                    tid = self.add_table(rid, t["number"], t["zone"], t["seats"])
+                    self.run("UPDATE tables SET iiko_id = ? WHERE id = ?", t["id"], tid)
+                    have[t["number"]] = {"id": tid}
+                    added += 1
+                else:
+                    self.run("UPDATE tables SET iiko_id = ?, zone = CASE WHEN zone = '' THEN ? ELSE zone END "
+                             "WHERE id = ?", t["id"], t["zone"], cur["id"])
+                    linked += 1
+        return added, linked
 
     def update_table(self, rid, tid, number, zone, seats):
         self.run("UPDATE tables SET number = ?, zone = ?, seats = ? WHERE id = ? AND restaurant_id = ?",
