@@ -40,11 +40,6 @@
   .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); display: inline-block; }
   .dot.on { background: var(--busy); }
 
-  /* «Мои / Все» */
-  .seg { display: inline-flex; background: var(--card); border-radius: 18px; padding: 3px; }
-  .seg button { padding: 5px 12px; border-radius: 15px; font-size: 14px; color: var(--muted); }
-  .seg button.on { background: var(--tile); color: var(--text); font-weight: 600; }
-
   /* карточки заказов */
   .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .ocard { background: var(--card); border-radius: 12px; padding: 10px; display: flex; flex-direction: column; gap: 3px;
@@ -61,19 +56,8 @@
   @keyframes pulse { 50% { background: #3a2e14; } }
   .req-actions { display: flex; gap: 6px; margin-top: 8px; }
   .req-actions button { flex: 1; background: var(--tile); border-radius: 8px; padding: 7px 4px; font-size: 13px; font-weight: 600; }
-  .fab { position: fixed; right: 20px; bottom: calc(24px + env(safe-area-inset-bottom)); width: 56px; height: 56px;
-         border-radius: 50%; background: var(--accent); color: var(--on-accent); font-size: 32px; font-weight: 300;
-         display: grid; place-items: center; box-shadow: 0 6px 20px rgba(0,0,0,.5); }
 
-  /* выбор стола */
-  .tgrid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; }
-  .tbl { aspect-ratio: 1.25; background: var(--card); border-radius: 8px; font-weight: 700; display: grid; place-items: center; }
-  .tbl.busy { background: var(--busy); color: #10200a; }
-  .tbl.off { color: var(--muted); }
-
-  /* заказ */
-  .gbar { margin: 0 16px; background: var(--accent-strong); border-radius: 8px; padding: 6px 10px; display: flex;
-          justify-content: space-between; font-weight: 700; font-size: 14px; }
+  /* проверка заказа Кати */
   .lines { flex: 1; overflow-y: auto; padding: 4px 16px; }
   .ln { display: grid; grid-template-columns: 44px 1fr auto; gap: 8px; padding: 9px 0; border-bottom: 1px solid var(--line);
         align-items: start; text-align: left; width: 100%; }
@@ -84,30 +68,9 @@
   .chip { display: inline-block; background: var(--accent-strong); color: #fff; border-radius: 4px; padding: 0 5px;
           font-size: 12px; font-weight: 600; margin-top: 2px; }
   .warn { color: var(--warn); font-size: 14px; padding: 8px 0; }
-  .addguest { text-align: center; color: var(--accent); font-weight: 600; padding: 8px; }
-  #s-order.menu #o-head { display: none; }
-  #s-order:not(.menu) #o-menu, #s-order:not(.menu) #o-close { display: none; }
-  #s-order.menu .sheet { max-height: 62vh; }
-  #s-order:not(.menu) #o-gbar { background: none; padding-left: 0; padding-right: 0; }
-  #o-menu { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: hidden; }
   .ln.new .q { color: var(--accent); }
   .sheet { background: #111; border-top-left-radius: 14px; border-top-right-radius: 14px; padding: 8px 12px
            calc(10px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; gap: 8px; max-height: 58vh; }
-  .grab { width: 36px; height: 4px; border-radius: 2px; background: var(--tile); margin: 0 auto; }
-  .srow { display: flex; gap: 8px; align-items: center; }
-  .search { flex: 1; display: flex; align-items: center; gap: 6px; background: var(--card); border-radius: 10px; padding: 7px 10px; }
-  .search input { flex: 1; background: none; border: 0; outline: 0; min-width: 0; }
-  .send { width: 38px; height: 38px; border-radius: 50%; background: var(--accent); color: var(--on-accent); display: grid;
-          place-items: center; flex: none; }
-  .send:disabled { opacity: .35; }
-  .tabs { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; flex: none; }
-  .tabs button { white-space: nowrap; padding: 5px 10px; border-radius: 8px; font-size: 14px; font-weight: 600; color: var(--muted); }
-  .tabs button.on { background: var(--tile); color: var(--text); }
-  .tiles { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; overflow-y: auto; }
-  .tile { background: var(--tile); border-radius: 8px; min-height: 64px; padding: 6px; display: flex; flex-direction: column;
-          justify-content: center; align-items: center; text-align: center; font-size: 13px; font-weight: 700; line-height: 1.15; }
-  .tile small { font-weight: 500; color: #c7c7cc; margin-top: 3px; font-size: 11px; }
-  .tile.stop { opacity: .4; }
   .tile.stop small { color: var(--bad); }
 
   /* окна */
@@ -180,55 +143,28 @@
   </div>
 </div>
 
-<!-- заказы -->
+<!-- заявки гостей от Кати (заказы столов официант ведёт в iikoWaiter) -->
 <div id="s-orders" class="scr">
   <div class="top">
     <button id="me" class="icon" type="button" aria-label="Меню">·</button>
     <span style="flex:1"></span>
-    <span class="seg"><button id="f-mine" type="button">Мои</button><button id="f-all" type="button">Все</button></span>
-    <button id="refresh" class="icon" type="button" aria-label="Обновить">⟳</button>
     <span id="conn" class="dot" title="связь с сервером"></span>
   </div>
   <div class="scroll">
-    <h1>Заказы</h1>
+    <h1>Заявки гостей</h1>
     <div id="reqs"></div>
-    <div id="olist"></div>
   </div>
-  <button id="plus" class="fab" type="button" aria-label="Новый заказ">+</button>
 </div>
 
-<!-- выбор стола -->
-<div id="s-tables" class="scr">
-  <div class="top">
-    <button class="icon back" type="button" aria-label="Назад">‹</button>
-    <div class="ttl">Выберите стол</div>
-    <button id="hallfilter" class="icon" type="button" aria-label="Залы">☰</button>
-  </div>
-  <div id="tlist" class="scroll"></div>
-</div>
-
-<!-- стол: открытый заказ из iiko + новые позиции; снизу поиск, который раскрывается в меню -->
+<!-- проверка заказа Кати: что уже в заказе стола в iiko и что добавит Катя -->
 <div id="s-order" class="scr">
   <div id="o-head" class="top">
     <button id="o-back" class="icon" type="button" aria-label="Назад">‹</button>
-    <div class="ttl" style="text-align:left"><span id="o-title">Стол</span><small id="o-sub">Гостей 1</small></div>
-    <button id="o-more" class="icon" type="button" aria-label="Ещё">⋯</button>
+    <div class="ttl" style="text-align:left"><span id="o-title">Стол</span><small id="o-sub">заказ от Кати</small></div>
+    <span class="icon" style="visibility:hidden"></span>
   </div>
-  <div id="o-gbar" class="gbar"><span id="o-guest">Гость 1 · 0 ₽</span><span>＋ ⋯</span></div>
   <div id="o-lines" class="lines"></div>
-  <div id="o-sheet" class="sheet">
-    <div class="grab"></div>
-    <div class="srow">
-      <label class="search"><span id="o-sback">⌕</span><input id="o-search" type="search" placeholder="Поиск позиций" autocomplete="off"></label>
-      <button id="o-close" class="icon" type="button" aria-label="Свернуть меню">✕</button>
-      <button id="o-send" class="send" type="button" aria-label="Отправить">➤</button>
-      <button id="o-bill" class="icon" type="button" aria-label="Пречек">▤</button>
-    </div>
-    <div id="o-menu">
-      <div id="o-tabs" class="tabs"></div>
-      <div id="o-tiles" class="tiles"></div>
-    </div>
-  </div>
+  <div class="sheet"><button id="o-send" class="btn" type="button">Подтвердить</button></div>
 </div>
 
 <!-- меню официанта -->
@@ -263,9 +199,7 @@ const KIND = { call_waiter: "Вызов официанта", bill: "Просят
 const ISTATUS = { Added: "добавлено", PrintedNotCooking: "на кухне", CookingStarted: "готовится", CookingCompleted: "готово", Served: "подано" };
 let ws = null, online = new Set(), requests = [], myName = "", cabinetTables = [];
 let audioCtx = null, soundOn = false;
-let iikoMenu = null, iikoOrders = null, menuWanted = null;
-let filterMine = load("fmine", "0") === "1";
-let hiddenHalls = new Set(JSON.parse(load("hhalls", "[]")));
+let iikoMenu = null, iikoOrders = null;
 
 function store(k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
 function load(k, d) { try { return localStorage.getItem(k) || d; } catch (e) { return d; } }
@@ -284,7 +218,6 @@ let screen = "s-orders";
 function show(id) {
   document.querySelectorAll(".scr").forEach((s) => s.classList.toggle("on", s.id === id));
   screen = id;
-  if (id === "s-orders" || id === "s-tables") pollOrders();
 }
 document.querySelectorAll(".back").forEach((b) => b.addEventListener("click", () => show("s-orders")));
 
@@ -321,20 +254,18 @@ function enableSound() {
 $("sound").addEventListener("click", () => { enableSound(); ding(); });
 document.addEventListener("click", enableSound, { once: true });
 
-// ---------- «Заказы»: заявки Кати и открытые заказы iiko по залам ----------
-function setFilter(m) { filterMine = m; store("fmine", m ? "1" : "0"); $("f-mine").classList.toggle("on", m); $("f-all").classList.toggle("on", !m); renderOrders(); }
-$("f-mine").addEventListener("click", () => setFilter(true));
-$("f-all").addEventListener("click", () => setFilter(false));
-$("refresh").addEventListener("click", () => { pollOrders(true); toast("Обновляю заказы…"); });
-$("plus").addEventListener("click", () => { askMenu(); show("s-tables"); renderTables(); });
 $("me").addEventListener("click", () => { renderBoards(); show("s-more"); });
 
-function mineSet() { return new Set((iikoOrders && iikoOrders.mine) || []); }
-
-function renderRequests() {
+// ---------- заявки гостей от Кати ----------
+// Заказы столов официант ведёт в iikoWaiter. Здесь он только проверяет заказ Кати и подтверждает его:
+// блюда уходят в его открытый заказ этого стола в iiko (стол он открывает сам в iikoWaiter или на кассе,
+// поэтому на кассе заказ числится за ним).
+function renderOrders() {
   const box = $("reqs"); box.innerHTML = "";
-  if (!requests.length) return;
-  box.append(el("div", "hall", "Заявки гостей"));
+  if (!requests.length) {
+    box.append(el("div", "empty", "Новых заявок нет. Заказы столов ведите в iikoWaiter, заказы Кати появятся здесь."));
+    return;
+  }
   const g = el("div", "grid2");
   requests.slice().reverse().forEach((r) => {
     const c = el("div", "ocard katya" + (r.fresh ? " fresh" : ""));
@@ -346,8 +277,8 @@ function renderRequests() {
     if (r.taken_by) c.append(el("div", "st", "Принял: " + r.taken_by));
     const a = el("div", "req-actions");
     if (r.kind === "order" && r.items && r.items.length) {
-      const o = el("button", "", "Открыть"); o.type = "button"; o.style.background = "var(--accent)"; o.style.color = "var(--on-accent)";
-      o.addEventListener("click", () => openOrder(String(r.table), r)); a.append(o);
+      const o = el("button", "", "Проверить"); o.type = "button"; o.style.background = "var(--accent)"; o.style.color = "var(--on-accent)";
+      o.addEventListener("click", () => openReview(r)); a.append(o);
     } else if (!r.taken_by) {
       const t = el("button", "", "Принял"); t.type = "button";
       t.addEventListener("click", () => send({ type: "request_take", id: r.id, name: myName || "официант" })); a.append(t);
@@ -359,179 +290,65 @@ function renderRequests() {
   box.append(g);
 }
 
-function renderOrders() {
-  renderRequests();
-  const box = $("olist"); box.innerHTML = "";
-  if (!iikoOrders) { box.append(el("div", "empty", "Загружаю заказы iiko…")); return; }
-  if (!iikoOrders.on) { box.append(el("div", "empty", iikoOrders.message || "iiko недоступна")); return; }
-  const mine = mineSet();
-  const list = iikoOrders.orders.filter((o) => !filterMine || !mine.size || mine.has(o.table));
-  if (!list.length) { box.append(el("div", "empty", "Открытых заказов нет. Новый заказ — кнопка «+».")); return; }
-  const byHall = new Map();
-  for (const o of list) { if (!byHall.has(o.hall)) byHall.set(o.hall, []); byHall.get(o.hall).push(o); }
-  for (const [hall, os] of byHall) {
-    box.append(el("div", "hall", hall || "Без зала"));
-    const g = el("div", "grid2");
-    for (const o of os) {
-      const c = el("button", "ocard" + (o.status === "Bill" ? " bill" : "")); c.type = "button";
-      const h = el("div", "h"); h.append(el("span", "", "Стол " + tableNo(o.table)), el("span", "t", hhmm(o.created)));
-      c.append(h, el("div", "st", o.status === "Bill" ? "Заказ в пречеке" : statusLine(o)));
-      o.items.slice(0, 4).forEach((it) => c.append(el("div", "it", it.name)));
-      if (o.items.length > 4) c.append(el("div", "st", "ещё " + (o.items.length - 4)));
-      const f = el("div", "f"); f.append(el("span", "", "👤 " + (o.guests || 1)), el("span", "", rub(o.sum)));
-      c.append(f);
-      c.addEventListener("click", () => openView(o));
-      g.append(c);
-    }
-    box.append(g);
-  }
-}
-function statusLine(o) {
-  const st = new Set(o.items.map((i) => i.status));
-  if (st.has("CookingStarted")) return "Блюда готовятся";
-  if (st.has("CookingCompleted")) return "Есть готовые блюда";
-  if (st.has("PrintedNotCooking")) return "Блюда отпечатаны";
-  return "Заказ открыт";
-}
-function tableNo(label) {     // «Италия 5» -> «5» (зал виден в заголовке)
-  const m = /(\S+)$/.exec(label || ""); return m ? m[1] : label;
-}
-
-let pollTimer = null;
-function pollOrders(force) {
-  clearTimeout(pollTimer);
-  if (document.visibilityState === "visible" && (force || screen === "s-orders" || screen === "s-tables")) send({ type: "iiko_orders" });
-  pollTimer = setTimeout(() => pollOrders(), 20000);
-}
-document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") pollOrders(); });
-
-// ---------- выбор стола ----------
+// ---------- проверка заказа Кати ----------
+// Официант может поправить количество и комментарии или убрать блюдо; добавлять блюда — в iikoWaiter.
+// Сервер добавит блюда только в открытый заказ этого официанта и только в разрешённых залах.
+let ord = null, oSending = false;
 function askMenu() { if (!iikoMenu || Date.now() - (iikoMenu.at || 0) > 5 * 60000) send({ type: "iiko_menu" }); }
-function busyTables() { return new Set(((iikoOrders && iikoOrders.orders) || []).map((o) => o.table)); }
-function renderTables() {
-  const box = $("tlist"); box.innerHTML = "";
-  if (!iikoMenu) { box.append(el("div", "empty", "Загружаю залы iiko…")); return; }
-  if (!iikoMenu.on) { box.append(el("div", "empty", iikoMenu.message || "iiko недоступна")); return; }
-  const busy = busyTables(), mine = mineSet();
-  const tile = (t) => {
-    const b = el("button", "tbl" + (busy.has(t.label) ? " busy" : "") + (t.order ? "" : " off"), t.number); b.type = "button";
-    b.addEventListener("click", () => pickTable(t));
-    return b;
-  };
-  const all = iikoMenu.halls.flatMap((h) => h.tables);
-  if (mine.size) {
-    box.append(el("div", "hall", "Мои столы"));
-    const g = el("div", "tgrid"); all.filter((t) => mine.has(t.label)).forEach((t) => g.append(tile(t))); box.append(g);
-  }
-  for (const h of iikoMenu.halls) {
-    if (hiddenHalls.has(h.name)) continue;
-    box.append(el("div", "hall", h.name));
-    const g = el("div", "tgrid"); h.tables.forEach((t) => g.append(tile(t))); box.append(g);
-  }
-  if (!all.length) box.append(el("div", "empty", "Столы iiko ещё не перенесены в кабинет (вкладка «iiko»)."));
-}
-function pickTable(t) {
-  const open = ((iikoOrders && iikoOrders.orders) || []).filter((o) => o.table === t.label);
-  if (open.length) { openView(open[0]); return; }
-  if (!t.order) { toast("Заказы в iiko пока можно отправлять только в залы: " + (iikoMenu.order_halls || []).join(", ")); return; }
-  openOrder(t.label, null);
-}
-$("hallfilter").addEventListener("click", () => {
-  if (!iikoMenu || !iikoMenu.on) return;
-  modal((d) => {
-    dlgHead(d, "Показывать залы");
-    const boxes = [];
-    for (const h of iikoMenu.halls) {
-      const r = el("label", "sw"); const cb = el("input"); cb.type = "checkbox"; cb.checked = !hiddenHalls.has(h.name);
-      r.append(el("span", "", h.name), cb); d.append(r); boxes.push([h.name, cb]);
-    }
-    const ok = el("button", "btn", "OK"); ok.type = "button";
-    ok.addEventListener("click", () => {
-      hiddenHalls = new Set(boxes.filter(([, cb]) => !cb.checked).map(([n]) => n));
-      store("hhalls", JSON.stringify([...hiddenHalls])); closeModal(); renderTables();
-    });
-    d.append(ok);
-  });
-});
-
-// ---------- стол: открытый заказ и новые позиции (свои или от Кати) ----------
-// Как в приложении кассы: сверху позиции стола, снизу поиск; нажатие на поиск раскрывает меню плитками.
-// Сервер отправит заказ только на столы разрешённых залов (на время проверки — зал «Тест»).
-let ord = null, oTab = "", oSending = false;
 function canOrder(table) { return !!(iikoMenu && iikoMenu.on && iikoMenu.tables.includes(table)); }
-function openTable(table, open, req) {
-  ord = { table: table, open: open || null, lines: [], requestId: req ? req.id : null, items: req ? req.items : null, missing: [] };
-  oTab = ""; $("o-search").value = "";
-  $("o-title").textContent = "Стол " + table;
-  $("o-sub").textContent = "Гостей " + ((open && open.guests) || 1) + (open && open.waiter ? " · " + open.waiter : "")
-    + (req ? " · заказ от Кати" : "");
+function openReview(r) {
+  ord = { table: String(r.table), requestId: r.id, items: r.items, lines: [], missing: [], open: null, checked: false };
+  $("o-title").textContent = "Стол " + ord.table;
   show("s-order");
-  setMenu(!open);
   if (iikoMenu && iikoMenu.on) fillFromKatya();
-  askMenu(); renderOrder(); renderMenu();
+  askMenu(); send({ type: "iiko_orders" }); renderOrder();
 }
-function openOrder(table, req) { openTable(table, openOrderOf(table), req); }
-function openView(o) { openTable(o.table, o, null); }
-function openOrderOf(table) { return ((iikoOrders && iikoOrders.orders) || []).find((o) => o.table === table) || null; }
-function setMenu(on) {
-  $("s-order").classList.toggle("menu", on);
-  if (!on) { $("o-search").value = ""; $("o-search").blur(); }
-  renderOrder(); renderMenu();
-}
-$("o-search").addEventListener("focus", () => { if (!$("s-order").classList.contains("menu")) setMenu(true); });
-$("o-close").addEventListener("click", () => setMenu(false));
-$("o-back").addEventListener("click", () => {
-  if (ord && ord.lines.length && !confirm("Выйти? Новые позиции не отправлены.")) return;
-  ord = null; show("s-orders");
-});
-$("o-more").addEventListener("click", () => {
-  if (!ord) return;
-  modal((d) => {
-    dlgHead(d, "Стол " + ord.table, ord.open ? "Заказ № " + (ord.open.number || "") : "");
-    d.append(el("div", "muted", "Перенос, объединение и разделение столов, пречек и оплата пока делаются на кассе."));
-  });
-});
-$("o-bill").addEventListener("click", () => toast("Пречек из приложения пока выключен: распечатайте его на кассе."));
+$("o-back").addEventListener("click", () => { ord = null; show("s-orders"); });
 function fillFromKatya() {
   if (!ord || !ord.items || !iikoMenu || !iikoMenu.on) return;
   const byName = new Map(iikoMenu.dishes.map((d) => [norm(d.name), d]));
   for (const it of ord.items) {
     const d = byName.get(norm(it.name));
-    if (d) ord.lines.push({ id: d.id, name: d.name, price: d.price, qty: it.qty || 1, comment: (it.notes || []).join("; ") });
+    if (d) ord.lines.push({ id: d.id, name: d.name, price: d.price, qty: it.qty || 1, comment: (it.notes || []).join("; "),
+                            stop: d.stop && !(d.left > 0) });
     else ord.missing.push(it.name + (it.qty > 1 ? " × " + it.qty : ""));
   }
   ord.items = null;
 }
-function orderSum() { return ord.lines.reduce((s, l) => s + (l.price || 0) * l.qty, 0) + ((ord.open && ord.open.sum) || 0); }
+function orderSum() { return ord.lines.reduce((s, l) => s + (l.price || 0) * l.qty, 0); }
 function renderOrder() {
   if (!ord) return;
-  $("o-guest").textContent = "Гость 1 · " + (rub(orderSum()) || "0 ₽");
   const box = $("o-lines"); box.innerHTML = "";
-  for (const it of (ord.open && ord.open.items) || []) {
-    const r = el("div", "ln");
-    const n = el("div"); n.append(el("div", "n", it.name)); if (it.comment) n.append(el("span", "chip", it.comment));
-    const p = el("div", "p"); p.append(el("small", "", ISTATUS[it.status] || it.status || ""));
-    r.append(el("div", "q", qtyText(it.amount)), n, p);
-    box.append(r);
+  if (!iikoMenu) box.append(el("div", "empty", "Загружаю меню iiko…"));
+  else if (!iikoMenu.on) box.append(el("div", "warn", iikoMenu.message || "iiko недоступна"));
+  if (ord.open) {
+    box.append(el("div", "hall", "Уже в заказе iiko" + (ord.open.waiter ? " · " + ord.open.waiter : "")));
+    for (const it of ord.open.items || []) {
+      const r = el("div", "ln");
+      const n = el("div"); n.append(el("div", "n", it.name)); if (it.comment) n.append(el("span", "chip", it.comment));
+      const p = el("div", "p"); p.append(el("small", "", ISTATUS[it.status] || it.status || ""));
+      r.append(el("div", "q", qtyText(it.amount)), n, p);
+      box.append(r);
+    }
+  } else if (ord.checked) {
+    box.append(el("div", "warn", "Стол ещё не открыт в iiko. Откройте его в iikoWaiter, потом подтвердите: блюда добавятся в ваш заказ."));
   }
-  if (ord.missing.length) box.append(el("div", "warn", "Нет в меню iiko, добавьте вручную: " + ord.missing.join(", ")));
+  if (ord.lines.length) box.append(el("div", "hall", "Добавит Катя"));
   ord.lines.forEach((l, i) => {
     const r = el("button", "ln new"); r.type = "button";
     const n = el("div"); n.append(el("div", "n", l.name)); if (l.comment) n.append(el("span", "chip", l.comment));
-    const p = el("div", "p", rub((l.price || 0) * l.qty)); p.append(el("small", "", "не отправлено"));
+    if (l.stop) n.append(el("span", "chip", "в стоп-листе"));
+    const p = el("div", "p", rub((l.price || 0) * l.qty));
     r.append(el("div", "q", qtyText(l.qty)), n, p);
     r.addEventListener("click", () => lineMenu(i));
     box.append(r);
   });
-  if (!box.children.length) box.append(el("div", "empty", "Найдите блюдо в поиске внизу"));
-  if (!canOrder(ord.table) && iikoMenu && iikoMenu.on)
-    box.append(el("div", "warn", "Отправлять заказы из приложения пока можно только в залы: " + (iikoMenu.order_halls || []).join(", ")));
-  box.append(el("div", "addguest", "+ Гость"));
-  const has = ord.lines.length > 0;
-  $("o-send").style.display = has ? "" : "none";
-  $("o-close").style.display = has ? "none" : "";
-  $("o-bill").style.display = $("s-order").classList.contains("menu") ? "none" : "";
-  $("o-send").disabled = oSending || !canOrder(ord.table);
+  if (ord.missing.length) box.append(el("div", "warn", "Нет в меню iiko, добавьте в iikoWaiter сами: " + ord.missing.join(", ")));
+  if (iikoMenu && iikoMenu.on && !canOrder(ord.table))
+    box.append(el("div", "warn", "Подтверждать заказы Кати пока можно только в залах: " + (iikoMenu.order_halls || []).join(", ")));
+  const b = $("o-send");
+  b.textContent = oSending ? "Отправляю…" : "Подтвердить" + (ord.lines.length ? " · " + rub(orderSum()) : "");
+  b.disabled = oSending || !ord.lines.length || !canOrder(ord.table);
 }
 function lineMenu(i) {
   const l = ord.lines[i];
@@ -586,56 +403,16 @@ function commentDialog(i) {
     d.append(t, ok); setTimeout(() => t.focus(), 50);
   });
 }
-function addDish(d) {
-  if (d.stop && !(d.left > 0)) { toast(d.name + ": в стоп-листе"); return; }
-  const l = ord.lines.find((x) => x.id === d.id && !x.comment);
-  if (l) l.qty = Math.min(50, l.qty + 1); else ord.lines.push({ id: d.id, name: d.name, price: d.price, qty: 1, comment: "" });
-  renderOrder();
-  const box = $("o-lines"); box.scrollTop = box.scrollHeight;
-}
-function renderMenu() {
-  const tabs = $("o-tabs"), tiles = $("o-tiles"); tabs.innerHTML = ""; tiles.innerHTML = "";
-  if (!iikoMenu) { tiles.append(el("div", "muted", "Загружаю меню iiko…")); return; }
-  if (!iikoMenu.on) { tiles.append(el("div", "muted", iikoMenu.message || "Меню iiko недоступно")); return; }
-  const q = norm($("o-search").value);
-  const groups = [...new Set(iikoMenu.dishes.map((d) => d.group || "Другое"))];
-  if (!q) {
-    for (const g of [""].concat(groups)) {
-      const b = el("button", g === oTab ? "on" : "", g || "Все"); b.type = "button";
-      b.addEventListener("click", () => { oTab = g; renderMenu(); });
-      tabs.append(b);
-    }
-  }
-  const ds = iikoMenu.dishes.filter((d) => q ? norm(d.name).includes(q) : (!oTab || (d.group || "Другое") === oTab));
-  if (!ds.length) { tiles.append(el("div", "muted", "Ничего не нашлось")); return; }
-  for (const d of ds) {
-    const t = el("button", "tile" + (d.stop && !(d.left > 0) ? " stop" : "")); t.type = "button";
-    t.append(document.createTextNode(d.name));
-    t.append(el("small", "", d.stop ? (d.left > 0 ? "осталось " + d.left : "стоп") : rub(d.price)));
-    t.addEventListener("click", () => addDish(d));
-    tiles.append(t);
-  }
-}
-$("o-search").addEventListener("input", renderMenu);
 $("o-send").addEventListener("click", () => {
-  if (!ord || !ord.lines.length) return;
-  modal((d) => {
-    dlgHead(d, "Отправить на печать", "Стол " + ord.table + " · " + rub(orderSum()));
-    const s = el("button", "btn", "➤ Отправить"); s.type = "button";
-    s.addEventListener("click", () => {
-      if (oSending) return;
-      oSending = true; s.disabled = true; s.textContent = "Отправляю…";
-      const ok = send({ type: "iiko_order", table: ord.table, request_id: ord.requestId,
-                        items: ord.lines.map((l) => ({ id: l.id, qty: l.qty, comment: l.comment })) });
-      if (!ok) { oSending = false; s.disabled = false; s.textContent = "➤ Отправить"; toast("Нет связи с сервером"); }
-    });
-    const bill = el("button", "btn alt", "Расчёт (пречек)"); bill.type = "button"; bill.disabled = true;
-    d.append(s, bill, el("div", "muted", "Пречек из приложения пока выключен: распечатайте его на кассе."));
-  });
+  if (!ord || !ord.lines.length || oSending) return;
+  oSending = true; renderOrder();
+  const ok = send({ type: "iiko_order", table: ord.table, request_id: ord.requestId,
+                    items: ord.lines.map((l) => ({ id: l.id, qty: l.qty, comment: l.comment })) });
+  if (!ok) { oSending = false; renderOrder(); toast("Нет связи с сервером"); }
 });
 function gotOrderResult(m) {
   oSending = false; closeModal(); toast(m.message);
-  if (m.ok) { ord = null; show("s-orders"); pollOrders(true); } else renderOrder();
+  if (m.ok) { ord = null; show("s-orders"); } else renderOrder();
 }
 
 // ---------- меню официанта: уведомления, платы на столах, выход ----------
@@ -789,7 +566,7 @@ $("lock").addEventListener("click", () => { pinOk = ""; showPin("login"); });
 $("p-code").addEventListener("click", () => askKey("Личный код официанта из кабинета. После входа придумаете ПИН."));
 function unlocked(name) {
   if (name) { myName = name; $("me").textContent = name.trim().charAt(0).toUpperCase(); $("m-name").textContent = name; }
-  show("s-orders"); pollOrders(true);
+  show("s-orders");
 }
 
 // ---------- связь ----------
@@ -829,11 +606,11 @@ function connect() {
       if (m.ok) { hasPin = true; toast("ПИН сохранён. Дальше входите по нему."); unlocked(myName); }
       else { pinOk = ""; showPin("set", m.message); }
     } else if (m.type === "iiko_orders") {
-      iikoOrders = m; renderOrders(); if (screen === "s-tables") renderTables();
+      iikoOrders = m;
+      if (ord) { ord.open = ((m.orders || []).find((o) => o.table === ord.table)) || null; ord.checked = !!m.on; renderOrder(); }
     } else if (m.type === "iiko_menu") {
       iikoMenu = Object.assign(m, { at: Date.now() });
-      if (ord) { fillFromKatya(); renderOrder(); renderMenu(); }
-      if (screen === "s-tables") renderTables();
+      if (ord) { fillFromKatya(); renderOrder(); }
     } else if (m.type === "iiko_order_result") {
       gotOrderResult(m);
     } else if (m.type === "watches") {
@@ -850,7 +627,6 @@ function connect() {
     }
   };
 }
-setFilter(filterMine);
 if (KEY) { showPin("login", "Подключаюсь…"); connect(); } else askKey("Первый вход: личный код из кабинета");
 </script>
 </body>
