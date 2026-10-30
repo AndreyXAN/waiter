@@ -97,9 +97,16 @@ CREATE TABLE IF NOT EXISTS menus (
     uploaded INTEGER NOT NULL,
     active INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS lamp_tickets (     -- одноразовые билеты привязки светильника к столу
+    ticket_hash TEXT PRIMARY KEY,
+    restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+    table_id INTEGER NOT NULL REFERENCES tables(id) ON DELETE CASCADE,
+    expires INTEGER NOT NULL
+);
 """
 
 INVITE_DAYS = 7
+LAMP_TICKET_S = 20 * 60     # билет привязки светильника живёт 20 минут
 SESSION_DAYS = 30
 CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    # без 0/O и 1/I: код диктуют голосом и вводят на часах
 
@@ -190,6 +197,13 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(tables)")}
         if "iiko_id" not in cols:
             self.db.execute("ALTER TABLE tables ADD COLUMN iiko_id TEXT NOT NULL DEFAULT ''")
+        if "lamp" not in cols:          # база создана до привязки светильников с телефона
+            self.db.execute("ALTER TABLE tables ADD COLUMN lamp TEXT NOT NULL DEFAULT ''")
+            self.db.execute("ALTER TABLE tables ADD COLUMN lamp_at INTEGER NOT NULL DEFAULT 0")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(restaurants)")}
+        if "wifi_ssid" not in cols:     # Wi-Fi ресторана: его получает светильник при привязке
+            self.db.execute("ALTER TABLE restaurants ADD COLUMN wifi_ssid TEXT NOT NULL DEFAULT ''")
+            self.db.execute("ALTER TABLE restaurants ADD COLUMN wifi_pass TEXT NOT NULL DEFAULT ''")
 
     # ---------------------------------------------------------------- общее
 
@@ -320,7 +334,7 @@ class Store:
         return self.run("INSERT INTO restaurants (name, created) VALUES (?, ?)", name.strip(), now())
 
     def update_restaurant(self, rid, fields):
-        allowed = ("name", "address", "hours", "assistant", "greeting", "voice")
+        allowed = ("name", "address", "hours", "assistant", "greeting", "voice", "wifi_ssid", "wifi_pass")
         sets = [(k, str(v).strip()) for k, v in fields.items() if k in allowed]
         if sets:
             self.run("UPDATE restaurants SET %s WHERE id = ?" % ", ".join(k + " = ?" for k, _ in sets),
@@ -348,7 +362,8 @@ class Store:
     # ---------------------------------------------------------------- столы
 
     def tables(self, rid):
-        rows = self.q("SELECT id, number, zone, seats, device_key_hint, device_key_hash IS NOT NULL AS has_key "
+        rows = self.q("SELECT id, number, zone, seats, device_key_hint, device_key_hash IS NOT NULL AS has_key, "
+                      "lamp, lamp_at "
                       "FROM tables WHERE restaurant_id = ?", rid)
         rows.sort(key=lambda t: natural_key(t["number"]))     # «Италия 2» раньше «Италия 10»
         return rows
@@ -405,9 +420,43 @@ class Store:
 
     def new_table_key(self, rid, tid):
         key = new_device_key()
-        self.run("UPDATE tables SET device_key_hash = ?, device_key_hint = ? WHERE id = ? AND restaurant_id = ?",
-                 sha(key), key[-4:], tid, rid)
+        self.run("UPDATE tables SET device_key_hash = ?, device_key_hint = ?, lamp = '', lamp_at = 0 "
+                 "WHERE id = ? AND restaurant_id = ?", sha(key), key[-4:], tid, rid)
         return key
+
+    # ---------------------------------------------------------------- светильники
+
+    def new_lamp_ticket(self, rid, tid):
+        """Билет привязки: приложение кабинета передаёт его светильнику вместе с Wi-Fi, светильник меняет его
+        на ключ стола (claim_lamp). Одноразовый, живёт LAMP_TICKET_S. Буквы без 0/O и 1/I."""
+        ticket = "".join(secrets.choice(CODE_ALPHABET) for _ in range(10))
+        with self.tx():
+            self.run("DELETE FROM lamp_tickets WHERE expires < ?", now())
+            self.run("INSERT INTO lamp_tickets (ticket_hash, restaurant_id, table_id, expires) VALUES (?, ?, ?, ?)",
+                     sha(ticket), rid, tid, now() + LAMP_TICKET_S)
+        return ticket
+
+    def claim_lamp(self, ticket, lamp):
+        """Светильник предъявил билет: стол получает новый ключ (старый перестаёт работать), билет гасится.
+        Возвращает {"key", "number", "restaurant_id", "restaurant"} или None."""
+        with self.tx():
+            t = self.one("SELECT k.restaurant_id, k.table_id, t.number, r.name AS restaurant FROM lamp_tickets k "
+                         "JOIN tables t ON t.id = k.table_id JOIN restaurants r ON r.id = k.restaurant_id "
+                         "WHERE k.ticket_hash = ? AND k.expires >= ?", sha(ticket or ""), now())
+            if not t:
+                return None
+            self.run("DELETE FROM lamp_tickets WHERE ticket_hash = ?", sha(ticket))
+            # этот светильник мог стоять на другом столе: там он больше не числится
+            self.run("UPDATE tables SET device_key_hash = NULL, device_key_hint = '', lamp = '', lamp_at = 0 "
+                     "WHERE restaurant_id = ? AND lamp = ? AND id != ?", t["restaurant_id"], lamp, t["table_id"])
+            key = self.new_table_key(t["restaurant_id"], t["table_id"])
+            self.run("UPDATE tables SET lamp = ?, lamp_at = ? WHERE id = ?", lamp, now(), t["table_id"])
+        return {"key": key, "number": t["number"], "restaurant_id": t["restaurant_id"], "restaurant": t["restaurant"]}
+
+    def unpair_lamp(self, rid, tid):
+        """Отвязать светильник: его ключ перестаёт работать, светильник снова ждёт привязки."""
+        self.run("UPDATE tables SET device_key_hash = NULL, device_key_hint = '', lamp = '', lamp_at = 0 "
+                 "WHERE id = ? AND restaurant_id = ?", tid, rid)
 
     def table_by_device_key(self, key):
         """Для сервера Кати (этап 2): ключ платы → ресторан и стол."""

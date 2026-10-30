@@ -490,6 +490,22 @@ async def run_without_cabinet(port, keys):
     check(await bad.wait("error") is not None, "без кабинета: ключ платы не действует")
 
 
+async def run_lamp(port, db):
+    """Светильник, привязанный с телефона: «Готово» при первом подключении; отвязали в кабинете — отключаем."""
+    st = Store(db)
+    tid = st.add_table(1, "Тест лампы")
+    ticket = st.new_lamp_ticket(1, tid)
+    res = st.claim_lamp(ticket, "4721")
+    check(res and res["number"] == "Тест лампы", "билет привязки сменён на ключ стола")
+    d = await connect(port, res["key"])
+    await d.send({"type": "hello", "role": "device", "table": 0, "lamp": "4721", "paired": True, "fw": 5})
+    await asyncio.sleep(0.5)
+    check(not d.kinds("error"), "привязанный светильник подключился по своему ключу")
+    st.unpair_lamp(1, tid)
+    e = await d.wait("error", timeout=8)
+    check(e and e.get("where") == "auth", "светильник отвязали в кабинете: сервер его отключил")
+
+
 def start_server(tmp, port, cabinet_db, log_name, **extra):
     env = dict(os.environ, **extra, HOST="127.0.0.1", PORT=str(port), YC_API_KEY="", LLM="0", LLM_CHAT="off",
                DEVICE_TOKEN="dev-legacy", WAITER_TOKEN="wai-legacy", ADMIN_TOKEN="", LOGS_TOKEN="",
@@ -517,8 +533,10 @@ def main():
         keys = make_cabinet(tmp)
         print("Кабинет с двумя ресторанами")
         port = free_port()
-        procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server"))
+        procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server", LAMP_KEYS_WATCH_S="1"))
         asyncio.run(run(port, keys))
+        print("Светильник, привязанный с телефона")
+        asyncio.run(run_lamp(port, os.path.join(tmp, "cabinet", "cabinet.db")))
         print("Заказ в iiko из приложения официанта")
         sys.path.insert(0, SERVER)
         from menu_logic import load_menu

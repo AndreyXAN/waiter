@@ -136,7 +136,29 @@ def norm_name(name):
 
 
 def public_restaurant(r, role):
-    return {k: r[k] for k in ("id", "name", "address", "hours", "assistant", "greeting", "voice")} | {"role": role}
+    # пароль Wi-Fi наружу не отдаём: только есть он или нет (сам пароль уходит светильнику при привязке)
+    return {k: r[k] for k in ("id", "name", "address", "hours", "assistant", "greeting", "voice")} | \
+        {"role": role, "wifi_ssid": r.get("wifi_ssid") or "", "wifi_pass_set": bool(r.get("wifi_pass"))}
+
+
+# Кабинет как приложение на телефоне (PWA): значок на экране, без рамки браузера. Значки — те же, что
+# у приложения официанта (их раздаёт сервер Кати по адресу /icon-192.png). Всё здесь: автообновление
+# ставит только известные ему файлы кабинета.
+MANIFEST = json.dumps({
+    "name": "Кабинет ресторана", "short_name": "Кабинет", "id": PREFIX + "/", "start_url": PREFIX + "/",
+    "scope": PREFIX + "/", "display": "standalone", "background_color": "#f6f5f1", "theme_color": "#f6f5f1",
+    "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+              {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}],
+}, ensure_ascii=False)
+SERVICE_WORKER = """"use strict";
+// Служба кабинета: без неё телефон не предлагает «Установить приложение». Ничего не кэширует:
+// кабинет всегда показывает свежие данные с сервера.
+self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", () => {});
+"""
+LAMP_SETUP_URL = "http://192.168.4.1/pair"     # страница светильника в его собственной сети Katya-XXXX
+LAMP_RE = re.compile(r"^\d{4}$")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -241,6 +263,10 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(HTTPStatus.OK, f.read(), "text/html; charset=utf-8")
             if method == "GET" and path == PREFIX + "/health":
                 return self.send(HTTPStatus.OK, {"ok": True})
+            if method == "GET" and path == PREFIX + "/manifest.webmanifest":
+                return self.send(HTTPStatus.OK, MANIFEST, "application/manifest+json")
+            if method == "GET" and path == PREFIX + "/sw.js":
+                return self.send(HTTPStatus.OK, SERVICE_WORKER, "application/javascript; charset=utf-8")
             if not path.startswith(PREFIX + "/api/"):
                 return self.send(HTTPStatus.NOT_FOUND, {"error": "Нет такой страницы."})
             if method != "GET":
@@ -276,6 +302,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_invite_info()
         if head == "invite" and parts[1:] == ["accept"] and method == "POST":
             return self.api_invite_accept()
+        if head == "lamp" and parts[1:] == ["claim"] and method == "POST":
+            return self.api_lamp_claim()
         if head == "menu-template" and method == "GET":
             return self.send(HTTPStatus.OK, menu_check.template_bytes(),
                              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -348,6 +376,23 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(HTTPStatus.OK, {"ok": True, "restaurant_id": inv["restaurant_id"]},
                          headers=[("Set-Cookie", self.session_cookie(session, 30 * 86400))])
 
+    def api_lamp_claim(self):
+        """Светильник после привязки с телефона: {"ticket", "lamp"} → ключ стола. Без входа в кабинет:
+        билет одноразовый и короткоживущий, его выдал кабинет тому, кто вошёл."""
+        body = self.json_body()
+        ticket = "".join(ch for ch in str(body.get("ticket") or "").upper() if ch.isalnum())[:20]
+        lamp = str(body.get("lamp") or "")
+        need(LAMP_RE.match(lamp), "Неверный номер светильника.")
+        keys = ["ip:" + self.client_ip()]
+        need(not rate_limited(keys), "Слишком много попыток. Подождите 15 минут.", HTTPStatus.TOO_MANY_REQUESTS)
+        res = store.claim_lamp(ticket, lamp)
+        if not res:
+            note_fail(keys)
+            log("Светильник %s: билет привязки не подошёл" % lamp, self.client_ip())
+            raise ApiError(HTTPStatus.NOT_FOUND, "Билет привязки не найден или устарел. Начните привязку заново.")
+        log("Светильник %s привязан: ресторан %s, стол %s" % (lamp, res["restaurant_id"], res["number"]))
+        return self.send(HTTPStatus.OK, {"key": res["key"], "table": res["number"], "restaurant": res["restaurant"]})
+
     def invite_link(self, token):
         return "%s%s/#invite=%s" % (self.base_url(), PREFIX, token)
 
@@ -375,6 +420,7 @@ class Handler(BaseHTTPRequestHandler):
                     "members": store.members(rid),
                     "invites": store.pending_invites(rid) if manage_people else [],
                     "counts": {"tables": len(store.tables(rid)), "waiters": len(store.waiters(rid)),
+                               "lamps": sum(1 for t in store.tables(rid) if t["has_key"]),
                                "dishes": active[0]["dishes"] if active else 0}})
             if method == "PUT":
                 body = self.json_body()
@@ -385,6 +431,14 @@ class Handler(BaseHTTPRequestHandler):
                 if "voice" in body:
                     need(body["voice"] in VOICES, "Нет такого голоса.")
                     fields["voice"] = body["voice"]
+                if "wifi_ssid" in body:
+                    fields["wifi_ssid"] = text_field(body, "wifi_ssid", 32)
+                if body.get("wifi_pass"):     # пустое поле = пароль не менять
+                    pw = str(body["wifi_pass"])
+                    need(8 <= len(pw) <= 63, "Пароль Wi-Fi: от 8 до 63 символов.")
+                    fields["wifi_pass"] = pw
+                if body.get("wifi_open"):     # сеть без пароля
+                    fields["wifi_pass"] = ""
                 store.update_restaurant(rid, fields)
                 return self.send(HTTPStatus.OK, {"ok": True})
 
@@ -453,6 +507,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(HTTPStatus.OK, {"ok": True})
             if parts[1:] == ["key"] and method == "POST":
                 return self.send(HTTPStatus.OK, {"device_key": store.new_table_key(rid, tid)})
+            if parts[1:] == ["lamp"] and method == "POST":
+                # начало привязки светильника: билет + Wi-Fi ресторана, приложение передаст их светильнику
+                r = store.restaurant(rid)
+                need(r["wifi_ssid"], "Сначала укажите Wi-Fi ресторана в настройках.")
+                return self.send(HTTPStatus.OK, {"ticket": store.new_lamp_ticket(rid, tid), "ssid": r["wifi_ssid"],
+                                                 "pass": r["wifi_pass"], "url": LAMP_SETUP_URL})
+            if parts[1:] == ["lamp"] and method == "DELETE":
+                store.unpair_lamp(rid, tid)
+                return self.send(HTTPStatus.OK, {"ok": True})
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def waiter_fields(self, body):

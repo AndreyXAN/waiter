@@ -7,7 +7,8 @@ on:
   push:
     branches-ignore: [main]
     paths:
-      - "firmware/esp32_client_sr/esp32_client_sr.ino"
+      - "firmware/esp32_client_sr/*.ino"
+      - "firmware/esp32_client_sr/*.h"
       - ".github/workflows/firmware.yml"
   workflow_dispatch:
 

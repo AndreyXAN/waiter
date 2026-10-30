@@ -1,0 +1,369 @@
+// ======================= ПРИВЯЗКА СВЕТИЛЬНИКА К СТОЛУ С ТЕЛЕФОНА =======================
+// У каждого светильника свой номер из 4 цифр: он считается из заводского номера чипа (MAC) и не меняется.
+// Светильник без ключа стола (не привязан), без Wi-Fi или с ключом, который сервер не принимает (отвязали
+// в кабинете), включает свою сеть Katya-НОМЕР без пароля. При касании говорит свой номер и что делать.
+//
+// В кабинете ресторана: Столы → стол → «Привязать светильник». Телефон подключают к Katya-НОМЕР, кабинет
+// открывает страницу светильника http://192.168.4.1/pair?t=БИЛЕТ&s=СЕТЬ&p=ПАРОЛЬ&n=СТОЛ. Светильник
+// запоминает Wi-Fi ресторана и одноразовый билет, подключается к Wi-Fi, меняет билет на ключ стола
+// (POST /cabinet/api/lamp/claim) и перезапускается уже за столом. Сервер Кати говорит через него «Готово».
+// Ответы на проверки «есть ли интернет» (generate_204 и т. п.) — «есть»: иначе телефон сам уходит из сети
+// светильника или показывает окно входа поверх кабинета.
+
+DNSServer lampDns;
+bool lampApOn = false;
+bool lampRoutes = false;
+char lampId[5] = "";
+char cfgTicket[24] = "";             // билет привязки (до обмена на ключ хранится и в памяти платы)
+uint32_t lampJoinAt = 0;             // когда подключаться к Wi-Fi ресторана (после ответа телефону)
+uint32_t lampClaimSince = 0;         // с какого времени ждём Wi-Fi, чтобы обменять билет
+uint32_t lampClaimNext = 0;          // следующая попытка обмена
+int lampClaimTries = 0;
+bool lampClaimWait = false;
+uint32_t lampOfflineSince = 0;       // с какого времени нет связи с сервером (0 — связь есть)
+uint32_t lampOnlineSince = 0;
+uint32_t lampStaRetryAt = 0;         // своя сеть включена, а Wi-Fi ресторана нет: когда пробовать снова
+const uint32_t LAMP_AP_AFTER_MS = 120000;   // столько без связи — включаем свою сеть
+const uint32_t LAMP_JOIN_MS = 45000;        // столько ждём подключения к Wi-Fi ресторана после привязки
+const uint32_t LAMP_STA_RETRY_MS = 60000;   // при включённой своей сети Wi-Fi ресторана ищем раз в минуту
+                                            // (поиск сети мешает телефону, подключённому к светильнику)
+
+const char *lampNumber() {
+  if (!lampId[0]) {
+    uint64_t m = ESP.getEfuseMac();
+    uint32_t h = (uint32_t)m ^ (uint32_t)(m >> 32);
+    h ^= h >> 16; h *= 0x45d9f3b; h ^= h >> 16; h *= 0x45d9f3b; h ^= h >> 16;
+    snprintf(lampId, sizeof(lampId), "%04u", (unsigned)(1000 + h % 9000));
+  }
+  return lampId;
+}
+
+bool lampUnpaired() { return DEVICE_TOKEN[0] == 0; }
+
+// добавка к приветствию серверу: номер светильника и «только что привязан» (сервер скажет «Готово»)
+String lampHello() {
+  String s = String(",\"lamp\":\"") + lampNumber() + "\"";
+  if (prefs.getBool("justpaired", false)) {
+    s += ",\"paired\":true";
+    prefs.remove("justpaired");
+  }
+  return s;
+}
+
+// ---------- Голос: фразы из voice_ru.h (8 кГц μ-law) → 16 кГц в буфер ответа ----------
+static int16_t ulawDecode(uint8_t u) {
+  u = ~u;
+  int t = ((u & 0x0F) << 3) + 0x84;
+  t <<= (u & 0x70) >> 4;
+  return (u & 0x80) ? (0x84 - t) : (t - 0x84);
+}
+
+static void voiceAdd(const VoiceClip &c) {
+  int16_t *dst = (int16_t *)rxBuf;
+  size_t n = rxLen / 2, room = RX_BUF_BYTES / 2;
+  int16_t prev = n ? dst[n - 1] : 0;
+  for (uint32_t i = 0; i < c.len && n + 2 <= room; i++) {
+    int16_t cur = ulawDecode(c.data[i]);
+    dst[n++] = (int16_t)(((int32_t)prev + cur) / 2);     // 8 → 16 кГц: середина между отсчётами
+    dst[n++] = cur;
+    prev = cur;
+  }
+  rxLen = n * 2;
+}
+
+static void voiceGap(uint32_t ms) {
+  size_t add = (size_t)SAMPLE_RATE * ms / 1000 * 2;
+  if (rxLen + add > RX_BUF_BYTES) return;
+  memset(rxBuf + rxLen, 0, add);
+  rxLen += add;
+}
+
+// проигрывает собранное в буфере целиком (касание не прерывает: сенсор после касания ещё «дребезжит»)
+static void voicePlay() {
+  int vol = volumeNow();
+  spkOpen();
+  const int16_t *pcm = (const int16_t *)rxBuf;
+  static int16_t stereo[512];
+  size_t samples = rxLen / 2;
+  for (size_t i = 0; i < samples;) {
+    size_t c = samples - i;
+    if (c > 256) c = 256;
+    for (size_t j = 0; j < c; j++) stereo[2 * j] = stereo[2 * j + 1] = clamp16(((int32_t)pcm[i + j] * vol) / 100);
+    spkI2S.write((uint8_t *)stereo, c * 2 * sizeof(int16_t));
+    i += c;
+  }
+  memset(stereo, 0, sizeof(stereo));
+  for (int k = 0; k < 4; k++) spkI2S.write((uint8_t *)stereo, sizeof(stereo));
+  spkI2S.end();
+  spkOn = false;
+  spkOffAt = millis();
+  rxLen = 0;
+}
+
+// «Светильник 4 7 2 1. <фраза>»
+void lampSayNumber(const VoiceClip &tail) {
+  if (!rxBuf) return;
+  rxLen = 0;
+  voiceAdd(VOICE_LAMP);
+  voiceGap(150);
+  for (const char *d = lampNumber(); *d; d++) {
+    voiceAdd(*VOICE_DIGIT[*d - '0']);
+    voiceGap(120);
+  }
+  voiceGap(350);
+  voiceAdd(tail);
+  Log.printf("Светильник %s говорит, как его привязать\n", lampNumber());
+  voicePlay();
+}
+
+void lampSay(const VoiceClip &clip) {
+  if (!rxBuf) return;
+  rxLen = 0;
+  voiceAdd(clip);
+  voicePlay();
+}
+
+// Касание, когда светильник не может разговаривать с гостем. true — обработано здесь
+bool lampPress() {
+  bool noKey = lampUnpaired() || gAuthBad;
+  bool noWifi = WiFi.status() != WL_CONNECTED;
+  if (!noKey && !noWifi) return false;
+  uint32_t t = millis();
+  while (btnDown() && millis() - t < 3000) delay(10);
+  delay(300);
+  lampApStart();
+  lampSayNumber(noKey ? VOICE_UNPAIRED : VOICE_NOWIFI);
+  return true;
+}
+
+// ---------- Своя сеть Katya-НОМЕР ----------
+bool lampFromAp() {
+  return lampApOn && web.client().localIP() == WiFi.softAPIP();
+}
+
+static String htmlEsc(const String &s) {
+  String o;
+  for (size_t i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c == '<') o += "&lt;";
+    else if (c == '>') o += "&gt;";
+    else if (c == '&') o += "&amp;";
+    else if (c == '"') o += "&quot;";
+    else o += c;
+  }
+  return o;
+}
+
+static void lampPage(int code, const String &body) {
+  String h = F("<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+               "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Светильник</title>"
+               "<style>body{font:17px/1.45 system-ui,sans-serif;margin:0;padding:20px;background:#f6f5f1;color:#1d1d1b}"
+               "@media(prefers-color-scheme:dark){body{background:#151514;color:#efeee9}}"
+               "h1{font-size:22px;margin:0 0 12px}.ok{color:#1f6f5c}.bad{color:#b3261e}p{margin:0 0 12px}</style>"
+               "</head><body>");
+  h += "<h1>Светильник " + String(lampNumber()) + "</h1>" + body + "</body></html>";
+  web.send(code, "text/html; charset=utf-8", h);
+}
+
+void lampHomePage() {
+  String st = lampUnpaired() ? "Пока не привязан к столу." :
+              WiFi.status() == WL_CONNECTED ? "Привязан к столу, Wi-Fi «" + htmlEsc(WIFI_SSID) + "» на связи." :
+              "Привязан к столу, но нет связи с Wi-Fi «" + htmlEsc(WIFI_SSID) + "».";
+  lampPage(200, "<p>" + st + "</p><p>Чтобы привязать светильник к столу, откройте на этом телефоне кабинет "
+                "ресторана: «Столы» → нужный стол → «Привязать светильник», и нажмите там «Отправить светильнику».</p>");
+}
+
+static void lampPairPage() {
+  String t = web.arg("t"), s = web.arg("s"), p = web.arg("p"), n = web.arg("n");
+  t.trim();
+  if (!t.length() || t.length() >= sizeof(cfgTicket) || !s.length() || s.length() >= sizeof(cfgSsid) ||
+      p.length() >= sizeof(cfgPass)) {
+    lampPage(400, "<p class=\"bad\">Не хватает данных. Откройте кабинет и нажмите «Привязать светильник» ещё раз.</p>");
+    return;
+  }
+  strlcpy(cfgSsid, s.c_str(), sizeof(cfgSsid));
+  strlcpy(cfgPass, p.c_str(), sizeof(cfgPass));
+  strlcpy(cfgTicket, t.c_str(), sizeof(cfgTicket));
+  WIFI_SSID = cfgSsid;
+  WIFI_PASSWORD = cfgPass;
+  prefs.putBool("phone", true);
+  prefs.putString("ssid", cfgSsid);
+  prefs.putString("pass", cfgPass);
+  prefs.putString("ticket", cfgTicket);
+  Log.printf("С телефона: Wi-Fi «%s», стол %s. Подключаюсь\n", cfgSsid, n.c_str());
+  lampPage(200, "<p class=\"ok\"><b>Настройки получены" + (n.length() ? " для стола " + htmlEsc(n) : String("")) +
+                ".</b></p><p>Светильник подключается к Wi-Fi «" + htmlEsc(s) + "». Верните телефон в обычную сеть "
+                "и откройте кабинет: там появится отметка, а светильник скажет «Готово».</p>");
+  lampJoinAt = millis() + 1500;        // сначала ответ дойдёт до телефона
+  if (!lampJoinAt) lampJoinAt = 1;
+}
+
+static void lampSuccess() {
+  web.send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>");
+}
+
+void lampApStart() {
+  if (lampApOn) return;
+  String ssid = String("Katya-") + lampNumber();
+  WiFi.setAutoReconnect(false);        // Wi-Fi ресторана ищем сами и редко: поиск мешает телефону
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(ssid.c_str());
+  lampDns.start(53, "*", WiFi.softAPIP());
+  if (!lampRoutes) {
+    web.on("/pair", lampPairPage);
+    web.on("/generate_204", []() { web.send(204); });         // Android: «интернет есть»
+    web.on("/gen_204", []() { web.send(204); });
+    web.on("/hotspot-detect.html", lampSuccess);                // iPhone
+    web.on("/library/test/success.html", lampSuccess);
+    web.on("/connecttest.txt", []() { web.send(200, "text/plain", "Microsoft Connect Test"); });
+    web.on("/ncsi.txt", []() { web.send(200, "text/plain", "Microsoft NCSI"); });
+    web.onNotFound([]() {
+      if (lampFromAp()) lampHomePage();
+      else web.send(404, "text/plain", "not found");
+    });
+    lampRoutes = true;
+  }
+  if (!webOn) {
+    web.begin();
+    webOn = true;
+  }
+  lampApOn = true;
+  lampStaRetryAt = millis() + LAMP_STA_RETRY_MS;
+  Log.printf("Своя сеть %s включена: привязка к столу с телефона (http://%s/)\n", ssid.c_str(),
+             WiFi.softAPIP().toString().c_str());
+}
+
+void lampApStop() {
+  if (!lampApOn) return;
+  lampDns.stop();
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  lampApOn = false;
+  Log.println("Своя сеть светильника выключена: связь с сервером есть");
+}
+
+// ---------- Обмен билета на ключ стола ----------
+static String jsonField(const String &j, const char *name) {
+  int i = j.indexOf(String("\"") + name + "\"");
+  if (i < 0) return "";
+  i = j.indexOf(':', i);
+  if (i < 0) return "";
+  i = j.indexOf('"', i);
+  if (i < 0) return "";
+  int e = j.indexOf('"', i + 1);
+  return e < 0 ? "" : j.substring(i + 1, e);
+}
+
+static void lampClaim() {
+  Log.printf("Меняю билет привязки на ключ стола (попытка %d)\n", lampClaimTries + 1);
+  if (wsOn) ws.disconnect();           // память под защищённое соединение
+  String url = String(USE_SSL ? "https://" : "http://") + SERVER_HOST + ":" + SERVER_PORT + "/cabinet/api/lamp/claim";
+  NetworkClientSecure tls;
+  NetworkClient plain;
+  if (USE_SSL) tls.setCACertBundle(crtBundleStart, crtBundleEnd - crtBundleStart);
+  HTTPClient http;
+  int code = -1;
+  String resp;
+  if (USE_SSL ? http.begin(tls, url) : http.begin(plain, url)) {
+    http.setTimeout(15000);
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("X-Cabinet", "1");
+    code = http.POST(String("{\"ticket\":\"") + cfgTicket + "\",\"lamp\":\"" + lampNumber() + "\"}");
+    if (code > 0) resp = http.getString();
+    http.end();
+  }
+  String key = code == 200 ? jsonField(resp, "key") : "";
+  if (key.startsWith("tbl_") && key.length() < sizeof(cfgToken)) {
+    prefs.putBool("phone", true);
+    prefs.putString("token", key);
+    prefs.putBool("justpaired", true);
+    prefs.remove("ticket");
+    Log.printf("Светильник %s привязан к столу %s. Перезапускаюсь\n", lampNumber(), jsonField(resp, "table").c_str());
+    delay(300);
+    ESP.restart();
+  }
+  if (code == 400 || code == 404) {    // билет устарел или уже использован: начинать заново из кабинета
+    Log.printf("Билет привязки не принят (%d): %s\n", code, resp.c_str());
+    cfgTicket[0] = 0;
+    prefs.remove("ticket");
+    lampSay(VOICE_FAIL);
+    return;
+  }
+  Log.printf("Сервер недоступен (%d), попробую ещё раз\n", code);
+  if (++lampClaimTries >= 6) {
+    lampClaimWait = false;
+    lampSay(VOICE_FAIL);
+    return;
+  }
+  lampClaimWait = true;
+  lampClaimNext = millis() + 5000;
+}
+
+// ---------- Запуск и каждый проход loop ----------
+void lampBoot() {
+  Log.printf("Светильник %s: %s\n", lampNumber(), lampUnpaired() ? "не привязан к столу" : "привязан");
+  prefs.getString("ticket", cfgTicket, sizeof(cfgTicket));
+  if (cfgTicket[0] && WIFI_SSID[0]) {  // перезапустился посреди привязки: доделываем
+    lampClaimWait = true;
+    lampClaimSince = millis();
+  }
+}
+
+void lampLoop() {
+  if (lampApOn) lampDns.processNextRequest();
+  uint32_t now = millis();
+
+  if (lampJoinAt && (int32_t)(now - lampJoinAt) >= 0) {
+    lampJoinAt = 0;
+    lampSay(VOICE_GOT);
+    WiFi.disconnect(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    lampClaimWait = true;
+    lampClaimTries = 0;
+    lampClaimSince = lampClaimNext = millis();
+    return;
+  }
+  if (lampClaimWait && cfgTicket[0]) {
+    if (WiFi.status() == WL_CONNECTED) {
+      if ((int32_t)(now - lampClaimNext) >= 0) {
+        lampClaimWait = false;
+        lampClaim();
+      }
+    } else if (now - lampClaimSince > LAMP_JOIN_MS) {
+      lampClaimWait = false;
+      Log.printf("Не подключился к Wi-Fi «%s»: проверьте сеть и пароль в кабинете\n", WIFI_SSID);
+      lampSayNumber(VOICE_NOWIFI);
+    }
+    return;
+  }
+
+  // ключ не принят: переподключаемся редко (сервер не засоряем); снова на связи 20 с — значит, ключ в порядке
+  static uint32_t wsSince = 0;
+  static bool slow = false;
+  if (wsOn && ws.isConnected()) {
+    if (!wsSince) wsSince = now | 1;
+    if (gAuthBad && now - wsSince > 20000) gAuthBad = false;
+  } else wsSince = 0;
+  if (wsOn && gAuthBad != slow) {
+    slow = gAuthBad;
+    ws.setReconnectInterval(slow ? 60000 : 3000);
+    if (slow) Log.println("Сервер не принял ключ стола: светильник отвязали? Включаю свою сеть для новой привязки");
+  }
+
+  // связь с сервером: нет её долго (или ключ не принят) — включаем свою сеть, чтобы перенастроить с телефона
+  bool online = WiFi.status() == WL_CONNECTED && !lampUnpaired() && !gAuthBad && ws.isConnected();
+  if (online) {
+    lampOfflineSince = 0;
+    if (!lampOnlineSince) lampOnlineSince = now | 1;
+    if (lampApOn && now - lampOnlineSince > 60000) lampApStop();
+    return;
+  }
+  lampOnlineSince = 0;
+  if (!lampOfflineSince) lampOfflineSince = now | 1;
+  if (!lampApOn && (lampUnpaired() || gAuthBad || now - lampOfflineSince > LAMP_AP_AFTER_MS)) lampApStart();
+  if (lampApOn && WIFI_SSID[0] && WiFi.status() != WL_CONNECTED && (int32_t)(now - lampStaRetryAt) >= 0) {
+    lampStaRetryAt = now + LAMP_STA_RETRY_MS;
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+}
