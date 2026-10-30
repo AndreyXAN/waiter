@@ -1203,8 +1203,10 @@ def iiko_menu_for(rid):
 
 
 def iiko_send_order(rid, number, items, comment, waiter="", waiter_id=None):
-    """Создать заказ стола в iiko. items: [{"id", "qty", "comment"}] из меню iiko. Возвращает (удалось, текст).
-    Отправляет только официант, связанный с работающим сотрудником этого ресторана в iiko."""
+    """Добавить блюда в открытый заказ стола в iiko. items: [{"id", "qty", "comment"}] из меню iiko.
+    Возвращает (удалось, текст). Стол открывает сам официант (на кассе или в iikoWaiter), поэтому на кассе
+    заказ числится за ним; отправляет только официант, связанный с работающим сотрудником iiko, и только
+    в свой заказ. Новый заказ не создаём: его касса записала бы на «Пользователя iikoTransport»."""
     if not IIKO:
         return False, "iiko не подключена."
     org = cabinet.iiko_org(rid)
@@ -1212,7 +1214,7 @@ def iiko_send_order(rid, number, items, comment, waiter="", waiter_id=None):
     if not org or not table_id:
         return False, f"Стол {number} не связан со столом iiko (перенесите столы из iiko в кабинете)."
     staff_id = cabinet.waiter_iiko_id(waiter_id) if waiter_id else ""
-    if not staff_id or not hasattr(IIKO, "employees"):
+    if not staff_id or not hasattr(IIKO, "add_to_table_order"):
         return False, ("Заказ в iiko отправляет только официант из iiko: войдите под своим ПИН. "
                        "Официантов переносят из iiko в кабинете.")
     try:
@@ -1229,10 +1231,19 @@ def iiko_send_order(rid, number, items, comment, waiter="", waiter_id=None):
             lines.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": float(it.get("qty") or 0),
                           "comment": str(it.get("comment") or "")[:255], "menu_id": d.get("menu_id"),
                           "price_category_id": d.get("price_category_id")})
-        # кто из официантов отправил: пока в комментарии к заказу (поле «официант» облачный API, похоже, не принимает)
-        comment = "; ".join(x for x in ("Официант: " + waiter if waiter else "", comment) if x)
-        res = IIKO.create_table_order(org, table_id, lines, comment)
-        log(f"iiko: заказ на стол {number} ({res['hall']} {res['table']}) отправлен, {len(lines)} поз.")
+        if comment and lines:       # у добавления блюд нет комментария к заказу: пишем его к первому блюду
+            lines[0]["comment"] = "; ".join(x for x in (lines[0]["comment"], comment) if x)[:255]
+        opened = IIKO.table_orders(org, [table_id])
+        mine = sorted((o for o in opened if o["waiter_id"] == staff_id), key=lambda o: o["created"])
+        if not opened:
+            return False, (f"Стол {number} ещё не открыт. Откройте его на кассе или в iikoWaiter, "
+                           "потом отправьте блюда отсюда: заказ будет записан на вас.")
+        if not mine:
+            who = ", ".join(sorted({o["waiter"] or "?" for o in opened}))
+            return False, f"Стол {number} открыт другим официантом ({who}). Добавить блюда может только он."
+        res = IIKO.add_to_table_order(org, table_id, mine[-1]["id"], lines)
+        log(f"iiko: {waiter or 'официант'} добавил {len(lines)} поз. в заказ №{res['number']} "
+            f"стола {number} ({res['hall']} {res['table']})")
         state, err = "InProgress", ""
         deadline = time.time() + IIKO_ORDER_WAIT_S
         while res["correlation_id"] and state == "InProgress" and time.time() < deadline:
@@ -1243,11 +1254,11 @@ def iiko_send_order(rid, number, items, comment, waiter="", waiter_id=None):
     except (iiko.IikoError, ValueError, TypeError) as err:
         return False, str(err) or "Не удалось отправить заказ в iiko."
     if state == "Success":
-        return True, f"Заказ на стол {number} принят кассой iiko."
+        return True, f"Блюда добавлены в заказ стола {number}, касса iiko приняла."
     if state == "Error":
-        log(f"iiko: касса не приняла заказ на стол {number}: {err}")
-        return False, "Касса iiko не приняла заказ" + (f": {err}" if err else ".")
-    return True, f"Заказ на стол {number} отправлен в iiko; касса ещё не ответила, проверьте на кассе."
+        log(f"iiko: касса не приняла блюда для стола {number}: {err}")
+        return False, "Касса iiko не приняла блюда" + (f": {err}" if err else ".")
+    return True, f"Блюда для стола {number} отправлены в iiko; касса ещё не ответила, проверьте на кассе."
 
 
 # --------------------------------------------------------------------------

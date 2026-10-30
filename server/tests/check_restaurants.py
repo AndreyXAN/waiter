@@ -253,6 +253,7 @@ class FakeIiko(BaseHTTPRequestHandler):
     """Подставная iiko (iikoCloud API) для проверки заказа из приложения официанта."""
     dishes = []          # [(id, название)] — блюда внешнего меню
     calls = []           # [(адрес, тело)]
+    test_orders = []     # открытые заказы стола «Тест 1» (стол открыл официант на кассе)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
@@ -269,6 +270,7 @@ class FakeIiko(BaseHTTPRequestHandler):
                 {"itemId": i, "name": n, "itemSizes": [{"prices": [{"price": 100}]}]} for i, n in FakeIiko.dishes]}]},
             "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [{"productId": "stop-1", "balance": 0}]}]}]},
             "/api/1/order/create": {"correlationId": "c-1", "orderInfo": {"id": "o-1"}},
+            "/api/1/order/add_items": {"correlationId": "c-2"},
             "/api/1/commands/status": {"state": "Success"},
             "/api/employees/v1/positions/list": {"items": [{"id": "r-w", "name": "Официант"}]},
             "/api/employees/v1/employee/list": {"items": [
@@ -277,8 +279,10 @@ class FakeIiko(BaseHTTPRequestHandler):
                 {"id": "o-open", "order": {"tableIds": ["t-it5"], "status": "New", "sum": 500, "guestsInfo": {"count": 2},
                                            "whenCreated": "2026-10-30 12:12:00.000", "items": [
                     {"product": {"id": "x", "name": "Три шоколада"}, "amount": 1, "status": "CookingStarted"}]}},
-                {"id": "o-closed", "order": {"tableIds": ["t-it5"], "status": "Closed", "items": []}}]},
+                {"id": "o-closed", "order": {"tableIds": ["t-it5"], "status": "Closed", "items": []}}] + FakeIiko.test_orders},
         }.get(self.path)
+        if self.path == "/api/1/order/by_table":
+            res = {"orders": [o for o in res["orders"] if o["order"]["tableIds"][0] in body.get("tableIds", [])]}
         data = json.dumps(res if res is not None else {"errorDescription": "нет такого адреса"}).encode()
         self.send_response(200 if res is not None else 404)
         self.send_header("Content-Type", "application/json")
@@ -291,7 +295,8 @@ class FakeIiko(BaseHTTPRequestHandler):
 
 
 def orders_sent():
-    return [b for p, b in FakeIiko.calls if p == "/api/1/order/create"]
+    """Что ушло в iiko на запись: новые заказы и добавленные блюда."""
+    return [b for p, b in FakeIiko.calls if p in ("/api/1/order/create", "/api/1/order/add_items")]
 
 
 async def run_iiko(port, keys, db):
@@ -362,6 +367,16 @@ async def run_iiko(port, keys, db):
     check(r and not r["ok"] and not orders_sent(), "официант, не связанный с сотрудником iiko, заказ не отправит: "
           + (r or {}).get("message", ""))
     st.import_iiko_waiters(1, [{"id": "e-1", "name": "Офик 1"}])          # кабинет: «Перенести официантов из iiko»
+    await w.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": carb[0] if carb else "x", "qty": 1}]})
+    r = await w.wait("iiko_order_result", 20)
+    check(r and not r["ok"] and "не открыт" in r["message"] and not orders_sent(),
+          "стол не открыт официантом на кассе: новый заказ от iikoTransport не создаётся")
+    FakeIiko.test_orders[:] = [{"id": "o-t1", "order": {"tableIds": ["t-test1"], "status": "New", "number": 50,
+                                                        "waiter": {"id": "e-2", "name": "Другой"}, "items": []}}]
+    await w.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": carb[0] if carb else "x", "qty": 1}]})
+    r = await w.wait("iiko_order_result", 20)
+    check(r and not r["ok"] and "Другой" in r["message"] and not orders_sent(), "в заказ другого официанта блюда не идут")
+    FakeIiko.test_orders[0]["order"]["waiter"] = {"id": "e-1", "name": "Офик 1"}     # стол открыл сам Офик 1
     await w.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "nope", "qty": 1}]})
     r = await w.wait("iiko_order_result", 20)
     check(r and not r["ok"] and not orders_sent(), "блюдо не из меню iiko не отправляется")
@@ -370,13 +385,11 @@ async def run_iiko(port, keys, db):
                             {"id": carb[0] if carb else "x", "qty": 0.3}]})
     r = await w.wait("iiko_order_result", 20)
     sent = orders_sent()
-    check(r and r["ok"] and len(sent) == 1, "заказ ушёл в iiko: " + (r or {}).get("message", ""))
-    check(sent and sent[0]["order"].get("comment", "").startswith("Официант: Офик 1"), "имя официанта в комментарии заказа")
-    check(sent and sent[0]["order"]["tableIds"] == ["t-test1"] and sent[0]["order"]["items"][0]["amount"] == 2
-          and sent[0]["order"]["items"][0]["comment"] == "без пармезана" and sent[0]["order"]["items"][1]["amount"] == 0.3,
-          "в iiko стол «Тест 1», 2 порции с комментарием и 0,3 весового")
-    check(sent and sent[0]["order"].get("menuId") == "1" and sent[0].get("createOrderSettings") == {"checkStopList": True},
-          "в заказе id внешнего меню, касса проверяет стоп-лист")
+    check(r and r["ok"] and len(sent) == 1, "блюда ушли в iiko: " + (r or {}).get("message", ""))
+    check(sent and sent[0].get("orderId") == "o-t1" and sent[0]["items"][0]["amount"] == 2
+          and sent[0]["items"][0]["comment"] == "без пармезана" and sent[0]["items"][1]["amount"] == 0.3,
+          "блюда добавлены в заказ стола «Тест 1», открытый этим официантом: 2 порции с комментарием и 0,3 весового")
+    check(not [p for p, _ in FakeIiko.calls if p == "/api/1/order/create"], "новых заказов в iiko не создано")
     check(await w.wait("request_done") is not None, "заявка Кати закрыта после отправки в iiko")
 
     await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})

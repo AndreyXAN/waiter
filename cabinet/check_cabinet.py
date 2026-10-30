@@ -275,6 +275,12 @@ class FakeIiko:
                 {"productId": self.BORSCH, "balance": 0}, {"productId": "p-ingredient", "balance": 0}]}]}]},
             "/api/1/order/create": {"correlationId": "corr-1", "orderInfo": {"id": "ord-1", "creationStatus": "InProgress"}},
             "/api/1/commands/status": {"state": "Success"},
+            "/api/1/order/add_items": {"correlationId": "corr-2"},
+            "/api/1/order/by_table": {"orders": [
+                {"id": "o-30", "order": {"tableIds": ["t30"], "status": "New", "number": 7,
+                                         "waiter": {"id": "e-maria", "name": "Мария"}, "items": []}},
+                {"id": "o-bill", "order": {"tableIds": ["t30"], "status": "Bill", "number": 8, "items": []}},
+                {"id": "o-5", "order": {"tableIds": ["t5"], "status": "New", "number": 9, "items": []}}]},
             "/api/employees/v1/positions/list": {"items": [{"id": "r-w", "name": "Официант"},
                                                            {"id": "r-cook", "name": "Повар"}], "totalCount": 2},
             "/api/employees/v1/employee/list": {"items": self.staff, "totalCount": len(self.staff)},
@@ -343,6 +349,30 @@ def check_iiko_order():
     o = fake.bodies["/api/1/order/create"]["order"]
     check("menuId" not in o and "priceCategoryId" not in o, "блюда из разных меню: id меню не передаётся")
     check(on.command_status(FakeIiko.ORG, res["correlation_id"]) == ("Success", ""), "статус заказа читается")
+
+    # блюда в открытый заказ официанта (стол открыт на кассе, заказ за официантом)
+    check([(o["id"], o["waiter_id"]) for o in on.table_orders(FakeIiko.ORG, ["t30"])][:1] == [("o-30", "e-maria")],
+          "у открытого заказа виден id официанта")
+    res = on.add_to_table_order(FakeIiko.ORG, "t30", "o-30", items)
+    check(res["number"] == 7 and res["correlation_id"] == "corr-2" and fake.bodies["/api/1/order/add_items"] == {
+        "organizationId": FakeIiko.ORG, "orderId": "o-30",
+        "items": [{"type": "Product", "productId": FakeIiko.BORSCH, "amount": 2, "comment": "без сметаны"}]},
+          "блюда добавлены в открытый заказ (только заказ и блюда, без цен)")
+    for table, order, why in (("t5", "o-5", "стол не в разрешённом зале"), ("t30", "o-bill", "по заказу пречек"),
+                              ("t30", "o-нет", "заказа нет"), ("t30", "o-5", "заказ другого стола")):
+        n = fake.paths.count("/api/1/order/add_items")
+        try:
+            on.add_to_table_order(FakeIiko.ORG, table, order, items)
+            ok = False
+        except iiko.IikoError:
+            ok = True
+        check(ok and fake.paths.count("/api/1/order/add_items") == n, "блюда не добавляются: " + why)
+    try:
+        on.post("/api/1/order/add_items", {})
+        refused = False
+    except iiko.WriteRefused:
+        refused = True
+    check(refused, "post() не отправляет добавление блюд")
     on.create_table_order(FakeIiko.ORG, "t30", [{"product_id": FakeIiko.BORSCH, "amount": 0.3}])
     check(fake.bodies["/api/1/order/create"]["order"]["items"][0]["amount"] == 0.3, "дробное количество (весовое блюдо)")
     check("/api/1/order/by_table" in iiko.READ_ONLY_PATHS and on.table_orders(FakeIiko.ORG, []) == [],
