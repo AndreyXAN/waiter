@@ -34,6 +34,8 @@ READ_ONLY_PATHS = frozenset({
     "/api/1/terminal_groups",                       # кассы
     "/api/1/reserve/available_restaurant_sections",  # залы и столы
     "/api/1/nomenclature",                          # меню (номенклатура)
+    "/api/2/menu",                                  # список внешних меню (например, QR-меню)
+    "/api/2/menu/by_id",                            # одно внешнее меню
     "/api/1/stop_lists",                            # стоп-лист
 })
 
@@ -144,8 +146,48 @@ class Client:
             out.append({"id": s["id"], "name": (s.get("name") or "").strip(), "tables": tables})
         return out
 
+    def menu(self, org_id):
+        """Меню ресторана: (откуда, [{"id", "name", "group", "price", ...}]). Сначала номенклатура; если она пуста
+        (блюда не выгружены в облако), то внешние меню из iikoWeb (у «Династии» — «QR МЕНЮ»)."""
+        dishes = self.dishes(org_id)
+        if dishes:
+            return "номенклатура iiko", dishes
+        names, out, seen = [], [], set()
+        lst = self.post("/api/2/menu", {})
+        pcs = [p["id"] for p in lst.get("priceCategories", []) if p.get("id")]
+        for em in lst.get("externalMenus", []):
+            body = {"externalMenuId": em["id"], "organizationIds": [org_id]}
+            if pcs:
+                body["priceCategoryId"] = pcs[0]
+            names.append(em.get("name") or em["id"])
+            for d in self.external_items(self.post("/api/2/menu/by_id", body), org_id):
+                if d["id"] not in seen:
+                    seen.add(d["id"])
+                    out.append(d)
+        return ("внешнее меню " + ", ".join("«%s»" % n for n in names)) if names else "", out
+
+    @staticmethod
+    def external_items(menu, org_id):
+        """Блюда внешнего меню: [{"id", "name", "group", "price", "weight", "description"}] (скрытые пропускаем)."""
+        out = []
+        for cat in menu.get("itemCategories", []):
+            if cat.get("isHidden"):
+                continue
+            for it in cat.get("items", []):
+                if it.get("isHidden"):
+                    continue
+                sizes = [z for z in it.get("itemSizes") or [] if not z.get("isHidden")]
+                size = next((z for z in sizes if z.get("isDefault")), sizes[0] if sizes else {})
+                prices = size.get("prices") or []
+                price = next((p.get("price") for p in prices if p.get("organizationId") == org_id),
+                             prices[0].get("price") if prices else None)
+                out.append({"id": it.get("itemId") or "", "name": (it.get("name") or "").strip(),
+                            "group": (cat.get("name") or "").strip(), "price": price,
+                            "weight": size.get("portionWeightGrams"), "description": (it.get("description") or "").strip()})
+        return out
+
     def dishes(self, org_id):
-        """Блюда и товары меню: [{"id", "name", "group", "price"}] (без модификаторов и удалённых)."""
+        """Блюда и товары номенклатуры: [{"id", "name", "group", "price"}] (без модификаторов и удалённых)."""
         res = self.post("/api/1/nomenclature", {"organizationId": org_id})
         groups = {g["id"]: (g.get("name") or "") for g in res.get("groups", [])}
         out = []
