@@ -152,6 +152,12 @@ def new_pin():
             return p
 
 
+def natural_key(s):
+    """Для сортировки: числа внутри строки сравниваются как числа (2 < 10)."""
+    import re
+    return [(0, int(x), "") if x.isdigit() else (1, 0, x.lower()) for x in re.split(r"(\d+)", s) if x]
+
+
 def norm_code(code):
     """«abcd efgh», «ABCD-EFGH» → «ABCD-EFGH»: так код и хранится."""
     c = "".join(ch for ch in code.upper() if ch.isalnum())
@@ -342,7 +348,7 @@ class Store:
     def tables(self, rid):
         rows = self.q("SELECT id, number, zone, seats, device_key_hint, device_key_hash IS NOT NULL AS has_key "
                       "FROM tables WHERE restaurant_id = ?", rid)
-        rows.sort(key=lambda t: (len(t["number"]), t["number"]))     # 2 раньше 10
+        rows.sort(key=lambda t: natural_key(t["number"]))     # «Италия 2» раньше «Италия 10»
         return rows
 
     def table(self, rid, tid):
@@ -366,11 +372,17 @@ class Store:
     def import_iiko_tables(self, rid, iiko_tables):
         """Столы из iiko ([{"id", "number", "zone", "seats"}]) в кабинет: недостающие номера добавляет,
         у существующих запоминает id стола в iiko (и зал, если он не заполнен). Ничего не удаляет."""
-        have = {t["number"]: t for t in self.q("SELECT id, number, zone FROM tables WHERE restaurant_id = ?", rid)}
+        rows = self.q("SELECT id, number, zone, iiko_id FROM tables WHERE restaurant_id = ?", rid)
+        have = {t["number"]: t for t in rows}
+        by_iiko = {t["iiko_id"]: t for t in rows if t["iiko_id"]}
         added = linked = 0
         with self.tx():
             for t in iiko_tables:
-                cur = have.get(t["number"])
+                cur = by_iiko.get(t["id"]) or have.get(t["number"])
+                if cur is not None and cur["number"] != t["number"] and t["number"] not in have:
+                    # стол уже связан с iiko, но там его зал переименовали: имя берём из iiko
+                    self.run("UPDATE tables SET number = ? WHERE id = ?", t["number"], cur["id"])
+                    have[t["number"]] = cur
                 if cur is None:
                     tid = self.add_table(rid, t["number"], t["zone"], t["seats"])
                     self.run("UPDATE tables SET iiko_id = ? WHERE id = ?", t["id"], tid)

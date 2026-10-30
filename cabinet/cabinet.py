@@ -45,6 +45,7 @@ PREFIX = "/cabinet"
 COOKIE = "cab_session"
 MAX_JSON = 64 * 1024
 MAX_MENU = 10 * 1024 * 1024
+TABLE_NAME_MAX = 40          # «номер» стола: «12» или, для столов из iiko, «Винный зал 15»
 VOICES = ["alena", "marina", "dasha", "lera", "julia", "jane", "omazh", "filipp", "ermil", "zahar"]
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 LOGIN_FAILS = {}            # ip или почта -> [время неудачных попыток]
@@ -113,6 +114,18 @@ def iiko_client():
     if IIKO is None:
         IIKO = (iiko and iiko.from_env()) or False
     return IIKO or None
+
+
+def iiko_hall(name):
+    """Название зала из iiko без кавычек: «"Италия"» → «Италия»."""
+    return " ".join((name or "").replace('"', " ").replace("«", " ").replace("»", " ").split())
+
+
+def iiko_table_label(hall, number):
+    """Стол в кабинете называется так же, как в iiko: зал и номер в зале («Италия 5»). Номера в iiko свои
+    в каждом зале, поэтому без зала стол не однозначен."""
+    hall = iiko_hall(hall)
+    return ("%s %s" % (hall, number)).strip()[:TABLE_NAME_MAX]
 
 
 def norm_name(name):
@@ -416,7 +429,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(HTTPStatus.OK, store.tables(rid))
             if method == "POST":
                 body = self.json_body()
-                number = text_field(body, "number", 10, required=True)
+                number = text_field(body, "number", TABLE_NAME_MAX, required=True)
                 need(not store.one("SELECT 1 FROM tables WHERE restaurant_id = ? AND number = ?", rid, number),
                      "Стол %s уже есть." % number)
                 need(len(store.tables(rid)) < 500, "Слишком много столов.")
@@ -430,7 +443,7 @@ class Handler(BaseHTTPRequestHandler):
             need(store.table(rid, tid), "Нет такого стола.", HTTPStatus.NOT_FOUND)
             if len(parts) == 1 and method == "PUT":
                 body = self.json_body()
-                number = text_field(body, "number", 10, required=True)
+                number = text_field(body, "number", TABLE_NAME_MAX, required=True)
                 other = store.one("SELECT id FROM tables WHERE restaurant_id = ? AND number = ?", rid, number)
                 need(not other or other["id"] == tid, "Стол %s уже есть." % number)
                 store.update_table(rid, tid, number, text_field(body, "zone", 50), int_field(body, "seats", 0, 100))
@@ -545,32 +558,26 @@ class Handler(BaseHTTPRequestHandler):
         need(r["iiko_org_id"], "Ресторан ещё не связан с iiko.")
         org_id = r["iiko_org_id"]
         if parts == ["tables"] and method == "GET":
-            have = {t["number"] for t in store.tables(rid)}
+            cab = store.tables(rid)
+            have = {t["number"] for t in cab}
             sections = self.iiko_call(client.sections, org_id)
-            count = {}
+            labels = set()
             for s in sections:
                 for t in s["tables"]:
-                    t["in_cabinet"] = t["number"] in have
-                    count[t["number"]] = count.get(t["number"], 0) + 1
-            # в iiko номера столов свои в каждом зале; пока в кабинете номер один на ресторан, такие столы
-            # автоматически не переносим (как называть «стол 5 в Италии» — решает ресторан)
-            repeats = sorted((n for n, k in count.items() if k > 1), key=lambda n: (len(n), n))
-            return self.send(HTTPStatus.OK, {"sections": sections, "repeated_numbers": repeats})
+                    t["label"] = iiko_table_label(s["name"], t["number"])
+                    t["in_cabinet"] = t["label"] in have
+                    labels.add(t["label"])
+            extra = [t["number"] for t in cab if t["number"] not in labels]
+            return self.send(HTTPStatus.OK, {"sections": sections, "only_cabinet": extra})
         if parts == ["tables", "import"] and method == "POST":
-            seen, rows, skipped = set(), [], []
-            numbers = [t["number"] for s in self.iiko_call(client.sections, org_id) for t in s["tables"]]
-            need(len(numbers) == len(set(numbers)), "В iiko номера столов повторяются в разных залах. "
-                                                     "Сначала решим, как называть такие столы в кабинете.")
+            rows, skipped = [], []
             for s in self.iiko_call(client.sections, org_id):
                 for t in s["tables"]:
-                    if not t["number"] or len(t["number"]) > 10:
+                    if not t["number"]:
                         skipped.append("%s: стол без номера" % s["name"])
-                    elif t["number"] in seen:
-                        skipped.append("%s: стол %s (такой номер уже есть в другом зале)" % (s["name"], t["number"]))
-                    else:
-                        seen.add(t["number"])
-                        rows.append({"id": t["id"], "number": t["number"], "zone": s["name"][:50],
-                                     "seats": min(t["seats"], 100)})
+                        continue
+                    rows.append({"id": t["id"], "number": iiko_table_label(s["name"], t["number"]),
+                                 "zone": iiko_hall(s["name"])[:50], "seats": min(t["seats"], 100)})
             need(len(store.tables(rid)) + len(rows) <= 500, "Слишком много столов.")
             added, linked = store.import_iiko_tables(rid, rows)
             log("iiko: столы ресторана", rid, "добавлено", added, "связано", linked)
