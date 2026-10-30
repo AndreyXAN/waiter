@@ -871,6 +871,11 @@ class Cabinet:
         rows = self.q("SELECT iiko_org_id FROM restaurants WHERE id = ?", rid)
         return (rows[0]["iiko_org_id"] or "") if rows else ""
 
+    def waiter_iiko_id(self, wid):
+        """id сотрудника iiko, с которым связан работающий официант ("" — не из iiko или выключен)."""
+        rows = self.q("SELECT iiko_id FROM waiters WHERE id = ? AND active = 1", wid)
+        return (rows[0]["iiko_id"] or "") if rows else ""
+
     def iiko_tables(self, rid):
         """{номер стола в кабинете: id стола в iiko} — столы, перенесённые из iiko."""
         return {r["number"]: r["iiko_id"] for r in self.q("SELECT number, iiko_id FROM tables WHERE restaurant_id = ? "
@@ -1121,6 +1126,7 @@ IIKO_STOP_S = 60           # стоп-лист — раз в минуту
 IIKO_TABLES_S = 300        # залы и столы — раз в 5 минут
 IIKO_ORDER_WAIT_S = 15     # сколько ждать ответа кассы о созданном заказе
 IIKO_ORDERS_S = 10         # открытые заказы столов — не чаще раза в 10 секунд
+IIKO_STAFF_S = 600         # сотрудники iiko (кто может отправлять заказы) — раз в 10 минут
 _iiko_cache = {}           # (что, организация) -> (время, данные)
 _iiko_busy = set()         # (ресторан, стол): заказ уже отправляется
 
@@ -1196,15 +1202,23 @@ def iiko_menu_for(rid):
                        for d in dishes]}
 
 
-def iiko_send_order(rid, number, items, comment, waiter=""):
-    """Создать заказ стола в iiko. items: [{"id", "qty", "comment"}] из меню iiko. Возвращает (удалось, текст)."""
+def iiko_send_order(rid, number, items, comment, waiter="", waiter_id=None):
+    """Создать заказ стола в iiko. items: [{"id", "qty", "comment"}] из меню iiko. Возвращает (удалось, текст).
+    Отправляет только официант, связанный с работающим сотрудником этого ресторана в iiko."""
     if not IIKO:
         return False, "iiko не подключена."
     org = cabinet.iiko_org(rid)
     table_id = cabinet.iiko_tables(rid).get(number)
     if not org or not table_id:
         return False, f"Стол {number} не связан со столом iiko (перенесите столы из iiko в кабинете)."
+    staff_id = cabinet.waiter_iiko_id(waiter_id) if waiter_id else ""
+    if not staff_id or not hasattr(IIKO, "employees"):
+        return False, ("Заказ в iiko отправляет только официант из iiko: войдите под своим ПИН. "
+                       "Официантов переносят из iiko в кабинете.")
     try:
+        staff = iiko_cached("staff", org, IIKO_STAFF_S, IIKO.employees)
+        if staff_id not in {e["id"] for e in staff}:
+            return False, "В iiko вы не числитесь среди работающих сотрудников этого ресторана."
         _source, dishes = iiko_cached("menu", org, IIKO_MENU_S, IIKO.menu)
         by_id = {d["id"]: d for d in dishes}
         lines = []
@@ -1213,7 +1227,8 @@ def iiko_send_order(rid, number, items, comment, waiter=""):
             if not d:
                 return False, "В заказе блюдо, которого нет в меню iiko. Обновите меню и соберите заказ заново."
             lines.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": float(it.get("qty") or 0),
-                          "comment": str(it.get("comment") or "")[:255]})
+                          "comment": str(it.get("comment") or "")[:255], "menu_id": d.get("menu_id"),
+                          "price_category_id": d.get("price_category_id")})
         # кто из официантов отправил: пока в комментарии к заказу (поле «официант» облачный API, похоже, не принимает)
         comment = "; ".join(x for x in ("Официант: " + waiter if waiter else "", comment) if x)
         res = IIKO.create_table_order(org, table_id, lines, comment)
@@ -2583,7 +2598,7 @@ async def handle(ws, path=None):
                     try:
                         ok, text = await asyncio.to_thread(iiko_send_order, rest, number,
                                                            [i for i in items if isinstance(i, dict)],
-                                                           str(msg.get("comment") or "")[:500], who)
+                                                           str(msg.get("comment") or "")[:500], who, waiter_id)
                     finally:
                         _iiko_busy.discard(busy_key)
                 log(f"iiko: {who or 'официант'}, стол {number}: {text}")

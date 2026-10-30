@@ -181,6 +181,8 @@ class Store:
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(waiters)")}
         if "pin_hash" not in cols:      # база создана до PIN-кодов часов
             self.db.execute("ALTER TABLE waiters ADD COLUMN pin_hash TEXT")
+        if "iiko_id" not in cols:       # база создана до переноса официантов из iiko
+            self.db.execute("ALTER TABLE waiters ADD COLUMN iiko_id TEXT NOT NULL DEFAULT ''")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(restaurants)")}
         if "iiko_org_id" not in cols:   # база создана до связи с iiko
             self.db.execute("ALTER TABLE restaurants ADD COLUMN iiko_org_id TEXT NOT NULL DEFAULT ''")
@@ -414,7 +416,7 @@ class Store:
     # ---------------------------------------------------------------- официанты
 
     def waiters(self, rid):
-        rows = self.q("SELECT id, name, phone, code_hint, active, pin_hash IS NOT NULL AS has_pin "
+        rows = self.q("SELECT id, name, phone, code_hint, active, pin_hash IS NOT NULL AS has_pin, iiko_id "
                       "FROM waiters WHERE restaurant_id = ? ORDER BY name", rid)
         links = self.q("SELECT wt.waiter_id, wt.table_id FROM waiter_tables wt JOIN waiters w ON w.id = wt.waiter_id "
                        "WHERE w.restaurant_id = ?", rid)
@@ -439,6 +441,34 @@ class Store:
                            "VALUES (?, ?, ?, ?, ?, ?)", rid, name, phone, sha(code), code[-2:], now())
             self._set_waiter_tables(rid, wid, table_ids)
         return wid, code
+
+    def import_iiko_waiters(self, rid, people, gone=()):
+        """Официанты из iiko ([{"id", "name"}]) в кабинет. Связанного (по id iiko, иначе по имени) переименовывает
+        как в iiko; недостающего добавляет с новым кодом первого входа. Тех, кого в iiko больше нет среди работающих
+        (gone: id iiko), выключает. Ничего не удаляет. Возвращает (новые [{"name", "code"}], связано, выключено)."""
+        rows = self.q("SELECT id, name, iiko_id FROM waiters WHERE restaurant_id = ?", rid)
+        by_iiko = {w["iiko_id"]: w for w in rows if w["iiko_id"]}
+        by_name = {}
+        for w in rows:
+            if not w["iiko_id"]:
+                by_name.setdefault(w["name"].strip().lower(), w)
+        added, linked, off = [], 0, 0
+        with self.tx():
+            for p in people:
+                cur = by_iiko.get(p["id"]) or by_name.pop(p["name"].strip().lower(), None)
+                if cur is None:
+                    code = new_waiter_code()
+                    self.run("INSERT INTO waiters (restaurant_id, name, code_hash, code_hint, created, iiko_id) "
+                             "VALUES (?, ?, ?, ?, ?, ?)", rid, p["name"], sha(code), code[-2:], now(), p["id"])
+                    added.append({"name": p["name"], "code": code})
+                else:
+                    self.run("UPDATE waiters SET iiko_id = ?, name = ? WHERE id = ?", p["id"], p["name"], cur["id"])
+                    linked += 1
+            for iid in gone:
+                w = by_iiko.get(iid)
+                if w:
+                    off += self.db.execute("UPDATE waiters SET active = 0 WHERE id = ? AND active = 1", (w["id"],)).rowcount
+        return added, linked, off
 
     def update_waiter(self, rid, wid, name, phone, active, table_ids):
         with self.tx():

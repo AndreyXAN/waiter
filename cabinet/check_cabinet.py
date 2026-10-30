@@ -236,6 +236,14 @@ class FakeIiko:
         self.fail = None
         self.hall2 = '"Веранда"'         # в настоящей iiko названия залов в кавычках, номера в залах повторяются
         self.empty_nomenclature = False  # блюда только во внешнем меню (как у «Династии»)
+        self.staff = [
+            {"id": "e-maria", "name": "Мария", "mainRoleId": "r-w", "isFired": False, "mainOrganizationId": self.ORG},
+            {"id": "e-ivan", "firstName": "Иван", "lastName": "Иванов", "mainRoleId": "r-w", "isFired": False,
+             "organizationIds": [self.ORG]},
+            {"id": "e-anna", "name": "Анна", "mainRoleId": "r-cook", "isFired": False},
+            {"id": "e-fired", "name": "Уволенный", "mainRoleId": "r-w", "isFired": True, "mainOrganizationId": self.ORG},
+            {"id": "e-other", "name": "Из другого ресторана", "mainRoleId": "r-w", "mainOrganizationId": "org-2"},
+            {"id": "e-sys", "name": "iikoTransport", "isSystem": True, "mainOrganizationId": self.ORG}]
 
     def __call__(self, req, timeout=None):
         import io
@@ -267,6 +275,9 @@ class FakeIiko:
                 {"productId": self.BORSCH, "balance": 0}, {"productId": "p-ingredient", "balance": 0}]}]}]},
             "/api/1/order/create": {"correlationId": "corr-1", "orderInfo": {"id": "ord-1", "creationStatus": "InProgress"}},
             "/api/1/commands/status": {"state": "Success"},
+            "/api/employees/v1/positions/list": {"items": [{"id": "r-w", "name": "Официант"},
+                                                           {"id": "r-cook", "name": "Повар"}], "totalCount": 2},
+            "/api/employees/v1/employee/list": {"items": self.staff, "totalCount": len(self.staff)},
             "/api/2/menu": {"externalMenus": [{"id": "55409", "name": "QR МЕНЮ"}], "priceCategories": [{"id": "pc1"}]},
             "/api/2/menu/by_id": {"itemCategories": [
                 {"name": "Супы", "items": [
@@ -278,6 +289,8 @@ class FakeIiko:
         }[path]
         if path == "/api/1/nomenclature" and self.empty_nomenclature:
             res = {"groups": [], "products": [], "productCategories": [{"id": "c1"}]}
+        if path == "/api/employees/v1/employee/list":
+            assert json.loads(req.data)["filters"] == [{"field": "isFired", "value": "false"}], "сотрудники без фильтра"
         if path == "/api/2/menu/by_id":
             assert json.loads(req.data) == {"externalMenuId": "55409", "organizationIds": [self.ORG],
                                             "priceCategoryId": "pc1"}, "неверный запрос внешнего меню"
@@ -319,8 +332,16 @@ def check_iiko_order():
     check(body == {"organizationId": FakeIiko.ORG, "terminalGroupId": "tg-1", "order": {
         "tableIds": ["t30"], "comment": "тест", "items": [
             {"type": "Product", "productId": FakeIiko.BORSCH, "amount": 2, "comment": "без сметаны"},
-            {"type": "Product", "productId": "p-pelm", "amount": 1, "productSizeId": "sz"}]}},
-          "в iiko уходит только стол, блюда, количество и комментарии (без цен)")
+            {"type": "Product", "productId": "p-pelm", "amount": 1, "productSizeId": "sz"}]},
+        "createOrderSettings": {"checkStopList": True}},
+          "в iiko уходит только стол, блюда, количество и комментарии (без цен); касса проверяет стоп-лист")
+    qr = {"menu_id": "55409", "price_category_id": "pc1"}
+    on.create_table_order(FakeIiko.ORG, "t30", [dict(items[0], **qr), dict(product_id="p-pelm", amount=1, **qr)])
+    o = fake.bodies["/api/1/order/create"]["order"]
+    check(o.get("menuId") == "55409" and o.get("priceCategoryId") == "pc1", "блюда из меню «QR МЕНЮ»: id меню уходит в заказ")
+    on.create_table_order(FakeIiko.ORG, "t30", [dict(items[0], **qr), dict(product_id="p-pelm", amount=1)])
+    o = fake.bodies["/api/1/order/create"]["order"]
+    check("menuId" not in o and "priceCategoryId" not in o, "блюда из разных меню: id меню не передаётся")
     check(on.command_status(FakeIiko.ORG, res["correlation_id"]) == ("Success", ""), "статус заказа читается")
     on.create_table_order(FakeIiko.ORG, "t30", [{"product_id": FakeIiko.BORSCH, "amount": 0.3}])
     check(fake.bodies["/api/1/order/create"]["order"]["items"][0]["amount"] == 0.3, "дробное количество (весовое блюдо)")
@@ -338,7 +359,8 @@ def check_iiko_order():
     lines, missing = iiko.match_items([{"name": "Борщ с говядиной", "qty": 2, "notes": ["без сметаны"]},
                                        {"name": "Уха", "qty": 1}],
                                       [{"id": FakeIiko.BORSCH, "name": "Борщ  с Говядиной", "size_id": None}])
-    check(lines == [{"product_id": FakeIiko.BORSCH, "size_id": None, "amount": 2, "comment": "без сметаны"}]
+    check(lines == [{"product_id": FakeIiko.BORSCH, "size_id": None, "amount": 2, "comment": "без сметаны",
+                     "menu_id": None, "price_category_id": None}]
           and missing == ["Уха"], "блюда Кати находятся в меню iiko по названию")
 
 
@@ -413,6 +435,38 @@ def check_iiko(andrey, owner, rid):
     check(st == 200 and res.get("source") == "внешнее меню «QR МЕНЮ»" and res["iiko_count"] == 1 and res["matched"] == 1
           and res["price_diff"] == [], "пустая номенклатура: меню берётся из внешнего меню, скрытое пропускается")
     check(res.get("stop") == [{"name": "Борщ с говядиной", "balance": 0}], "стоп-лист по внешнему меню")
+    _src, ext = cabinet.IIKO.menu(fake.ORG)
+    check(ext[0].get("menu_id") == "55409" and ext[0].get("price_category_id") == "pc1",
+          "у блюд внешнего меню запомнены id меню и категория цен (для заказа)")
+
+    print("iiko: официанты")
+    store = cabinet.store
+    st, res = owner.call("GET", "r/%d/iiko/waiters" % rid)
+    ppl = {p["id"]: p for p in res.get("people", [])}
+    check(st == 200 and sorted(ppl) == ["e-anna", "e-ivan", "e-maria"],
+          "сотрудники ресторана из iiko: без уволенных, системных и чужих ресторанов")
+    check(ppl["e-ivan"]["name"] == "Иван Иванов" and ppl["e-ivan"]["role"] == "Официант" and ppl["e-ivan"]["waiter"]
+          and not ppl["e-anna"]["waiter"], "видны имя и должность, официанты отмечены")
+    check(ppl["e-maria"]["in_cabinet"] and not ppl["e-ivan"]["in_cabinet"], "видно, кто уже есть в кабинете")
+    before = len(store.waiters(rid))
+    st, res = owner.call("POST", "r/%d/iiko/waiters/import" % rid, {"ids": ["e-maria", "e-ivan", "e-чужой"]})
+    check(st == 200 and res["linked"] == 1 and [a["name"] for a in res["added"]] == ["Иван Иванов"]
+          and len(res["added"][0]["code"]) == 9, "официант добавлен с кодом первого входа, Мария связана по имени")
+    ws = {w["name"]: w for w in store.waiters(rid)}
+    check(len(ws) == before + 1 and ws["Мария"]["iiko_id"] == "e-maria" and ws["Иван Иванов"]["iiko_id"] == "e-ivan"
+          and not ws["Иван Иванов"]["has_pin"], "в кабинете запомнен сотрудник iiko; ПИН официант задаст сам")
+    found = store.waiter_by_code(res["added"][0]["code"])
+    check(found and found["name"] == "Иван Иванов", "новый официант входит по коду")
+    fake.staff[0]["name"] = "Мария Петрова"
+    fake.staff.pop(1)
+    st, res = owner.call("GET", "r/%d/iiko/waiters" % rid)
+    check(res.get("gone") == ["Иван Иванов"], "видно, кого в iiko больше нет среди работающих")
+    st, res = owner.call("POST", "r/%d/iiko/waiters/import" % rid, {"ids": ["e-maria"]})
+    ws = {w["name"]: w for w in store.waiters(rid)}
+    check(st == 200 and not res["added"] and res["off"] == 1 and "Мария Петрова" in ws and "Мария" not in ws
+          and not ws["Иван Иванов"]["active"], "повторный перенос: имя как в iiko, ушедший выключен, никто не удалён")
+    st, _ = owner.call("POST", "r/%d/iiko/waiters/import" % rid, {"ids": "e-maria"})
+    check(st == 400, "неверный запрос переноса отклоняется")
 
     check(fake.paths.count("/api/v2/access_token") == 1, "токен iiko берётся один раз и переиспользуется")
     check(all(p in iiko.READ_ONLY_PATHS for p in fake.paths), "в iiko ушли только запросы на чтение")

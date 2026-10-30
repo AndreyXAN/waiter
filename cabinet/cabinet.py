@@ -530,7 +530,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def api_iiko(self, method, user, rid, parts):
-        """Связь с кассой iiko. Из iiko только читаем; меняется лишь база кабинета (связь, столы)."""
+        """Связь с кассой iiko. Из iiko только читаем; меняется лишь база кабинета (связь, столы, официанты)."""
         client = iiko_client()
         r = store.restaurant(rid)
         if not parts and method == "GET":
@@ -584,6 +584,31 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, {"added": added, "linked": linked, "skipped": skipped})
         if parts == ["menu"] and method == "GET":
             return self.send(HTTPStatus.OK, self.iiko_menu_compare(client, rid, org_id))
+        if parts == ["waiters"] and method == "GET":
+            people = self.iiko_call(client.employees, org_id)
+            cab = store.waiters(rid)
+            linked = {w["iiko_id"] for w in cab if w["iiko_id"]}
+            names = {w["name"].strip().lower() for w in cab}
+            for p in people:
+                p["in_cabinet"] = p["id"] in linked or p["name"].strip().lower() in names
+                p["waiter"] = "официант" in p["role"].lower()     # отметить по умолчанию
+            ids = {p["id"] for p in people}
+            gone = [w["name"] for w in cab if w["iiko_id"] and w["iiko_id"] not in ids and w["active"]]
+            return self.send(HTTPStatus.OK, {"people": people, "gone": gone})
+        if parts == ["waiters", "import"] and method == "POST":
+            body = self.json_body()
+            want = body.get("ids")
+            need(isinstance(want, list) and all(isinstance(x, str) for x in want), "Не выбраны сотрудники.")
+            people = self.iiko_call(client.employees, org_id)
+            ids = {p["id"] for p in people}
+            pick = [{"id": p["id"], "name": p["name"][:60]} for p in people if p["id"] in set(want)]
+            have = {w["iiko_id"] for w in store.waiters(rid)}
+            need(len(store.waiters(rid)) + sum(p["id"] not in have for p in pick) <= 300, "Слишком много официантов.")
+            # пустой ответ iiko — скорее сбой, чем все уволены: тогда никого не выключаем
+            gone = [w["iiko_id"] for w in store.waiters(rid) if w["iiko_id"] and w["iiko_id"] not in ids] if ids else []
+            added, linked, off = store.import_iiko_waiters(rid, pick, gone)
+            log("iiko: официанты ресторана", rid, "добавлено", len(added), "связано", linked, "выключено", off)
+            return self.send(HTTPStatus.OK, {"added": added, "linked": linked, "off": off})
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def iiko_call(self, fn, *args):
