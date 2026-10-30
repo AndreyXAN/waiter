@@ -1212,6 +1212,152 @@ def iiko_table_waiter(rid, number):
     return {"name": (w and w["name"]) or last["waiter"] or "?", "waiter_id": w["id"] if w else None}
 
 
+def iiko_table_sum(rid, number):
+    """Сумма открытого заказа стола в iiko (только чтение) или None (стол не открыт / не связан / iiko молчит)."""
+    org = cabinet.iiko_org(rid) if IIKO else ""
+    table_id = cabinet.iiko_tables(rid).get(number) if org else None
+    if not table_id:
+        return None
+    try:
+        orders = IIKO.table_orders(org, [table_id])
+    except iiko.IikoError as err:
+        log(f"iiko: не прочитана сумма стола {number}: {err}")
+        return None
+    return sum(float(o["sum"] or 0) for o in orders) if orders else None
+
+
+def rubles(x):
+    n = int(round(x))
+    w = "рублей" if 11 <= n % 100 <= 14 else {1: "рубль", 2: "рубля", 3: "рубля", 4: "рубля"}.get(n % 10, "рублей")
+    return f"{n:,}".replace(",", " ") + " " + w
+
+
+SUM_RE = re.compile(r"(сколько|какая|какую).{0,25}(счет|сумм|набрал|наел|должн)|сколько (у нас|мы|с нас) \w*"
+                    r"(вышло|выходит|наели|набрали)|сумм\w* (счет|заказ)")
+
+
+def iiko_table_items(rid, number):
+    """Открытые заказы стола в iiko (только чтение): (блюда [(название, количество)], сумма) или None."""
+    org = cabinet.iiko_org(rid) if IIKO else ""
+    table_id = cabinet.iiko_tables(rid).get(number) if org else None
+    if not table_id:
+        return None
+    try:
+        orders = IIKO.table_orders(org, [table_id])
+    except iiko.IikoError as err:
+        log(f"iiko: не прочитан заказ стола {number}: {err}")
+        return None
+    if not orders:
+        return None
+    items = {}
+    for o in orders:
+        for it in o["items"]:
+            items[it["name"]] = items.get(it["name"], 0) + (it["amount"] or 0)
+    return list(items.items()), sum(float(o["sum"] or 0) for o in orders)
+
+
+async def table_items_text(table):
+    """«В вашем заказе: …. По заказу сейчас … рублей» — по заказу стола в iiko; None, если узнать нельзя."""
+    try:
+        got = await asyncio.wait_for(asyncio.to_thread(iiko_table_items, key_rid(table), key_number(table)), 4)
+    except asyncio.TimeoutError:
+        return None
+    if not got or not got[0]:
+        return None
+    items, total = got
+
+    def one(name, n):
+        n = round(n, 3)
+        return name if n == 1 else f"{name}, {int(n) if n == int(n) else str(n).replace('.', ',')}"
+    t = "В вашем заказе: " + "; ".join(one(nm, n) for nm, n in items) + "."
+    return t + (f" По заказу сейчас {rubles(total)}." if total else "")
+
+
+FEMALE_A_EXCEPT = {"никита", "илья", "кузьма", "савва", "лука", "фома", "данила", "гаврила", "миша", "саша", "женя",
+                   "паша", "дима", "вова", "коля", "петя", "ваня", "леша", "алеша", "сережа", "слава", "валера"}
+
+
+def first_name_of(full, first=""):
+    """Имя официанта без фамилии: поле «имя» из iiko, иначе из «Фамилия Имя» (хвосты вида «_10000408» убираем)."""
+    name = re.sub(r"[_\d].*$", "", (first or "").strip()) or ""
+    if not name:
+        parts = re.sub(r"_.*$", "", full or "").split()
+        parts = [p for p in parts if re.fullmatch(r"[А-ЯЁа-яё-]+", p)]
+        name = parts[1] if len(parts) >= 2 else (parts[0] if parts else "")
+    return name[:1].upper() + name[1:].lower() if re.fullmatch(r"[А-ЯЁа-яё-]{2,}", name) else ""
+
+
+def name_forms(name):
+    """Имя в винительном и дательном падеже и пол: «Аня» -> ("Аню", "Ане", True). None — склонять не берёмся."""
+    low = name.lower()
+    if low.endswith("ия"):
+        return name[:-1] + "ю", name[:-1] + "и", low not in FEMALE_A_EXCEPT
+    if low.endswith(("а", "я")):
+        acc = name[:-1] + ("у" if low.endswith("а") else "ю")
+        dat = name[:-1] + "е"
+        return acc, dat, low not in FEMALE_A_EXCEPT
+    if low in ("любовь", "нинель", "адель", "юдифь", "эсфирь", "руфь"):
+        return None
+    if low.endswith(("й", "ь")):
+        return name[:-1] + "я", name[:-1] + "ю", False
+    if low[-1] in "бвгджзклмнпрстфхцчшщ":
+        return name + "а", name + "у", False
+    return None
+
+
+def iiko_table_waiter_name(rid, number):
+    """Имя официанта, который ведёт стол в iiko (без фамилии), или ""."""
+    org = cabinet.iiko_org(rid) if IIKO else ""
+    table_id = cabinet.iiko_tables(rid).get(number) if org else None
+    if not table_id:
+        return ""
+    try:
+        orders = [o for o in IIKO.table_orders(org, [table_id]) if o["waiter_id"]]
+        if not orders:
+            return ""
+        last = max(orders, key=lambda o: o["created"])
+        staff = {e["id"]: e for e in iiko_cached("staff", org, IIKO_STAFF_S, IIKO.employees)} \
+            if hasattr(IIKO, "employees") else {}
+    except iiko.IikoError as err:
+        log(f"iiko: не прочитан официант стола {number}: {err}")
+        return ""
+    e = staff.get(last["waiter_id"]) or {}
+    return first_name_of(e.get("name") or last["waiter"], e.get("first_name", ""))
+
+
+async def name_the_waiter(table, text):
+    """«Позову официанта» -> «Позову вашего официанта Аню», если стол открыт в iiko и имя склоняется."""
+    if "официант" not in text:
+        return text
+    try:
+        name = await asyncio.wait_for(asyncio.to_thread(iiko_table_waiter_name, key_rid(table), key_number(table)), 4)
+    except asyncio.TimeoutError:
+        return text
+    forms = name_forms(name) if name else None
+    if not forms:
+        return text
+    acc, dat, female = forms
+    new = re.sub(r"\bофицианта\b", f"вашего официанта {acc}", text, count=1)
+    if new == text:
+        new = re.sub(r"\bофицианту\b", f"вашему официанту {dat}", text, count=1)
+    if female and new != text:
+        new = re.sub(r"\bОн (скоро|сейчас|подойд)", lambda m: "Она " + m.group(1), new)
+        new = new.replace(" он скоро", " она скоро").replace(" он подойд", " она подойд")
+    return new
+
+
+async def table_sum_text(table):
+    """«По заказу сейчас 2 350 рублей» — сумма открытого заказа стола в iiko; None, если узнать нельзя."""
+    try:
+        total = await asyncio.wait_for(asyncio.to_thread(iiko_table_sum, key_rid(table), key_number(table)), 4)
+    except asyncio.TimeoutError:
+        return None
+    if not total:
+        return None
+    return (f"По вашему заказу сейчас {rubles(total)}. Итог в счёте может немного отличаться, "
+            "если на кассе добавят скидку или обслуживание.")
+
+
 def iiko_table_state(rid, number):
     """Стол в iiko сейчас: "open" (есть открытый заказ), "free" или None (стол не связан с iiko / iiko не ответила)."""
     org = cabinet.iiko_org(rid) if IIKO else ""
@@ -1250,6 +1396,7 @@ async def guests_arrived(table):
     if state != "free":
         return False
     sessions.reset(table)
+    _iiko_was_open.discard(str(table))
     for r in [r for r in open_requests if str(r["table"]) == str(table)]:
         open_requests.remove(r)
         await broadcast_waiters({"type": "request_done", "id": r["id"]}, key_rid(table))
@@ -1258,20 +1405,58 @@ async def guests_arrived(table):
     return True
 
 
+_iiko_was_open = set()     # столы (ключи), которые сервер видел открытыми в iiko
+
+
 async def guests_watch():
-    """Раз в IIKO_WATCH_S: висит «гости сели», а официант уже открыл стол в iiko — вызов снимается у всех."""
+    """Раз в IIKO_WATCH_S смотрит в iiko (только чтение) столы ресторанов, где есть платы или «гости сели»:
+    официант открыл стол — «гости сели» снимается у всех; заказ стола закрыт — стол ждёт новых гостей:
+    память Кати о прошлых гостях и их заявки стираются."""
     while True:
         await asyncio.sleep(IIKO_WATCH_S)
-        waiting = [r for r in open_requests if r["kind"] == "guests"]
-        for r in waiting:
-            rid, number = key_rid(r["table"]), key_number(r["table"])
-            if await asyncio.to_thread(iiko_table_state, rid, number) != "open":
-                continue
-            who = await asyncio.to_thread(iiko_table_waiter, rid, number)
-            if r in open_requests:
-                open_requests.remove(r)
-            log(f"Стол {number}: официант {(who or {}).get('name') or '?'} открыл заказ в iiko, вызов «гости сели» снят")
-            await broadcast_waiters({"type": "request_done", "id": r["id"], "by": (who or {}).get("name") or ""}, rid)
+        if not IIKO:
+            continue
+        rids = {key_rid(k) for k in devices} | {key_rid(r["table"]) for r in open_requests if r["kind"] == "guests"}
+        for rid in rids:
+            try:
+                await iiko_watch_restaurant(rid)
+            except Exception as err:      # наблюдение не должно падать из-за одного ресторана
+                log(f"iiko: наблюдение за столами ресторана {rid}: {err}")
+
+
+def iiko_open_tables(rid):
+    """{номер стола в кабинете: официант} — столы ресторана, открытые сейчас в iiko; None — узнать нельзя."""
+    org = cabinet.iiko_org(rid)
+    tables = cabinet.iiko_tables(rid) if org else {}
+    if not tables:
+        return None
+    labels = {tid: n for n, tid in tables.items()}
+    try:
+        orders = IIKO.table_orders(org, sorted(labels))
+    except iiko.IikoError as err:
+        log(f"iiko: не прочитаны столы ресторана {rid}: {err}")
+        return None
+    return {labels[o["table_id"]]: o["waiter"] for o in orders if o["table_id"] in labels}
+
+
+async def iiko_watch_restaurant(rid):
+    opened = await asyncio.to_thread(iiko_open_tables, rid)
+    if opened is None:
+        return
+    for number, waiter in opened.items():
+        key = table_key(rid, number)
+        _iiko_was_open.add(key)
+        for r in [r for r in open_requests if r["kind"] == "guests" and str(r["table"]) == key]:
+            open_requests.remove(r)
+            log(f"Стол {number}: официант {waiter or '?'} открыл заказ в iiko, вызов «гости сели» снят")
+            await broadcast_waiters({"type": "request_done", "id": r["id"], "by": waiter or ""}, rid)
+    for key in [k for k in _iiko_was_open if key_rid(k) == rid and key_number(k) not in opened]:
+        _iiko_was_open.discard(key)
+        sessions.reset(key)
+        for r in [r for r in open_requests if str(r["table"]) == key and r["kind"] != "guests"]:
+            open_requests.remove(r)
+            await broadcast_waiters({"type": "request_done", "id": r["id"]}, rid)
+        log(f"Стол {key_number(key)}: заказ в iiko закрыт, стол ждёт новых гостей (память стола очищена)")
 
 
 def iiko_menu_for(rid):
@@ -2117,6 +2302,14 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     if chat_key not in CHAT_MODELS or (not dry and _chat_off_until[0] > time.time()):
         chat_key = ""
     before = None
+    if reply is None and not dry and IIKO:
+        # счёт по заказу стола в iiko (только чтение): «сколько у нас выходит?» или «да» на предложение назвать сумму
+        offered = state.pop("bill_sum_offer", None)
+        if (offered and is_yes_only(heard)) or SUM_RE.search(" ".join(words(heard))):
+            text = await table_sum_text(table)
+            if text:
+                reply = type("R", (), {})()
+                reply.intent, reply.text, reply.actions, reply.ask_review = "bill_sum", text, [], False
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
     if reply is None:
@@ -2125,7 +2318,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 
     usage = None
     chat_info = None
-    if chat_key and reply.intent != "repeat":
+    if chat_key and reply.intent not in ("repeat", "bill_sum"):
         step = free_step if chat_key.startswith("free") else chat_step
         done = await step(heard, reply, state, before, sess, chat_key)
         if done and done[0] is None:
@@ -2174,6 +2367,17 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if nice:
             reply.text = nice
             via = (via + "+" if via else "") + "llm_rephrase"
+
+    if not dry and IIKO and reply.intent == "orders":
+        # «что мы уже заказали?» — всё, что в заказе стола в iiko (и от официанта, и от Кати)
+        text = await table_items_text(table)
+        if text:
+            reply.text = text
+    elif not dry and IIKO and reply.intent == "bill" and await table_sum_text(table):
+        reply.text += " Хотите, скажу сумму вашего заказа?"
+        state["bill_sum_offer"] = 1
+    if not dry and IIKO and any(a["type"] in ("call_waiter", "bill", "order", "service") for a in reply.actions):
+        reply.text = await name_the_waiter(table, reply.text)     # «позову вашего официанта Аню»
 
     logic_ms = int((time.time() - t) * 1000)
     sessions.add(table, heard, reply)

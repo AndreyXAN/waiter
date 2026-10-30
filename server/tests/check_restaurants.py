@@ -418,6 +418,34 @@ async def run_iiko(port, keys, db):
     await asyncio.sleep(0.5)
     check(not [m for m in w.got if m.get("type") == "request"], "стол открыт: касание светильника официанта не зовёт")
 
+    # гость спрашивает, что уже заказано и на какую сумму (из заказа стола в iiko, только чтение)
+    FakeIiko.test_orders[0]["order"].update(sum=1850, items=[
+        {"product": {"name": "Портобелло"}, "amount": 1, "status": "Served"},
+        {"product": {"name": "Карбонара"}, "amount": 2, "status": "CookingStarted"}])
+    await d.send({"type": "text", "text": "Сколько у нас выходит по счёту?"})
+    a = await d.wait("reply")
+    check(a and a["intent"] == "bill_sum" and "1 850 рублей" in a["text"], "сумма заказа стола: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "Что мы уже заказали?"})
+    a = await d.wait("reply")
+    check(a and "Портобелло" in a["text"] and "Карбонара, 2" in a["text"] and "1 850" in a["text"],
+          "что заказано за столом (и официантом, и Катей): %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "Позовите официанта"})
+    a = await d.wait("reply")
+    check(a and "вашего официанта Офика" in a["text"], "Катя называет официанта стола по имени: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "Принесите счёт"})
+    await d.wait("reply")
+    await d.send({"type": "text", "text": "Позовите официанта со счётом"})
+    a = await d.wait("reply")
+    check(a and "скажу сумму" in a["text"], "просят счёт: Катя предлагает назвать сумму: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "Да"})
+    a = await d.wait("reply")
+    check(a and a["intent"] == "bill_sum" and "1 850" in a["text"], "«да» — Катя называет сумму")
+    # заказ закрыт на кассе: стол ждёт новых гостей, его заявки сняты
+    bill = await w.wait("request", pred=lambda m: m.get("kind") == "bill")
+    FakeIiko.test_orders[:] = []
+    gone = await w.wait("request_done", 10, pred=lambda m: bill and m.get("id") == bill["id"])
+    check(bill and gone, "заказ стола закрыт в iiko: заявки стола сняты, стол ждёт новых гостей")
+
     await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})
     e = await d.wait("error", pred=lambda m: m.get("where") == "auth")
     check(e and e.get("where") == "auth" and len(orders_sent()) == 1, "плата стола не может отправить заказ в iiko")
