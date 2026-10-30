@@ -288,7 +288,7 @@ async function tables(pane) {
 }
 function tableDialog(t) {
   dialog(t ? "Стол " + t.number : "Новый стол", `
-    <div class="row"><label>Номер<input name="number" required maxlength="10" value="${esc(t ? t.number : "")}"></label>
+    <div class="row"><label>Номер<input name="number" required maxlength="40" value="${esc(t ? t.number : "")}"></label>
     <label>Мест<input name="seats" type="number" min="0" max="100" value="${t ? t.seats : ""}"></label></div>
     <label>Зона (зал, веранда…)<input name="zone" maxlength="50" value="${esc(t ? t.zone : "")}"></label>
     ${t ? `<div class="card"><b>Плата на столе</b>
@@ -449,11 +449,11 @@ async function iiko(pane) {
       const r = await api("GET", R() + "/iiko/tables");
       const missing = r.sections.reduce((n, s) => n + s.tables.filter(t => !t.in_cabinet).length, 0);
       box.innerHTML = (r.sections.length ? r.sections.map(s => `<div style="margin-bottom:10px"><b>${esc(s.name)}</b> · ${s.tables.length} столов
-          <div class="chips" style="margin-top:6px">${s.tables.map(t => `<span class="chip ${t.in_cabinet ? "on" : ""}" title="${esc(t.name)}">${esc(t.number)}</span>`).join("")}</div></div>`).join("")
+          <div class="chips" style="margin-top:6px">${s.tables.map(t => `<span class="chip ${t.in_cabinet ? "on" : ""}" title="${esc(t.label)}">${esc(t.number)}</span>`).join("")}</div></div>`).join("")
           : `<p class="muted">В iiko нет залов со столами.</p>`)
-        + `<p class="muted">Зелёные — такие номера уже есть в кабинете.</p>`
-        + (r.repeated_numbers.length ? `<p class="warn">Номера ${r.repeated_numbers.map(esc).join(", ")} есть в нескольких залах. В кабинете номер стола один на весь ресторан, поэтому автоматически такие столы не добавляются.</p>`
-          : missing ? `<button class="primary" id="impT">Добавить в кабинет недостающие столы (${missing})</button>` : `<p class="good">✓ Все столы iiko есть в кабинете.</p>`);
+        + `<p class="muted">Зелёные — эти столы уже есть в кабинете. В кабинете стол называется как в iiko: зал и номер, например «Италия 5».</p>`
+        + (missing ? `<button class="primary" id="impT">Добавить в кабинет недостающие столы (${missing})</button>` : `<p class="good">✓ Все столы iiko есть в кабинете.</p>`)
+        + (r.only_cabinet.length ? `<p class="warn">В кабинете есть столы, которых нет в iiko: ${r.only_cabinet.map(esc).join(", ")}. Если они не нужны, удалите их на вкладке «Столы».</p>` : "");
       const b = document.getElementById("impT");
       if (b) b.onclick = async () => {
         try { const x = await api("POST", R() + "/iiko/tables/import");

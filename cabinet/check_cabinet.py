@@ -232,7 +232,7 @@ class FakeIiko:
     def __init__(self):
         self.paths = []
         self.fail = None
-        self.dup_tables = True          # стол 5 и в основном зале, и на веранде (как в настоящей iiko)
+        self.hall2 = '"Веранда"'         # в настоящей iiko названия залов в кавычках, номера в залах повторяются
         self.empty_nomenclature = False  # блюда только во внешнем меню (как у «Династии»)
 
     def __call__(self, req, timeout=None):
@@ -253,8 +253,7 @@ class FakeIiko:
                 {"id": "s1", "name": "Основной зал", "tables": [
                     {"id": "t1", "number": 1, "seatingCapacity": 4}, {"id": "t5", "number": 5},
                     {"id": "t20", "number": 20, "seatingCapacity": 6}, {"id": "tx", "number": 21, "isDeleted": True}]},
-                {"id": "s2", "name": "Веранда", "tables": [{"id": "t30", "number": 30},
-                                                            {"id": "t5b", "number": 5 if self.dup_tables else 31}]}]},
+                {"id": "s2", "name": self.hall2, "tables": [{"id": "t30", "number": 30}, {"id": "t5b", "number": 5}]}]},
             "/api/1/nomenclature": {"groups": [{"id": "g1", "name": "Супы"}], "products": [
                 {"id": self.BORSCH, "name": "Борщ  с говядиной", "type": "Dish", "parentGroup": "g1",
                  "sizePrices": [{"price": {"currentPrice": 420, "isIncludedInMenu": True}}]},
@@ -316,24 +315,27 @@ def check_iiko(andrey, owner, rid):
     check(st == 200, "ресторан связан с iiko")
 
     st, res = owner.call("GET", "r/%d/iiko/tables" % rid)
-    nums = {s["name"]: [(t["number"], t["in_cabinet"]) for t in s["tables"]] for s in res.get("sections", [])}
-    check(st == 200 and nums == {"Основной зал": [("1", True), ("5", True), ("20", False)],
-                                 "Веранда": [("30", False), ("5", True)]},
-          "залы и столы iiko, удалённые не показываются, видно, какие уже есть в кабинете")
-    check(res.get("repeated_numbers") == ["5"], "видно, какие номера повторяются в разных залах")
+    nums = {s["name"]: [(t["label"], t["in_cabinet"]) for t in s["tables"]] for s in res.get("sections", [])}
+    check(st == 200 and nums == {"Основной зал": [("Основной зал 1", False), ("Основной зал 5", False), ("Основной зал 20", False)],
+                                 '"Веранда"': [("Веранда 30", False), ("Веранда 5", False)]},
+          "столы iiko называются «зал номер», кавычки из названия зала убраны, удалённые не показываются")
+    check(len(res.get("only_cabinet", [])) == 13, "видно столы кабинета, которых нет в iiko")
     st, res = owner.call("POST", "r/%d/iiko/tables/import" % rid)
-    check(st == 400 and cabinet.store.one("SELECT 1 FROM tables WHERE restaurant_id = ? AND number = '20'", rid) is None,
-          "при повторах номеров в залах столы автоматически не переносятся")
-    fake.dup_tables = False
+    check(st == 200 and res["added"] == 5 and res["linked"] == 0 and not res["skipped"],
+          "столы с одинаковыми номерами в разных залах добавлены как разные столы")
+    t20 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = 'Основной зал 20'", rid)
+    v5 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = 'Веранда 5'", rid)
+    check(t20 and t20["zone"] == "Основной зал" and t20["seats"] == 6 and t20["iiko_id"] == "t20"
+          and v5 and v5["zone"] == "Веранда" and v5["iiko_id"] == "t5b", "у столов запомнены зал и стол iiko")
     st, res = owner.call("POST", "r/%d/iiko/tables/import" % rid)
-    check(st == 200 and res["added"] == 3 and res["linked"] == 2 and not res["skipped"],
-          "без повторов недостающие столы добавлены")
-    t20 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = '20'", rid)
-    t1 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = '1'", rid)
-    check(t20 and t20["zone"] == "Основной зал" and t20["seats"] == 6 and t20["iiko_id"] == "t20" and t1["iiko_id"] == "t1",
-          "у столов запомнены зал и стол iiko")
+    check(res["added"] == 0 and res["linked"] == 5, "повторный импорт столы не дублирует")
+    fake.hall2 = "Летняя веранда"
     st, res = owner.call("POST", "r/%d/iiko/tables/import" % rid)
-    check(res["added"] == 0, "повторный импорт столы не дублирует")
+    v5b = cabinet.store.one("SELECT * FROM tables WHERE id = ?", v5["id"])
+    check(res["added"] == 0 and v5b["number"] == "Летняя веранда 5", "зал переименовали в iiko — стол переименован, а не задвоен")
+    st, ts = owner.call("GET", "r/%d/tables" % rid)
+    names = [t["number"] for t in ts]
+    check(names.index("Основной зал 5") < names.index("Основной зал 20"), "столы по порядку: 5 раньше 20")
 
     st, res = owner.call("GET", "r/%d/iiko/menu" % rid)
     check(st == 200 and res["iiko_count"] == 2 and res["katya_count"] == 15 and res["matched"] == 1,
