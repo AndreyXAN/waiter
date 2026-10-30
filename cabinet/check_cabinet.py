@@ -232,6 +232,8 @@ class FakeIiko:
     def __init__(self):
         self.paths = []
         self.fail = None
+        self.dup_tables = True          # стол 5 и в основном зале, и на веранде (как в настоящей iiko)
+        self.empty_nomenclature = False  # блюда только во внешнем меню (как у «Династии»)
 
     def __call__(self, req, timeout=None):
         import io
@@ -251,15 +253,30 @@ class FakeIiko:
                 {"id": "s1", "name": "Основной зал", "tables": [
                     {"id": "t1", "number": 1, "seatingCapacity": 4}, {"id": "t5", "number": 5},
                     {"id": "t20", "number": 20, "seatingCapacity": 6}, {"id": "tx", "number": 21, "isDeleted": True}]},
-                {"id": "s2", "name": "Веранда", "tables": [{"id": "t30", "number": 30}, {"id": "t5b", "number": 5}]}]},
+                {"id": "s2", "name": "Веранда", "tables": [{"id": "t30", "number": 30},
+                                                            {"id": "t5b", "number": 5 if self.dup_tables else 31}]}]},
             "/api/1/nomenclature": {"groups": [{"id": "g1", "name": "Супы"}], "products": [
                 {"id": self.BORSCH, "name": "Борщ  с говядиной", "type": "Dish", "parentGroup": "g1",
                  "sizePrices": [{"price": {"currentPrice": 420, "isIncludedInMenu": True}}]},
                 {"id": "p-pelm", "name": "Пельмени", "type": "Dish", "sizePrices": [{"price": {"currentPrice": 500}}]},
                 {"id": "p-mod", "name": "Сметана", "type": "Modifier"},
                 {"id": "p-old", "name": "Старое блюдо", "type": "Dish", "isDeleted": True}]},
-            "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [{"productId": self.BORSCH, "balance": 0}]}]}]},
+            "/api/1/stop_lists": {"terminalGroupStopLists": [{"items": [{"items": [
+                {"productId": self.BORSCH, "balance": 0}, {"productId": "p-ingredient", "balance": 0}]}]}]},
+            "/api/2/menu": {"externalMenus": [{"id": "55409", "name": "QR МЕНЮ"}], "priceCategories": [{"id": "pc1"}]},
+            "/api/2/menu/by_id": {"itemCategories": [
+                {"name": "Супы", "items": [
+                    {"itemId": self.BORSCH, "name": "Борщ с говядиной", "description": "Свекла, говядина",
+                     "itemSizes": [{"isDefault": True, "portionWeightGrams": 300.0,
+                                    "prices": [{"organizationId": self.ORG, "price": 390.0}]}]},
+                    {"itemId": "p-hidden", "name": "Скрытое", "isHidden": True}]},
+                {"name": "Скрытый раздел", "isHidden": True, "items": [{"itemId": "p-x", "name": "Икс"}]}]},
         }[path]
+        if path == "/api/1/nomenclature" and self.empty_nomenclature:
+            res = {"groups": [], "products": [], "productCategories": [{"id": "c1"}]}
+        if path == "/api/2/menu/by_id":
+            assert json.loads(req.data) == {"externalMenuId": "55409", "organizationIds": [self.ORG],
+                                            "priceCategoryId": "pc1"}, "неверный запрос внешнего меню"
         return io.BytesIO(json.dumps(res).encode())
 
 
@@ -303,9 +320,14 @@ def check_iiko(andrey, owner, rid):
     check(st == 200 and nums == {"Основной зал": [("1", True), ("5", True), ("20", False)],
                                  "Веранда": [("30", False), ("5", True)]},
           "залы и столы iiko, удалённые не показываются, видно, какие уже есть в кабинете")
+    check(res.get("repeated_numbers") == ["5"], "видно, какие номера повторяются в разных залах")
     st, res = owner.call("POST", "r/%d/iiko/tables/import" % rid)
-    check(st == 200 and res["added"] == 2 and res["linked"] == 2 and len(res["skipped"]) == 1,
-          "добавлены недостающие столы, повтор номера в другом зале пропущен")
+    check(st == 400 and cabinet.store.one("SELECT 1 FROM tables WHERE restaurant_id = ? AND number = '20'", rid) is None,
+          "при повторах номеров в залах столы автоматически не переносятся")
+    fake.dup_tables = False
+    st, res = owner.call("POST", "r/%d/iiko/tables/import" % rid)
+    check(st == 200 and res["added"] == 3 and res["linked"] == 2 and not res["skipped"],
+          "без повторов недостающие столы добавлены")
     t20 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = '20'", rid)
     t1 = cabinet.store.one("SELECT * FROM tables WHERE restaurant_id = ? AND number = '1'", rid)
     check(t20 and t20["zone"] == "Основной зал" and t20["seats"] == 6 and t20["iiko_id"] == "t20" and t1["iiko_id"] == "t1",
@@ -319,7 +341,13 @@ def check_iiko(andrey, owner, rid):
     check(res.get("price_diff") == [{"name": "Борщ с говядиной", "iiko": 420, "katya": 390}], "видна разница в цене")
     check([d["name"] for d in res.get("only_iiko", [])] == ["Пельмени"] and len(res.get("only_katya", [])) == 14,
           "видно, чего нет у Кати и чего нет в iiko")
-    check(res.get("stop") == [{"name": "Борщ  с говядиной", "balance": 0}], "виден стоп-лист iiko")
+    check(res.get("stop") == [{"name": "Борщ  с говядиной", "balance": 0}] and res.get("stop_other") == 1,
+          "виден стоп-лист iiko; позиции не из меню только считаются")
+    fake.empty_nomenclature = True
+    st, res = owner.call("GET", "r/%d/iiko/menu" % rid)
+    check(st == 200 and res.get("source") == "внешнее меню «QR МЕНЮ»" and res["iiko_count"] == 1 and res["matched"] == 1
+          and res["price_diff"] == [], "пустая номенклатура: меню берётся из внешнего меню, скрытое пропускается")
+    check(res.get("stop") == [{"name": "Борщ с говядиной", "balance": 0}], "стоп-лист по внешнему меню")
 
     check(fake.paths.count("/api/v2/access_token") == 1, "токен iiko берётся один раз и переиспользуется")
     check(all(p in iiko.READ_ONLY_PATHS for p in fake.paths), "в iiko ушли только запросы на чтение")

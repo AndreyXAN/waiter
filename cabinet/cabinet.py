@@ -547,12 +547,20 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["tables"] and method == "GET":
             have = {t["number"] for t in store.tables(rid)}
             sections = self.iiko_call(client.sections, org_id)
+            count = {}
             for s in sections:
                 for t in s["tables"]:
                     t["in_cabinet"] = t["number"] in have
-            return self.send(HTTPStatus.OK, {"sections": sections})
+                    count[t["number"]] = count.get(t["number"], 0) + 1
+            # в iiko номера столов свои в каждом зале; пока в кабинете номер один на ресторан, такие столы
+            # автоматически не переносим (как называть «стол 5 в Италии» — решает ресторан)
+            repeats = sorted((n for n, k in count.items() if k > 1), key=lambda n: (len(n), n))
+            return self.send(HTTPStatus.OK, {"sections": sections, "repeated_numbers": repeats})
         if parts == ["tables", "import"] and method == "POST":
             seen, rows, skipped = set(), [], []
+            numbers = [t["number"] for s in self.iiko_call(client.sections, org_id) for t in s["tables"]]
+            need(len(numbers) == len(set(numbers)), "В iiko номера столов повторяются в разных залах. "
+                                                     "Сначала решим, как называть такие столы в кабинете.")
             for s in self.iiko_call(client.sections, org_id):
                 for t in s["tables"]:
                     if not t["number"] or len(t["number"]) > 10:
@@ -579,7 +587,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def iiko_menu_compare(self, client, rid, org_id):
         """Сравнение меню iiko с включённым меню Кати и стоп-лист iiko. Ничего не меняет."""
-        dishes = self.iiko_call(client.dishes, org_id)
+        source, dishes = self.iiko_call(client.menu, org_id)
         stop = self.iiko_call(client.stop_list, org_id)
         by_id = {d["id"]: d for d in dishes}
         katya = []
@@ -597,13 +605,15 @@ class Handler(BaseHTTPRequestHandler):
                 price_diff.append({"name": kt[k]["name"], "iiko": pi, "katya": pk})
         limit = 300
         return {
-            "iiko_count": len(dishes), "katya_count": len(katya), "has_katya_menu": bool(active),
+            "source": source, "iiko_count": len(dishes), "katya_count": len(katya), "has_katya_menu": bool(active),
             "matched": len(set(ik) & set(kt)),
             "only_iiko": [ik[k] for k in sorted(set(ik) - set(kt))][:limit],
             "only_katya": [kt[k] for k in sorted(set(kt) - set(ik))][:limit],
             "price_diff": price_diff[:limit],
-            "stop": sorted(({"name": by_id[p]["name"] if p in by_id else "(нет в меню iiko)", "balance": b}
-                            for p, b in stop.items()), key=lambda x: x["name"])[:limit],
+            # позиции стоп-листа, которых нет в меню (ингредиенты, напитки), только считаем
+            "stop": sorted(({"name": by_id[p]["name"], "balance": b} for p, b in stop.items() if p in by_id),
+                           key=lambda x: x["name"])[:limit],
+            "stop_other": sum(1 for p in stop if p not in by_id),
         }
 
 
