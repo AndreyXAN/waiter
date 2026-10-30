@@ -25,14 +25,16 @@
 - `cabinet.py` — веб-сервер (только стандартная библиотека Python) и API `/cabinet/api/...`.
 - `store.py` — база SQLite `cabinet.db`. Пароли — scrypt, ключи плат, коды, приглашения и сессии — только sha256.
 - `menu_check.py` — проверка меню; читает меню тем же `menu_logic.py`, что и Катя.
-- `iiko.py` — связь с iikoCloud API, только чтение. Ключи в `/etc/waiter/env`: `IIKO_API_LOGIN` (API-логин
-  ресторана из iikoWeb), `IIKO_APP_ID` и `IIKO_CLIENT_SECRET` (приложение на портале разработчика iiko).
+- `iiko.py` — связь с iikoCloud API, только чтение. Ключи в `/etc/waiter/iiko.env` (root, права 600):
+  `IIKO_API_LOGIN` (API-логин ресторана из iikoWeb), `IIKO_APP_ID` и `IIKO_CLIENT_SECRET` (приложение на портале
+  разработчика iiko). Служба кабинета подключает этот файл; свои настройки она берёт из `/etc/waiter/cabinet.env`,
+  а секреты Кати из `/etc/waiter/env` ей не видны.
 - `cabinet.html` — сам сайт (одна страница, работает на телефоне и компьютере).
 - `menu_template.xlsx` — шаблон меню для ресторанов (учебное меню без тестовых вопросов).
 - `check_cabinet.py` — проверка без интернета: `python3 check_cabinet.py` → «Пройдено: N из N».
 
 Отдельная служба `waiter-cabinet` (порт 8770, только для этой машины), Caddy отдаёт её по `/cabinet*`.
-Данные: `/var/lib/waiter/cabinet/` (база и загруженные меню). Секретов в базе кабинета нет: ключи iiko только в `/etc/waiter/env`.
+Данные: `/var/lib/waiter/cabinet/` (база и загруженные меню). Секретов в базе кабинета нет: ключи iiko только в `/etc/waiter/iiko.env`.
 
 ## Установка на сервер (один раз)
 После того как изменения попали в `main` и сервер их забрал:
