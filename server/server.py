@@ -121,7 +121,7 @@ AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
 WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe",
-               "watch_login", "watch_logout", "iiko_menu", "iiko_order"}
+               "watch_login", "watch_logout", "iiko_menu", "iiko_order", "iiko_orders"}
 
 
 def connection_path(ws, path=None):
@@ -1101,6 +1101,7 @@ IIKO_MENU_S = 600          # меню iiko перечитываем раз в 10
 IIKO_STOP_S = 60           # стоп-лист — раз в минуту
 IIKO_TABLES_S = 300        # залы и столы — раз в 5 минут
 IIKO_ORDER_WAIT_S = 15     # сколько ждать ответа кассы о созданном заказе
+IIKO_ORDERS_S = 10         # открытые заказы столов — не чаще раза в 10 секунд
 _iiko_cache = {}           # (что, организация) -> (время, данные)
 _iiko_busy = set()         # (ресторан, стол): заказ уже отправляется
 
@@ -1123,6 +1124,39 @@ def iiko_order_tables(rid, org):
     return sorted((n for n, tid in cabinet.iiko_tables(rid).items() if tid in allowed), key=lambda x: (len(x), x))
 
 
+def iiko_halls(rid, org):
+    """Залы iiko со столами, перенесёнными в кабинет: [{"name", "tables": [{"label", "number", "order"}]}]."""
+    labels = {tid: n for n, tid in cabinet.iiko_tables(rid).items()}
+    out = []
+    for s in iiko_cached("sections", org, IIKO_TABLES_S, IIKO.sections):
+        can = iiko.norm(s["name"]) in IIKO.order_halls
+        tables = [{"label": labels[t["id"]], "number": t["number"], "order": can} for t in s["tables"] if t["id"] in labels]
+        if tables:
+            out.append({"name": s["name"].strip('"«» '), "tables": tables})
+    return out
+
+
+def iiko_orders_for(rid, waiter_id=None):
+    """Открытые заказы столов ресторана из iiko (только чтение) для экрана «Заказы»."""
+    if not IIKO:
+        return {"on": False, "message": "iiko не подключена."}
+    org = cabinet.iiko_org(rid)
+    if not org:
+        return {"on": False, "message": "Ресторан не связан с iiko."}
+    tables = cabinet.iiko_tables(rid)
+    labels = {tid: n for n, tid in tables.items()}
+    try:
+        halls = iiko_halls(rid, org)
+        orders = iiko_cached("orders", org, IIKO_ORDERS_S, lambda o: IIKO.table_orders(o, sorted(labels)))
+    except iiko.IikoError as err:
+        return {"on": False, "message": str(err)}
+    hall_of = {t["label"]: h["name"] for h in halls for t in h["tables"]}
+    out = [dict(o, table=labels[o["table_id"]], hall=hall_of.get(labels[o["table_id"]], ""))
+           for o in orders if o["table_id"] in labels]
+    mine = sorted(cabinet.waiter_tables(waiter_id)) if waiter_id else []
+    return {"on": True, "orders": out, "mine": mine}
+
+
 def iiko_menu_for(rid):
     """Меню iiko для приложения официанта: блюда со стоп-листом и столы, куда можно отправить заказ."""
     if not IIKO:
@@ -1134,9 +1168,10 @@ def iiko_menu_for(rid):
         _source, dishes = iiko_cached("menu", org, IIKO_MENU_S, IIKO.menu)
         stop = iiko_cached("stop", org, IIKO_STOP_S, IIKO.stop_list)
         tables = iiko_order_tables(rid, org)
+        halls = iiko_halls(rid, org)
     except iiko.IikoError as err:
         return {"on": False, "message": str(err)}
-    return {"on": True, "tables": tables, "halls": sorted(IIKO.order_halls),
+    return {"on": True, "tables": tables, "order_halls": sorted(IIKO.order_halls), "halls": halls,
             "dishes": [{"id": d["id"], "name": d["name"], "group": d.get("group") or "", "price": d.get("price"),
                         "weight": d.get("weight"), "stop": d["id"] in stop, "left": stop.get(d["id"])}
                        for d in dishes]}
@@ -1158,7 +1193,7 @@ def iiko_send_order(rid, number, items, comment):
             d = by_id.get(str(it.get("id") or ""))
             if not d:
                 return False, "В заказе блюдо, которого нет в меню iiko. Обновите меню и соберите заказ заново."
-            lines.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": int(it.get("qty") or 0),
+            lines.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": float(it.get("qty") or 0),
                           "comment": str(it.get("comment") or "")[:255]})
         res = IIKO.create_table_order(org, table_id, lines, comment)
         log(f"iiko: заказ на стол {number} ({res['hall']} {res['table']}) отправлен, {len(lines)} поз.")
@@ -2506,6 +2541,11 @@ async def handle(ws, path=None):
                 menu = await asyncio.to_thread(iiko_menu_for, rest) if rest is not None else {"on": False}
                 await send_json(ws, dict(menu, type="iiko_menu"))
 
+            elif kind == "iiko_orders":
+                # экран «Заказы»: открытые заказы столов из iiko (только чтение)
+                res = await asyncio.to_thread(iiko_orders_for, rest, waiter_id) if rest is not None else {"on": False}
+                await send_json(ws, dict(res, type="iiko_orders"))
+
             elif kind == "iiko_order":
                 # официант отправляет заказ стола в iiko (свой или записанный Катей, тогда request_id)
                 number = str(msg.get("table") or "")[:40]
@@ -2527,6 +2567,8 @@ async def handle(ws, path=None):
                 rid_req = msg.get("request_id")
                 await send_json(ws, {"type": "iiko_order_result", "ok": ok, "message": text, "table": number,
                                      "request_id": rid_req})
+                if ok:
+                    _iiko_cache.pop(("orders", cabinet.iiko_org(rest)), None)     # новый заказ сразу виден
                 if ok and rid_req is not None:
                     for r in [r for r in open_requests if r["id"] == rid_req and key_rid(r["table"]) == rest]:
                         open_requests.remove(r)
@@ -2643,7 +2685,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # (всё здесь же, в server.py: автообновление ставит только известные ему файлы)
 WAITER_MANIFEST = json.dumps({
     "name": "Официант: заявки гостей", "short_name": "Официант", "id": "/waiter", "start_url": "/waiter",
-    "scope": "/waiter", "display": "standalone", "background_color": "#f6f5f1", "theme_color": "#1f6f5c",
+    "scope": "/waiter", "display": "standalone", "background_color": "#000000", "theme_color": "#000000",
     "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
               {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}],
 }, ensure_ascii=False).encode()
