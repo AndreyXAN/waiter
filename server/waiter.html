@@ -274,6 +274,7 @@ function renderOrders() {
     const txt = el("div", "it", r.text.replace(/^заказ:\s*/, "")); txt.style.whiteSpace = "normal";
     if (/ВНИМАНИЕ/.test(r.text)) txt.style.color = "var(--bad)";
     c.append(txt);
+    if (r.waiter) c.append(el("div", "st", (r.waiter === myName ? "Ваш стол" : "Стол ведёт: " + r.waiter)));
     if (r.taken_by) c.append(el("div", "st", "Принял: " + r.taken_by));
     const a = el("div", "req-actions");
     if (r.kind === "order" && r.items && r.items.length) {

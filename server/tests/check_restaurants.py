@@ -391,6 +391,14 @@ async def run_iiko(port, keys, db):
           "блюда добавлены в заказ стола «Тест 1», открытый этим официантом: 2 порции с комментарием и 0,3 весового")
     check(not [p for p, _ in FakeIiko.calls if p == "/api/1/order/create"], "новых заказов в iiko не создано")
     check(await w.wait("request_done") is not None, "заявка Кати закрыта после отправки в iiko")
+    # стол открыт в iiko официантом Офик 1: новая заявка Кати знает, кто ведёт стол
+    w.got = [m for m in w.got if m.get("type") != "request"]
+    await d.send({"type": "cart", "items": [{"id": str(ds[0]["id"]) if ds else "0", "qty": 1}]})
+    await d.send({"type": "text", "text": "Всё, я сделал весь заказ"})
+    await d.wait("reply")
+    q2 = await w.wait("request")
+    check(q2 and q2.get("waiter") == "Офик 1" and q2.get("waiter_id"),
+          "заявка Кати адресована официанту, который открыл стол в iiko: %s" % (q2 or {}).get("waiter"))
 
     await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})
     e = await d.wait("error")

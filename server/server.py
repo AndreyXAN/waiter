@@ -876,6 +876,12 @@ class Cabinet:
         rows = self.q("SELECT iiko_id FROM waiters WHERE id = ? AND active = 1", wid)
         return (rows[0]["iiko_id"] or "") if rows else ""
 
+    def waiter_by_iiko(self, rid, iiko_id):
+        """Работающий официант ресторана, связанный с сотрудником iiko: {"id", "name"} или None."""
+        rows = self.q("SELECT id, name FROM waiters WHERE restaurant_id = ? AND iiko_id = ? AND active = 1",
+                      rid, iiko_id) if iiko_id else []
+        return rows[0] if rows else None
+
     def iiko_tables(self, rid):
         """{номер стола в кабинете: id стола в iiko} — столы, перенесённые из iiko."""
         return {r["number"]: r["iiko_id"] for r in self.q("SELECT number, iiko_id FROM tables WHERE restaurant_id = ? "
@@ -1091,6 +1097,10 @@ async def new_request(table, kind, text, guest="", items=None):
         # блюда заказа: приложение официанта откроет по ним заказ для iiko
         req["items"] = [{"name": str(it.get("name") or ""), "qty": int(it.get("qty") or 1),
                          "notes": [str(n) for n in it.get("notes") or []]} for it in items]
+    who = await asyncio.to_thread(iiko_table_waiter, key_rid(table), key_number(table)) if IIKO else None
+    if who:
+        # стол открыт в iiko: заявка — официанту этого заказа (его телефону и часам в первую очередь)
+        req["waiter"], req["waiter_id"] = who["name"], who["waiter_id"]
     open_requests.append(req)
     await broadcast_waiters(dict(req, type="request"), key_rid(table))
     if webpush:
@@ -1180,6 +1190,25 @@ def iiko_orders_for(rid, waiter_id=None):
            for o in orders if o["table_id"] in labels]
     mine = sorted(cabinet.waiter_tables(waiter_id)) if waiter_id else []
     return {"on": True, "orders": out, "mine": mine}
+
+
+def iiko_table_waiter(rid, number):
+    """Кто ведёт стол сейчас: официант открытого заказа стола в iiko (только чтение).
+    {"name", "waiter_id"} (waiter_id — официант кабинета, None, если он не перенесён из iiko) или None."""
+    org = cabinet.iiko_org(rid)
+    table_id = cabinet.iiko_tables(rid).get(number)
+    if not org or not table_id or not hasattr(IIKO, "add_to_table_order"):
+        return None
+    try:
+        orders = [o for o in IIKO.table_orders(org, [table_id]) if o["waiter_id"]]
+    except iiko.IikoError as err:
+        log(f"iiko: не прочитан заказ стола {number}: {err}")
+        return None
+    if not orders:
+        return None
+    last = max(orders, key=lambda o: o["created"])
+    w = cabinet.waiter_by_iiko(rid, last["waiter_id"])
+    return {"name": (w and w["name"]) or last["waiter"] or "?", "waiter_id": w["id"] if w else None}
 
 
 def iiko_menu_for(rid):
@@ -1392,9 +1421,13 @@ class WebPush:
         except (OSError, ValueError):
             return 0
 
-    def targets(self, rid, number):
-        """Подписки ресторана; если за столом закреплены официанты — только им (никто из них не подписан — всем)."""
+    def targets(self, rid, number, waiter_id=None):
+        """Подписки ресторана. Стол открыт в iiko — официанту этого заказа; иначе (или он не подписан) — официантам,
+        закреплённым за столом в кабинете; никто из них не подписан — всем."""
         mine = {ep: s for ep, s in self.subs.items() if s.get("rid") == rid}
+        own = {ep: s for ep, s in mine.items() if waiter_id and s.get("waiter_id") == waiter_id}
+        if own:
+            return own
         chosen = {}
         for ep, s in mine.items():
             tables = cabinet.waiter_tables(s["waiter_id"]) if s.get("waiter_id") else set()
@@ -1404,7 +1437,7 @@ class WebPush:
 
     async def notify_request(self, req):
         number = key_number(req["table"])
-        subs = self.targets(key_rid(req["table"]), number)
+        subs = self.targets(key_rid(req["table"]), number, req.get("waiter_id"))
         if not subs:
             return
         payload = json.dumps({"title": f"Стол {number} · {PUSH_KIND.get(req['kind'], req['kind'])}",
