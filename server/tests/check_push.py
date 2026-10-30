@@ -112,6 +112,9 @@ def main():
     t = wp.targets(1, "7")
     check(set(t) == {"https://push.example/1", "https://push.example/2"}, "стол 7 ничей: всем официантам ресторана")
     check(set(wp.targets(2, "1")) == {"https://push.example/3"}, "другой ресторан — только его официанту")
+    check(set(wp.targets(1, "5", 12)) == {"https://push.example/2"}, "стол открыт в iiko Иваном: заявка только ему")
+    check(set(wp.targets(1, "7", 99)) == {"https://push.example/1", "https://push.example/2"},
+          "официант стола не подписан на уведомления: как раньше, по закреплению")
     # отправка: недоступная служба push не роняет сервер; «подписка больше не действует» (410) — удаляется
     import asyncio
     server.cabinet.waiter_tables = lambda wid: set()

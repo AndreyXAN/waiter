@@ -391,9 +391,77 @@ async def run_iiko(port, keys, db):
           "блюда добавлены в заказ стола «Тест 1», открытый этим официантом: 2 порции с комментарием и 0,3 весового")
     check(not [p for p, _ in FakeIiko.calls if p == "/api/1/order/create"], "новых заказов в iiko не создано")
     check(await w.wait("request_done") is not None, "заявка Кати закрыта после отправки в iiko")
+    # стол открыт в iiko официантом Офик 1: новая заявка Кати знает, кто ведёт стол
+    w.got = [m for m in w.got if m.get("type") != "request"]
+    await d.send({"type": "cart", "items": [{"id": str(ds[0]["id"]) if ds else "0", "qty": 1}]})
+    await d.send({"type": "text", "text": "Всё, я сделал весь заказ"})
+    await d.wait("reply")
+    q2 = await w.wait("request")
+    check(q2 and q2.get("waiter") == "Офик 1" and q2.get("waiter_id"),
+          "заявка Кати адресована официанту, который открыл стол в iiko: %s" % (q2 or {}).get("waiter"))
+
+    # гости сели и коснулись светильника, стол в iiko свободен: всем официантам «гости сели»
+    FakeIiko.test_orders[:] = []
+    w.got = [m for m in w.got if m.get("type") not in ("request", "request_done")]
+    await d.send({"type": "start", "greet": True, "rate": 16000})
+    g = await w.wait("request")
+    check(g and g["kind"] == "guests" and g["table"] == "Тест 1", "новые гости: официантам ушло «гости сели»")
+    await d.send({"type": "start", "greet": True, "rate": 16000})
+    await asyncio.sleep(0.5)
+    check(not [m for m in w.got if m.get("type") == "request"], "повторное касание не зовёт официанта ещё раз")
+    FakeIiko.test_orders[:] = [{"id": "o-t2", "order": {"tableIds": ["t-test1"], "status": "New", "number": 51,
+                                                        "waiter": {"id": "e-1", "name": "Офик 1"}, "items": []}}]
+    gd = await w.wait("request_done", 10, pred=lambda m: g and m.get("id") == g["id"])
+    check(gd and gd.get("by") == "Офик 1", "официант открыл стол в iiko: «гости сели» снято у всех")
+    w.got = [m for m in w.got if m.get("type") != "request"]
+    await d.send({"type": "start", "greet": True, "rate": 16000})
+    await asyncio.sleep(0.5)
+    check(not [m for m in w.got if m.get("type") == "request"], "стол открыт: касание светильника официанта не зовёт")
+
+    # гость спрашивает, что уже заказано и на какую сумму (из заказа стола в iiko, только чтение)
+    FakeIiko.test_orders[0]["order"].update(sum=1850, items=[
+        {"product": {"name": "Портобелло"}, "amount": 1, "status": "Served"},
+        {"product": {"name": "Карбонара"}, "amount": 2, "status": "CookingStarted"}])
+    await d.send({"type": "text", "text": "Сколько у нас выходит по счёту?"})
+    a = await d.wait("reply")
+    check(a and a["intent"] == "bill_sum" and "1 850 рублей" in a["text"], "сумма заказа стола: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "Что мы уже заказали?"})
+    a = await d.wait("reply")
+    check(a and "Портобелло" in a["text"] and "Карбонара, 2" in a["text"] and "1 850" in a["text"],
+          "что заказано за столом (и официантом, и Катей): %s" % (a or {}).get("text"))
+    # «сколько ещё ждать?»: время с отправки на кухню + обычная норма по виду блюда + 5 минут вынести
+    import datetime as _dt
+    ago = lambda m: (_dt.datetime.now() - _dt.timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M:%S.000")
+    FakeIiko.test_orders[0]["order"]["items"] = [
+        {"product": {"name": "Портобелло"}, "amount": 1, "status": "Served", "whenPrinted": ago(30)},
+        {"product": {"name": "Карбонара"}, "amount": 2, "status": "PrintedNotCooking", "whenPrinted": ago(8)},
+        {"product": {"name": "Салат Цезарь"}, "amount": 1, "status": "PrintedNotCooking", "whenPrinted": ago(10)},
+        {"product": {"name": "Морс"}, "amount": 1, "status": "Added"}]
+    await d.send({"type": "text", "text": "Сколько ещё ждать?"})
+    a = await d.wait("reply")
+    t = (a or {}).get("text", "")
+    check(a and a["intent"] == "wait_time" and "«Карбонара» примерно через 17 минут" in t
+          and "«Салат Цезарь» примерно через 7 минут" in t and "«Морс» официант ещё не отправил" in t
+          and "Портобелло" not in t, "сколько ждать: " + t)
+    await d.send({"type": "text", "text": "Позовите официанта"})
+    a = await d.wait("reply")
+    check(a and "вашего официанта Офика" in a["text"], "Катя называет официанта стола по имени: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "Принесите счёт"})
+    await d.wait("reply")
+    await d.send({"type": "text", "text": "Позовите официанта со счётом"})
+    a = await d.wait("reply")
+    check(a and "скажу сумму" in a["text"], "просят счёт: Катя предлагает назвать сумму: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "Да"})
+    a = await d.wait("reply")
+    check(a and a["intent"] == "bill_sum" and "1 850" in a["text"], "«да» — Катя называет сумму")
+    # заказ закрыт на кассе: стол ждёт новых гостей, его заявки сняты
+    bill = await w.wait("request", pred=lambda m: m.get("kind") == "bill")
+    FakeIiko.test_orders[:] = []
+    gone = await w.wait("request_done", 10, pred=lambda m: bill and m.get("id") == bill["id"])
+    check(bill and gone, "заказ стола закрыт в iiko: заявки стола сняты, стол ждёт новых гостей")
 
     await d.send({"type": "iiko_order", "table": "Тест 1", "items": [{"id": "x", "qty": 1}]})
-    e = await d.wait("error")
+    e = await d.wait("error", pred=lambda m: m.get("where") == "auth")
     check(e and e.get("where") == "auth" and len(orders_sent()) == 1, "плата стола не может отправить заказ в iiko")
     w2 = await connect(port, keys[2]["waiter"])
     await w2.send({"type": "hello", "role": "waiter"})
@@ -461,7 +529,7 @@ def main():
         port = free_port()
         procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server-iiko",
                                   IIKO_API_LOGIN="login", IIKO_APP_ID="app", IIKO_CLIENT_SECRET="secret",
-                                  IIKO_BASE="http://127.0.0.1:%d" % fake.server_address[1], IIKO_ORDER_HALLS="Тест"))
+                                  IIKO_BASE="http://127.0.0.1:%d" % fake.server_address[1], IIKO_ORDER_HALLS="Тест", IIKO_WATCH_S="1"))
         asyncio.run(run_iiko(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
         fake.shutdown()
         print("Без кабинета")

@@ -195,7 +195,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
-const KIND = { call_waiter: "Вызов официанта", bill: "Просят счёт", order: "Заказ от Кати", cancel: "Отмена заказа", service: "Просьба", review: "Отзыв гостя" };
+const KIND = { guests: "Гости сели, ждут официанта", call_waiter: "Вызов официанта", bill: "Просят счёт", order: "Заказ от Кати", cancel: "Отмена заказа", service: "Просьба", review: "Отзыв гостя" };
 const ISTATUS = { Added: "добавлено", PrintedNotCooking: "на кухне", CookingStarted: "готовится", CookingCompleted: "готово", Served: "подано" };
 let ws = null, online = new Set(), requests = [], myName = "", cabinetTables = [];
 let audioCtx = null, soundOn = false;
@@ -274,7 +274,11 @@ function renderOrders() {
     const txt = el("div", "it", r.text.replace(/^заказ:\s*/, "")); txt.style.whiteSpace = "normal";
     if (/ВНИМАНИЕ/.test(r.text)) txt.style.color = "var(--bad)";
     c.append(txt);
+    if (r.waiter) c.append(el("div", "st", (r.waiter === myName ? "Ваш стол" : "Стол ведёт: " + r.waiter)));
     if (r.taken_by) c.append(el("div", "st", "Принял: " + r.taken_by));
+    if (r.kind === "guests") {    // без кнопок: исчезнет, когда официант откроет стол в iikoWaiter
+      c.append(el("div", "st", "Откройте стол в iikoWaiter")); g.append(c); return;
+    }
     const a = el("div", "req-actions");
     if (r.kind === "order" && r.items && r.items.length) {
       const o = el("button", "", "Проверить"); o.type = "button"; o.style.background = "var(--accent)"; o.style.color = "var(--on-accent)";

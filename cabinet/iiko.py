@@ -251,7 +251,7 @@ class Client:
         return out
 
     def employees(self, org_id):
-        """Работающие сотрудники ресторана: [{"id", "name", "code", "role_id", "role"}]. Только чтение.
+        """Работающие сотрудники ресторана: [{"id", "name", "first_name", "code", "role_id", "role"}]. Только чтение.
         ПИН-кодов iiko не отдаёт: официант задаёт свой ПИН в приложении при первом входе."""
         roles = {}
         try:
@@ -275,6 +275,7 @@ class Client:
                     continue
                 name = (e.get("name") or " ".join(x for x in (e.get("firstName"), e.get("lastName")) if x) or "").strip()
                 out.append({"id": e["id"], "name": name or "Без имени", "code": (e.get("code") or "").strip(),
+                            "first_name": (e.get("firstName") or "").strip(),
                             "role_id": e.get("mainRoleId") or "", "role": roles.get(e.get("mainRoleId"), "")})
             offset += len(items)
             if not items or offset >= (res.get("totalCount") or 0) or offset >= 5000:
@@ -337,8 +338,9 @@ class Client:
                 "table": target["table"]["number"], "number": order["number"]}
 
     def table_orders(self, org_id, table_ids):
-        """Открытые заказы столов: [{"id", "table_id", "status", "sum", "guests", "created", "waiter", "number",
-        "items": [{"name", "amount", "status", "comment"}]}]. Только чтение."""
+        """Открытые заказы столов: [{"id", "table_id", "status", "sum", "guests", "created", "waiter", "waiter_id",
+        "number", "items": [{"name", "amount", "status", "comment", "product_id", "printed"}]}]. Только чтение.
+        printed — когда блюдо ушло на кухню (время кассы, «yyyy-MM-dd HH:mm:ss.fff»)."""
         if not table_ids:
             return []
         res = self.post("/api/1/order/by_table", {"organizationIds": [org_id], "tableIds": list(table_ids)[:200],
@@ -354,7 +356,8 @@ class Client:
                     continue
                 prod = it.get("product") or {}
                 items.append({"name": (prod.get("name") or it.get("name") or "").strip(), "amount": it.get("amount") or 0,
-                              "status": it.get("status") or "", "comment": (it.get("comment") or "").strip()})
+                              "status": it.get("status") or "", "comment": (it.get("comment") or "").strip(),
+                              "product_id": prod.get("id") or "", "printed": it.get("whenPrinted") or ""})
             out.append({"id": o.get("id") or "", "table_id": (od.get("tableIds") or [""])[0], "status": od.get("status"),
                         "sum": od.get("sum") or 0, "guests": (od.get("guestsInfo") or {}).get("count") or 0,
                         "created": od.get("whenCreated") or "", "number": od.get("number"),
