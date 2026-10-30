@@ -338,8 +338,9 @@ class Client:
                 "table": target["table"]["number"], "number": order["number"]}
 
     def table_orders(self, org_id, table_ids):
-        """Открытые заказы столов: [{"id", "table_id", "status", "sum", "guests", "created", "waiter", "number",
-        "items": [{"name", "amount", "status", "comment"}]}]. Только чтение."""
+        """Открытые заказы столов: [{"id", "table_id", "status", "sum", "guests", "created", "waiter", "waiter_id",
+        "number", "items": [{"name", "amount", "status", "comment", "product_id", "printed"}]}]. Только чтение.
+        printed — когда блюдо ушло на кухню (время кассы, «yyyy-MM-dd HH:mm:ss.fff»)."""
         if not table_ids:
             return []
         res = self.post("/api/1/order/by_table", {"organizationIds": [org_id], "tableIds": list(table_ids)[:200],
@@ -355,7 +356,8 @@ class Client:
                     continue
                 prod = it.get("product") or {}
                 items.append({"name": (prod.get("name") or it.get("name") or "").strip(), "amount": it.get("amount") or 0,
-                              "status": it.get("status") or "", "comment": (it.get("comment") or "").strip()})
+                              "status": it.get("status") or "", "comment": (it.get("comment") or "").strip(),
+                              "product_id": prod.get("id") or "", "printed": it.get("whenPrinted") or ""})
             out.append({"id": o.get("id") or "", "table_id": (od.get("tableIds") or [""])[0], "status": od.get("status"),
                         "sum": od.get("sum") or 0, "guests": (od.get("guestsInfo") or {}).get("count") or 0,
                         "created": od.get("whenCreated") or "", "number": od.get("number"),

@@ -60,6 +60,7 @@ import base64
 import collections
 import contextvars
 import copy
+import datetime
 import hashlib
 import hmac
 import json
@@ -1346,6 +1347,78 @@ async def name_the_waiter(table, text):
     return new
 
 
+# «Сколько ещё ждать?»: время с отправки блюда на кухню (из iiko) + норма по виду блюда + время, чтобы вынести.
+# Кухни работают по бумажным чекам, статуса «готово» обычно нет — поэтому только примерная прикидка.
+COOK_MIN = (("салат", 12), ("закуск", 12), ("холодн", 12), ("суп", 15), ("перв", 15), ("бульон", 15),
+            ("десерт", 10), ("морожен", 10), ("напит", 5), ("чай", 5), ("кофе", 5), ("коктейл", 5), ("бар", 5),
+            ("лимонад", 5), ("сок", 5), ("вино", 5), ("пиво", 5))
+COOK_DEFAULT_MIN = 20      # горячее, паста, гриль и всё остальное
+SERVE_MIN = 5              # официанту вынести блюдо
+WAIT_RE = re.compile(r"сколько (еще |нам |мне )*(ждать|ожидать|готов)|когда (же )?(принесут|будет готов|подадут|"
+                     r"будет наш|будут)|долго (еще|ждать|готов)|скоро (ли |уже )?(принесут|будет)|где (наш|мой) (заказ|салат|суп)")
+
+
+def cook_minutes(group, name):
+    t = f"{group} {name}".lower().replace("ё", "е")
+    return next((m for w, m in COOK_MIN if w in t), COOK_DEFAULT_MIN)
+
+
+def minutes_word(n):
+    return "минут" if 11 <= n % 100 <= 14 else {1: "минуту", 2: "минуты", 3: "минуты", 4: "минуты"}.get(n % 10, "минут")
+
+
+def iiko_wait_text(rid, number, now=None):
+    """Сколько примерно ждать блюда стола (по заказу в iiko, только чтение); None — стол не открыт / не связан."""
+    org = cabinet.iiko_org(rid) if IIKO else ""
+    table_id = cabinet.iiko_tables(rid).get(number) if org else None
+    if not table_id:
+        return None
+    try:
+        orders = IIKO.table_orders(org, [table_id])
+        _src, dishes = iiko_cached("menu", org, IIKO_MENU_S, IIKO.menu)
+    except iiko.IikoError as err:
+        log(f"iiko: не прочитан заказ стола {number}: {err}")
+        return None
+    if not orders:
+        return None
+    group = {d["id"]: d.get("group") or "" for d in dishes}
+    now = now or datetime.datetime.now()
+    parts, served = [], 0
+    for it in [it for o in orders for it in o["items"]]:
+        name = f"«{it['name']}»"
+        if it["status"] == "Served":
+            served += 1
+            continue
+        if it["status"] == "CookingCompleted":
+            parts.append(f"{name} уже приготовили, сейчас принесут")
+            continue
+        try:
+            sent = datetime.datetime.strptime(it["printed"][:19], "%Y-%m-%d %H:%M:%S") if it["printed"] else None
+        except ValueError:
+            sent = None
+        if not sent:
+            parts.append(f"{name} официант ещё не отправил на кухню")
+            continue
+        norm = cook_minutes(group.get(it["product_id"], ""), it["name"]) + SERVE_MIN
+        passed = (now - sent).total_seconds() / 60
+        if passed < -5 or passed > 600:       # часы кассы и сервера разошлись: говорим только норму
+            parts.append(f"{name} обычно готовят около {norm} {minutes_word(norm)}")
+            continue
+        left = int(round(norm - max(passed, 0)))
+        parts.append(f"{name} примерно через {left} {minutes_word(left)}" if left >= 2 else f"{name} должны принести вот-вот")
+    if not parts:
+        return "Всё, что вы заказали, уже подано. Если чего-то не хватает, скажите, я позову официанта." if served else None
+    more = f" И ещё {len(parts) - 4} блюд в работе." if len(parts) > 4 else ""
+    return "Примерно так: " + "; ".join(parts[:4]) + "." + more + " Это прикидка по обычному времени кухни."
+
+
+async def table_wait_text(table):
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(iiko_wait_text, key_rid(table), key_number(table)), 4)
+    except asyncio.TimeoutError:
+        return None
+
+
 async def table_sum_text(table):
     """«По заказу сейчас 2 350 рублей» — сумма открытого заказа стола в iiko; None, если узнать нельзя."""
     try:
@@ -2305,11 +2378,15 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     if reply is None and not dry and IIKO:
         # счёт по заказу стола в iiko (только чтение): «сколько у нас выходит?» или «да» на предложение назвать сумму
         offered = state.pop("bill_sum_offer", None)
-        if (offered and is_yes_only(heard)) or SUM_RE.search(" ".join(words(heard))):
-            text = await table_sum_text(table)
-            if text:
-                reply = type("R", (), {})()
-                reply.intent, reply.text, reply.actions, reply.ask_review = "bill_sum", text, [], False
+        said = " ".join(words(heard))
+        text, intent = None, ""
+        if (offered and is_yes_only(heard)) or SUM_RE.search(said):
+            text, intent = await table_sum_text(table), "bill_sum"
+        elif WAIT_RE.search(said):
+            text, intent = await table_wait_text(table), "wait_time"
+        if text:
+            reply = type("R", (), {})()
+            reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, [], False
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
     if reply is None:
@@ -2318,7 +2395,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 
     usage = None
     chat_info = None
-    if chat_key and reply.intent not in ("repeat", "bill_sum"):
+    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time"):
         step = free_step if chat_key.startswith("free") else chat_step
         done = await step(heard, reply, state, before, sess, chat_key)
         if done and done[0] is None:

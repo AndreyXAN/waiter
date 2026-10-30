@@ -429,6 +429,20 @@ async def run_iiko(port, keys, db):
     a = await d.wait("reply")
     check(a and "Портобелло" in a["text"] and "Карбонара, 2" in a["text"] and "1 850" in a["text"],
           "что заказано за столом (и официантом, и Катей): %s" % (a or {}).get("text"))
+    # «сколько ещё ждать?»: время с отправки на кухню + обычная норма по виду блюда + 5 минут вынести
+    import datetime as _dt
+    ago = lambda m: (_dt.datetime.now() - _dt.timedelta(minutes=m)).strftime("%Y-%m-%d %H:%M:%S.000")
+    FakeIiko.test_orders[0]["order"]["items"] = [
+        {"product": {"name": "Портобелло"}, "amount": 1, "status": "Served", "whenPrinted": ago(30)},
+        {"product": {"name": "Карбонара"}, "amount": 2, "status": "PrintedNotCooking", "whenPrinted": ago(8)},
+        {"product": {"name": "Салат Цезарь"}, "amount": 1, "status": "PrintedNotCooking", "whenPrinted": ago(10)},
+        {"product": {"name": "Морс"}, "amount": 1, "status": "Added"}]
+    await d.send({"type": "text", "text": "Сколько ещё ждать?"})
+    a = await d.wait("reply")
+    t = (a or {}).get("text", "")
+    check(a and a["intent"] == "wait_time" and "«Карбонара» примерно через 17 минут" in t
+          and "«Салат Цезарь» примерно через 7 минут" in t and "«Морс» официант ещё не отправил" in t
+          and "Портобелло" not in t, "сколько ждать: " + t)
     await d.send({"type": "text", "text": "Позовите официанта"})
     a = await d.wait("reply")
     check(a and "вашего официанта Офика" in a["text"], "Катя называет официанта стола по имени: %s" % (a or {}).get("text"))
