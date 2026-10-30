@@ -58,6 +58,7 @@ User=$SVC
 Group=$SVC
 WorkingDirectory=$CAB
 EnvironmentFile=$ENVF
+EnvironmentFile=-/etc/waiter/iiko.env
 Environment=PYTHONUNBUFFERED=1
 ExecStart=$APP/venv/bin/python $CAB/cabinet.py
 Restart=always
