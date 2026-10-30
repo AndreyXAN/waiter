@@ -121,7 +121,7 @@ AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
 WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe",
-               "watch_login", "watch_logout", "iiko_menu", "iiko_order", "iiko_orders"}
+               "watch_login", "watch_logout", "iiko_menu", "iiko_order", "iiko_orders", "app_login", "app_set_pin"}
 
 
 def connection_path(ws, path=None):
@@ -842,6 +842,25 @@ class Cabinet:
                       rid, hashlib.sha256(("pin:%s:%s" % (rid, pin)).encode()).hexdigest())
         return rows[0] if rows else None
 
+    def has_pin(self, wid):
+        rows = self.q("SELECT pin_hash IS NOT NULL AS p FROM waiters WHERE id = ?", wid)
+        return bool(rows and rows[0]["p"])
+
+    def set_waiter_pin(self, rid, wid, pin):
+        """ПИН для входа в приложение (и на часах): официант задаёт его сам после входа по личному коду.
+        Единственная запись сервера в базу кабинета, только поле pin_hash. Возвращает False, если ПИН занят."""
+        h = hashlib.sha256(("pin:%s:%s" % (rid, pin)).encode()).hexdigest()
+        con = sqlite3.connect(self.path, timeout=5)
+        try:
+            with con:
+                if con.execute("SELECT 1 FROM waiters WHERE restaurant_id = ? AND pin_hash = ? AND id != ?",
+                               (rid, h, wid)).fetchone():
+                    return False
+                con.execute("UPDATE waiters SET pin_hash = ? WHERE id = ? AND restaurant_id = ?", (h, wid, rid))
+            return True
+        finally:
+            con.close()
+
     def waiter_tables(self, wid):
         """Номера столов, закреплённых за официантом; пусто — все столы."""
         return {r["number"] for r in self.q("SELECT t.number FROM waiter_tables wt JOIN tables t ON t.id = wt.table_id "
@@ -1177,7 +1196,7 @@ def iiko_menu_for(rid):
                        for d in dishes]}
 
 
-def iiko_send_order(rid, number, items, comment):
+def iiko_send_order(rid, number, items, comment, waiter=""):
     """Создать заказ стола в iiko. items: [{"id", "qty", "comment"}] из меню iiko. Возвращает (удалось, текст)."""
     if not IIKO:
         return False, "iiko не подключена."
@@ -1195,6 +1214,8 @@ def iiko_send_order(rid, number, items, comment):
                 return False, "В заказе блюдо, которого нет в меню iiko. Обновите меню и соберите заказ заново."
             lines.append({"product_id": d["id"], "size_id": d.get("size_id"), "amount": float(it.get("qty") or 0),
                           "comment": str(it.get("comment") or "")[:255]})
+        # кто из официантов отправил: пока в комментарии к заказу (поле «официант» облачный API, похоже, не принимает)
+        comment = "; ".join(x for x in ("Официант: " + waiter if waiter else "", comment) if x)
         res = IIKO.create_table_order(org, table_id, lines, comment)
         log(f"iiko: заказ на стол {number} ({res['hall']} {res['table']}) отправлен, {len(lines)} поз.")
         state, err = "InProgress", ""
@@ -2446,6 +2467,8 @@ async def handle(ws, path=None):
                                          "tables": [key_number(k) for k in tables_of(rest)], "name": who,
                                          "all_tables": cabinet.table_numbers(rest) if rest is not None else [],
                                          "watches": watches_of(rest),
+                                         "has_pin": cabinet.has_pin(waiter_id) if waiter_id else None,
+                                         "restaurant": (cabinet.restaurant(rest) or {}).get("name", "") if rest is not None else "",
                                          "vapid": webpush.public if webpush else ""})
                     log("Подключилось приложение официанта" + (f": {who}" if who else "")
                         + (f" (часы {watch_wearer[ws]['watch']})" if ws in watch_wearer else ""))
@@ -2560,7 +2583,7 @@ async def handle(ws, path=None):
                     try:
                         ok, text = await asyncio.to_thread(iiko_send_order, rest, number,
                                                            [i for i in items if isinstance(i, dict)],
-                                                           str(msg.get("comment") or "")[:500])
+                                                           str(msg.get("comment") or "")[:500], who)
                     finally:
                         _iiko_busy.discard(busy_key)
                 log(f"iiko: {who or 'официант'}, стол {number}: {text}")
@@ -2592,7 +2615,7 @@ async def handle(ws, path=None):
                 if wait:
                     await send_json(ws, {"type": "login_fail", "left": 0, "wait": wait})
                     continue
-                w = cabinet.waiter_by_pin(rest, pin) if len(pin) == 5 and rest is not None else None
+                w = cabinet.waiter_by_pin(rest, pin) if 4 <= len(pin) <= 6 and rest is not None else None
                 if not w:
                     n = pin_failed((rest, watch))
                     pin_failed((rest, "*"))
@@ -2606,6 +2629,49 @@ async def handle(ws, path=None):
                 log(f"Часы {watch}: вошёл официант {who}")
                 await send_json(ws, {"type": "login_ok", "name": who})
                 await watches_changed(rest)
+
+            elif kind == "app_login":
+                # приложение официанта: вход по ПИН (как в приложении кассы); на этом телефоне может работать любой
+                # официант ресторана — дальше заявки, заказы и «Мои столы» идут от его имени
+                pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())[:8]
+                lock = (rest, "app-%x" % id(ws))
+                wait = max(pin_lock_left(lock, PIN_MAX_FAILS), pin_lock_left((rest, "*"), PIN_MAX_FAILS_ALL))
+                w = None if wait else (cabinet.waiter_by_pin(rest, pin) if 4 <= len(pin) <= 6 and rest is not None else None)
+                if not w:
+                    if not wait:
+                        n = pin_failed(lock)
+                        pin_failed((rest, "*"))
+                        log(f"Приложение официанта: неверный ПИН ({n} подряд)")
+                    await send_json(ws, {"type": "app_login", "ok": False, "wait": max(wait, pin_lock_left(lock, PIN_MAX_FAILS))})
+                    continue
+                _pin_fails.pop(lock, None)
+                who, waiter_id = w["name"], w["id"]
+                log(f"Приложение официанта: вошёл {who} по ПИН")
+                await send_json(ws, {"type": "app_login", "ok": True, "name": who})
+
+            elif kind == "app_set_pin":
+                # первый вход по личному коду: официант задаёт себе ПИН (можно тот же, что в iikoWaiter)
+                pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())
+                if not waiter_id or rest is None:
+                    ok, text = False, "ПИН задаётся после входа по личному коду из кабинета."
+                elif not 4 <= len(pin) <= 6 or len(set(pin)) == 1:
+                    ok, text = False, "ПИН — от 4 до 6 цифр, не одна и та же цифра."
+                elif pin_lock_left((rest, "set-%s" % waiter_id), PIN_MAX_FAILS):
+                    ok, text = False, "Слишком много попыток, подождите несколько минут."
+                else:
+                    try:
+                        ok = await asyncio.to_thread(cabinet.set_waiter_pin, rest, waiter_id, pin)
+                    except sqlite3.Error as err:
+                        log("Кабинет: не удалось сохранить ПИН:", err)
+                        ok = None
+                    if ok is False:
+                        pin_failed((rest, "set-%s" % waiter_id))
+                    text = "ПИН сохранён." if ok else ("Этот ПИН не подходит, выберите другой." if ok is False
+                                                       else "Не удалось сохранить ПИН, попробуйте позже.")
+                    ok = bool(ok)
+                if ok:
+                    log(f"Официант {who} задал себе ПИН")
+                await send_json(ws, {"type": "app_set_pin", "ok": ok, "message": text})
 
             elif kind == "watch_logout":
                 if watch_wearer.get(ws, {}).get("name"):

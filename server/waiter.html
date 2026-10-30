@@ -141,6 +141,15 @@
   .board b { font-size: 18px; }
   .board button { background: var(--tile); border-radius: 8px; padding: 7px; font-size: 13px; width: 100%; }
   .board button.confirm { background: var(--warn); color: #000; }
+  .pinbox { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding-bottom: 40px; }
+  #p-title { font-weight: 700; }
+  .dots { display: flex; gap: 10px; min-height: 16px; }
+  .dots i { width: 14px; height: 14px; border-radius: 50%; background: var(--tile); }
+  .dots i.on { background: var(--warn); }
+  .pinpad { display: grid; grid-template-columns: repeat(3, 72px); gap: 14px 28px; margin-top: 30px; }
+  .pinpad button { height: 56px; font-size: 28px; font-weight: 600; border-radius: 50%; }
+  .pinpad button:active { background: var(--card); }
+  .link { color: var(--accent); font-weight: 600; margin-top: 18px; }
   #login { padding: 40px 24px; display: none; flex-direction: column; gap: 14px; }
   #login.on { display: flex; }
   #login input { background: var(--card); border: 0; border-radius: 12px; padding: 14px; font-size: 18px; outline: 0; }
@@ -156,6 +165,18 @@
   <div id="loginmsg" class="muted">Введите личный код из кабинета</div>
   <input id="keyinput" type="password" placeholder="Личный код" autocomplete="current-password">
   <button id="keysave" class="btn" type="button">Войти</button>
+</div>
+
+<!-- вход по ПИН (как в приложении кассы) и первый ПИН после входа по личному коду -->
+<div id="s-pin" class="scr">
+  <div class="top"><span id="p-rest" class="muted" style="font-weight:600"></span></div>
+  <div class="pinbox">
+    <div id="p-title">Введите ПИН-код</div>
+    <div id="p-dots" class="dots"></div>
+    <div id="p-msg" class="muted" style="min-height:20px"></div>
+    <div id="p-pad" class="pinpad"></div>
+    <button id="p-len" type="button" class="link">Запоминать длину ПИН-кода?</button>
+  </div>
 </div>
 
 <!-- заказы -->
@@ -225,7 +246,8 @@
     <div class="muted" style="margin-bottom:8px">«Посадить гостей»: память стола очищается, Катя здоровается и рассказывает о себе.</div>
     <div id="boards" class="boards"></div>
     <div style="height:16px"></div>
-    <button id="logout" class="item" type="button" style="color:var(--bad)">Выйти</button>
+    <button id="lock" class="item" type="button">Сменить официанта (вход по ПИН)</button>
+    <button id="logout" class="item" type="button" style="color:var(--bad)">Выйти с телефона</button>
   </div>
 </div>
 
@@ -668,7 +690,7 @@ function askKey(msg) {
 let KEY = initKey("wkey");
 $("keysave").addEventListener("click", () => {
   KEY = $("keyinput").value.trim(); store("wkey", KEY);
-  $("login").classList.remove("on"); show("s-orders");
+  $("login").classList.remove("on"); showPin("login", "Подключаюсь…"); pinOk = "";
   try { if (ws) { ws.onclose = null; ws.close(); } } catch (e) {}
   connect();
 });
@@ -720,6 +742,53 @@ function closeNotification(id) {
   if (swReg && swReg.getNotifications) swReg.getNotifications({ tag: "req-" + id }).then((ns) => ns.forEach((n) => n.close())).catch(() => {});
 }
 
+
+// ---------- ПИН-код ----------
+// Телефон один раз входит по личному коду из кабинета (или общему паролю ресторана), дальше официант
+// входит по своему ПИН, как в приложении кассы. Первый раз ПИН задаёт сам (можно тот же, что в iikoWaiter).
+let pin = "", pinMode = "login", pinFirst = "", pinOk = "", hasPin = null;
+let pinLen = parseInt(load("pinlen", "0"), 10) || 0;
+function showPin(mode, msg) {
+  pinMode = mode; pin = ""; pinFirst = "";
+  $("p-title").textContent = mode === "set" ? "Придумайте ПИН-код (4–6 цифр)" : "Введите ПИН-код";
+  $("p-msg").textContent = msg || (mode === "set" ? "Можно тот же, что в iikoWaiter" : "");
+  $("p-len").style.display = mode === "login" ? "" : "none";
+  $("p-len").textContent = pinLen ? "Длина ПИН-кода: " + pinLen + " (сбросить)" : "Запоминать длину ПИН-кода?";
+  drawDots();
+  document.querySelectorAll(".scr").forEach((s) => s.classList.toggle("on", s.id === "s-pin"));
+  screen = "s-pin";
+}
+function drawDots() {
+  const d = $("p-dots"); d.innerHTML = "";
+  const n = Math.max(pinLen || 4, pin.length);
+  for (let i = 0; i < n; i++) d.append(el("i", i < pin.length ? "on" : ""));
+}
+function pinKey(k) {
+  if (k === "⌫") pin = pin.slice(0, -1);
+  else if (k === "OK") { if (pin.length >= 4) pinSubmit(); return; }
+  else if (pin.length < 6) pin += k;
+  drawDots();
+  if (pinMode === "login" && pinLen && pin.length === pinLen) pinSubmit();
+}
+function pinSubmit() {
+  if (pinMode === "login") { pinOk = pin; send({ type: "app_login", pin: pin }); return; }
+  if (!pinFirst) { pinFirst = pin; pin = ""; $("p-title").textContent = "Повторите ПИН-код"; drawDots(); return; }
+  if (pin !== pinFirst) { showPin("set", "ПИН-коды не совпали, ещё раз"); return; }
+  pinOk = pin; send({ type: "app_set_pin", pin: pin });
+}
+for (const k of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "OK", "0", "⌫"]) {
+  const b = el("button", "", k); b.type = "button"; if (k === "OK") b.style.fontSize = "18px";
+  b.addEventListener("click", () => pinKey(k)); $("p-pad").append(b);
+}
+$("p-len").addEventListener("click", () => {
+  pinLen = pinLen ? 0 : (pin.length >= 4 ? pin.length : 4); store("pinlen", String(pinLen)); showPin("login");
+});
+$("lock").addEventListener("click", () => { pinOk = ""; showPin("login"); });
+function unlocked(name) {
+  if (name) { myName = name; $("me").textContent = name.trim().charAt(0).toUpperCase(); $("m-name").textContent = name; }
+  show("s-orders"); pollOrders(true);
+}
+
 // ---------- связь ----------
 function connect() {
   ws = new WebSocket(wsUrl(KEY));
@@ -738,7 +807,11 @@ function connect() {
       myName = m.name || ""; cabinetTables = (m.all_tables || []).map(String);
       $("me").textContent = (myName || "О").trim().charAt(0).toUpperCase();
       VAPID = m.vapid || ""; updatePush(); renderWatches(m.watches || []);
-      renderOrders(); askMenu(); pollOrders(true);
+      hasPin = m.has_pin; $("p-rest").textContent = m.restaurant || "";
+      renderOrders(); askMenu();
+      if (pinOk) send({ type: "app_login", pin: pinOk });           // переподключение: тот же официант
+      else if (hasPin === false) showPin("set", "Можно тот же, что в iikoWaiter");
+      else showPin("login");
     } else if (m.type === "request") {
       requests.push(Object.assign({ fresh: true }, m)); renderOrders(); ding();
       setTimeout(() => { const r = requests.find((x) => x.id === m.id); if (r) { r.fresh = false; renderOrders(); } }, 30000);
@@ -746,6 +819,12 @@ function connect() {
       const r = requests.find((x) => x.id === m.id); if (r) { r.taken_by = m.by; renderOrders(); }
     } else if (m.type === "request_done") {
       requests = requests.filter((r) => r.id !== m.id); renderOrders(); closeNotification(m.id);
+    } else if (m.type === "app_login") {
+      if (m.ok) unlocked(m.name);
+      else { pinOk = ""; showPin("login", m.wait ? "Слишком много попыток, подождите " + Math.ceil(m.wait / 60) + " мин" : "Неверный ПИН-код"); }
+    } else if (m.type === "app_set_pin") {
+      if (m.ok) { hasPin = true; toast("ПИН сохранён. Дальше входите по нему."); unlocked(myName); }
+      else { pinOk = ""; showPin("set", m.message); }
     } else if (m.type === "iiko_orders") {
       iikoOrders = m; renderOrders(); if (screen === "s-tables") renderTables();
     } else if (m.type === "iiko_menu") {
@@ -769,8 +848,7 @@ function connect() {
   };
 }
 setFilter(filterMine);
-show("s-orders");
-connect();
+if (KEY) { showPin("login", "Подключаюсь…"); connect(); } else askKey("Первый вход: личный код из кабинета");
 </script>
 </body>
 </html>
