@@ -1291,6 +1291,8 @@ def first_name_of(full, first=""):
 def name_forms(name):
     """Имя в винительном и дательном падеже и пол: «Аня» -> ("Аню", "Ане", True). None — склонять не берёмся."""
     low = name.lower()
+    if low in ("пользователь", "администратор", "админ", "кассир", "менеджер", "официант", "тест", "user", "admin"):
+        return None     # в тестовой iiko официант записан «Пользователь»: «позову вашего официанта Пользователя»
     if low.endswith("ия"):
         return name[:-1] + "ю", name[:-1] + "и", low not in FEMALE_A_EXCEPT
     if low.endswith(("а", "я")):

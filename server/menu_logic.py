@@ -809,6 +809,11 @@ class Assistant:
                                 has_word(toks, "слышно", "слышишь", "слышите") and len(toks) <= 5)
         tech = has_word(toks, "динамик", "микрофон", "звук", "сломал", "глюч", "зависл") or \
             ("не" in toks and has_word(toks, "работа", "слыш", "отвеча", "говори"))
+        if tech and has_word(toks, "микрофон", "слыш") and \
+                not has_word(toks, "динамик", "звук", "сломал", "глюч", "зависл", "отвеча", "говори", "тих", "громк"):
+            # «тест микрофона, работает или не работает?»: раз фразу распознали, микрофон работает
+            return Reply("sound_check", "Слышу вас хорошо, микрофон работает. Спросите про любое блюдо "
+                                        "или скажите, что вы любите.")
         if sound_check and not tech:
             return Reply("sound_check", "Слышу вас хорошо. Спросите про любое блюдо или скажите, что вы любите.")
         if tech and not self.best_dishes([t for t in toks if not t.isdigit() and t not in counting]):
