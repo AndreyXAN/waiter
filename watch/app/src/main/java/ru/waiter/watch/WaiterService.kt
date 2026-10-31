@@ -1,5 +1,6 @@
 package ru.waiter.watch
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,7 +8,9 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Build
@@ -18,6 +21,7 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Base64
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -27,6 +31,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
@@ -50,6 +55,7 @@ class WaiterService : Service() {
     private val seen = mutableSetOf<String>()     // о каких заявках уже вибрировали
     private var netCb: ConnectivityManager.NetworkCallback? = null
     private val onStoreChanged: () -> Unit = { updateStatusNotification() }
+    private lateinit var radio: Radio
 
     private val reconnect = Runnable { connect() }
     private val remind = object : Runnable {
@@ -70,12 +76,11 @@ class WaiterService : Service() {
     override fun onCreate() {
         super.onCreate()
         createChannels()
-        val n = statusNotification()
-        if (Build.VERSION.SDK_INT >= 34) {
-            ServiceCompat.startForeground(this, NOTIF_STATUS, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_STATUS, n)
-        }
+        goForeground(mic = false)
+        radio = Radio(this,
+            sendJson = { Store.online && ws?.send(it) == true },
+            sendBytes = { Store.online && ws?.send(it.toByteString()) == true },
+            onChanged = { Store.changed() })
         Store.listen(onStoreChanged)
         val cm = getSystemService(ConnectivityManager::class.java)
         netCb = object : ConnectivityManager.NetworkCallback() {
@@ -96,11 +101,44 @@ class WaiterService : Service() {
             ACTION_RECONNECT -> { authFailed = false; reconnectNow() }
             ACTION_LOGIN -> login(intent.getStringExtra(EXTRA_PIN) ?: "")
             ACTION_LOGOUT -> logout()
+            ACTION_MIC -> goForeground(mic = true)
+            ACTION_PTT -> radio.toggle()
+            ACTION_STAFF_PLAY -> send(JSONObject().put("type", "staff_audio").put("id", id))
+            ACTION_STAFF_ROUTE -> {
+                val to = intent.getIntExtra(EXTRA_TO, -1)
+                if (send(JSONObject().put("type", "staff_route").put("id", id).put("to", if (to < 0) "all" else to))) {
+                    Store.choice = null
+                    getSystemService(NotificationManager::class.java).cancel(NOTIF_CHOICE)
+                    Store.radioMsg = "Отправляю…"
+                    Store.changed()
+                }
+            }
         }
         return START_STICKY
     }
 
+    /**
+     * Служба на переднем плане. Микрофон Android даёт службе, только если её «подняли» с микрофоном, пока
+     * приложение на экране (при включении часов служба стартует сама и микрофона не получает). Поэтому при
+     * каждом открытии приложения (ACTION_MIC) поднимаемся заново уже с микрофоном.
+     */
+    private fun goForeground(mic: Boolean) {
+        val n = statusNotification()
+        val withMic = mic && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val base = if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0
+        try {
+            if (withMic) {
+                ServiceCompat.startForeground(this, NOTIF_STATUS, n, base or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+                return
+            }
+        } catch (e: Exception) {
+            // Android не разрешил микрофон сейчас — остаёмся без него, рация скажет «тишина»
+        }
+        if (base != 0) ServiceCompat.startForeground(this, NOTIF_STATUS, n, base) else startForeground(NOTIF_STATUS, n)
+    }
+
     override fun onDestroy() {
+        radio.release()
         main.removeCallbacksAndMessages(null)
         Store.unlisten(onStoreChanged)
         netCb?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
@@ -208,6 +246,7 @@ class WaiterService : Service() {
                     Store.requests.forEach { showRequest(it, silent = true) }
                     if (Store.requests.any { it.takenBy.isEmpty() }) alert()
                 }
+                ws?.send(JSONObject().put("type", "staff_history").toString())    // рация: сообщения смены
                 Store.changed()
             }
             "login_fail" -> {
@@ -243,6 +282,60 @@ class WaiterService : Service() {
                 val id = m.optInt("id")
                 Store.requests.removeAll { it.id == id }
                 getSystemService(NotificationManager::class.java).cancel(NOTIF_BASE + id)
+                Store.changed()
+            }
+            // ---------- рация ----------
+            "staff_msg" -> {
+                val s = StaffMsg.from(m)
+                Store.staff.removeAll { it.id == s.id }
+                Store.staff.add(s)
+                while (Store.staff.size > STAFF_KEEP) Store.staff.removeAt(0)
+                if (!s.mine && Store.waiter.isNotEmpty()) {
+                    showStaff(s)
+                    wakeScreen()
+                    vibrate(longArrayOf(0, 150, 100, 150))
+                    radio.beep(ToneGenerator.TONE_PROP_PROMPT)       // в наушник: пришло сообщение
+                }
+                Store.changed()
+            }
+            "staff_history" -> {
+                val arr = m.optJSONArray("items")
+                Store.staff.clear()
+                (0 until (arr?.length() ?: 0)).forEach { Store.staff.add(StaffMsg.from(arr!!.getJSONObject(it))) }
+                while (Store.staff.size > STAFF_KEEP) Store.staff.removeAt(0)
+                Store.changed()
+            }
+            "staff_sent" -> {
+                val to = m.optJSONArray("to_names")
+                val names = (0 until (to?.length() ?: 0)).joinToString { to!!.getString(it) }
+                Store.radioMsg = "Ушло: " + names.ifEmpty { "всем в смене" }
+                radio.beep(ToneGenerator.TONE_PROP_ACK)
+                Store.changed()
+            }
+            "staff_choose" -> {
+                val arr = m.optJSONArray("candidates")
+                Store.choice = StaffChoice(m.optInt("id"), m.optString("text"),
+                    (0 until (arr?.length() ?: 0)).map { arr!!.getJSONObject(it).let { c -> c.optInt("id") to c.optString("name") } })
+                Store.radioMsg = "Кому? Выберите на часах"
+                wakeScreen()
+                vibrate(longArrayOf(0, 300, 150, 300))
+                radio.beep(ToneGenerator.TONE_PROP_PROMPT)
+                showChoice(Store.choice!!)
+                Store.changed()
+            }
+            "staff_audio" -> {
+                val data = try { Base64.decode(m.optString("pcm_b64"), Base64.DEFAULT) } catch (e: Exception) { ByteArray(0) }
+                radio.play(m.optInt("rate", Radio.RATE), data)
+            }
+            "staff_recalled" -> {
+                val id = m.optInt("id")
+                Store.staff.removeAll { it.id == id }
+                getSystemService(NotificationManager::class.java).cancel(NOTIF_STAFF + id)
+                Store.changed()
+            }
+            "staff_error" -> {
+                Store.radioMsg = m.optString("message")
+                radio.beep(ToneGenerator.TONE_PROP_NACK)
                 Store.changed()
             }
             "error" -> if (m.optString("where") == "auth") {
@@ -358,6 +451,48 @@ class WaiterService : Service() {
         }
     }
 
+    /** Сообщение рации: уведомление с кнопкой «Прослушать» (голос — в наушник). */
+    private fun showStaff(s: StaffMsg) {
+        val body = s.text.ifEmpty { "Голосовое сообщение" } + if (s.table.isNotEmpty()) " · стол ${s.table}" else ""
+        val b = NotificationCompat.Builder(this, CH_REQ)
+            .setSmallIcon(R.drawable.ic_bell)
+            .setContentTitle("Рация · " + s.title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openApp())
+            .setAutoCancel(true)
+        if (s.audio) b.addAction(0, "Прослушать", action(ACTION_STAFF_PLAY, s.id, 3))
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_STAFF + s.id, b.build())
+        } catch (e: SecurityException) {
+        }
+    }
+
+    /** Тёзки в смене: кому отправить — кнопками прямо в уведомлении (и на главном экране). */
+    private fun showChoice(c: StaffChoice) {
+        val b = NotificationCompat.Builder(this, CH_REQ)
+            .setSmallIcon(R.drawable.ic_bell)
+            .setContentTitle("Рация: кому?")
+            .setContentText(c.text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(c.text))
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setContentIntent(openApp())
+            .setAutoCancel(true)
+        c.candidates.take(3).forEachIndexed { i, (to, name) ->
+            b.addAction(0, name, PendingIntent.getService(this, c.id * 10 + 4 + i,
+                Intent(this, WaiterService::class.java).setAction(ACTION_STAFF_ROUTE)
+                    .putExtra(EXTRA_ID, c.id).putExtra(EXTRA_TO, to),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT))
+        }
+        try {
+            getSystemService(NotificationManager::class.java).notify(NOTIF_CHOICE, b.build())
+        } catch (e: SecurityException) {
+        }
+    }
+
     private fun alert(urgent: Boolean = false) {
         wakeScreen()
         vibrate(if (urgent) longArrayOf(0, 600, 200, 600, 200, 600, 200, 600)
@@ -407,8 +542,16 @@ class WaiterService : Service() {
         const val ACTION_RECONNECT = "ru.waiter.watch.RECONNECT"
         const val ACTION_LOGIN = "ru.waiter.watch.LOGIN"
         const val ACTION_LOGOUT = "ru.waiter.watch.LOGOUT"
+        const val ACTION_MIC = "ru.waiter.watch.MIC"
+        const val ACTION_PTT = "ru.waiter.watch.PTT"
+        const val ACTION_STAFF_PLAY = "ru.waiter.watch.STAFF_PLAY"
+        const val ACTION_STAFF_ROUTE = "ru.waiter.watch.STAFF_ROUTE"
         const val EXTRA_ID = "id"
         const val EXTRA_PIN = "pin"
+        const val EXTRA_TO = "to"
+        private const val NOTIF_STAFF = 5000
+        private const val NOTIF_CHOICE = 4999
+        private const val STAFF_KEEP = 30
         private const val CH_REQ = "requests"
         private const val CH_STATUS = "status"
         private const val NOTIF_STATUS = 1
@@ -416,10 +559,11 @@ class WaiterService : Service() {
         private const val REMIND_MS = 60_000L
         private const val REMINDERS = 3
 
-        fun start(ctx: Context, action: String? = null, id: Int = -1, pin: String? = null) {
+        fun start(ctx: Context, action: String? = null, id: Int = -1, pin: String? = null, to: Int? = null) {
             val i = Intent(ctx, WaiterService::class.java)
             if (action != null) i.setAction(action).putExtra(EXTRA_ID, id)
             if (pin != null) i.putExtra(EXTRA_PIN, pin)
+            if (to != null) i.putExtra(EXTRA_TO, to)
             ContextCompat.startForegroundService(ctx, i)
         }
     }
