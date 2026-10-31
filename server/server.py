@@ -98,6 +98,10 @@ except ImportError:
 from llm import YandexLLM, GigaChatLLM, spoken_limit, check_chat, trim_spoken
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
     TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY, action, portions
+try:
+    import staff_voice           # рация официантов
+except ImportError:              # автообновление копирует новый файл только со следующей версии своего списка
+    staff_voice = None
 
 STT_ENDPOINT = "stt.api.cloud.yandex.net:443"
 TTS_ENDPOINT = "tts.api.cloud.yandex.net:443"
@@ -122,7 +126,8 @@ AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
 WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe",
-               "watch_login", "watch_logout", "iiko_menu", "iiko_order", "iiko_orders", "app_login", "app_set_pin"}
+               "watch_login", "watch_logout", "iiko_menu", "iiko_order", "iiko_orders", "app_login", "app_set_pin",
+               "voice_start", "voice_end", "staff_text", "staff_route", "staff_audio", "staff_recall", "staff_history"}
 
 
 def connection_path(ws, path=None):
@@ -552,6 +557,26 @@ class Yandex:
         seconds = sent["bytes"] / (rate_hz * 2)
         usage.stt(seconds)
         log(f"   распознавание: {seconds:.1f} с звука; {usage.today_text()}")
+        return " ".join(normalized or finals).strip()
+
+    async def recognize_pcm(self, pcm, rate_hz):
+        """Голосовое сообщение рации целиком (PCM 16 бит моно): весь текст, все фразы, а не только первая."""
+        p = self.stt_pb2
+        step = rate_hz * 2 // 5          # куски по 0,2 с
+
+        async def requests():
+            yield p.StreamingRequest(session_options=self.stt_options(rate_hz))
+            for i in range(0, len(pcm), step):
+                yield p.StreamingRequest(chunk=p.AudioChunk(data=pcm[i:i + step]))
+
+        finals, normalized = [], []
+        async for resp in self.stt_stub.RecognizeStreaming(requests(), metadata=self.md):
+            ev = resp.WhichOneof("Event")
+            if ev == "final" and resp.final.alternatives and resp.final.alternatives[0].text.strip():
+                finals.append(resp.final.alternatives[0].text)
+            elif ev == "final_refinement" and resp.final_refinement.normalized_text.alternatives:
+                normalized.append(resp.final_refinement.normalized_text.alternatives[0].text)
+        usage.stt(len(pcm) / (rate_hz * 2))
         return " ".join(normalized or finals).strip()
 
     # ---- TTS ----
@@ -1135,6 +1160,115 @@ async def requests_remind():
 
 async def watches_changed(rid):
     await broadcast_waiters({"type": "watches", "list": watches_of(rid)}, rid)
+
+
+# --------------------------------------------------------------------------
+# Рация официантов: голосовое (или текст) -> распознавание -> кому (staff_voice.py) -> доставка
+# --------------------------------------------------------------------------
+# Официант жмёт кнопку на наушнике или в приложении, говорит, жмёт ещё раз: «voice_start», звук (PCM 16 бит моно),
+# «voice_end». Сервер распознаёт речь, по имени в начале фразы находит адресата среди тех, кто сейчас в смене
+# (вошёл по ПИН на часах или в приложении), и отправляет ему текст и звук. Имени нет — всем в смене;
+# два человека с одним именем и уточнить нечем — отправитель выбирает сам (staff_choose -> staff_route).
+# Сообщения и звук живут в памяти сервера до конца смены (после перезапуска пусто).
+staff_on = {}              # соединение -> {"id": официант кабинета, "name", "rid"}: кто в смене и где его часы/телефон
+staff_msgs = []            # сообщения смены (без звука)
+staff_audio = {}           # id сообщения -> (частота, PCM)
+staff_pending = {}         # id -> сообщение, ждёт, кому из тёзок его отправить
+_staff_counter = [0]
+STAFF_MAX_S = 60           # самое длинное голосовое
+STAFF_KEEP_S = 16 * 3600
+STAFF_RECALL_S = 120       # «Отменить» отправленное — в течение 2 минут
+
+
+def staff_set(ws, wid, name, rid):
+    if wid:
+        staff_on[ws] = {"id": wid, "name": name or "", "rid": rid}
+
+
+def staff_roster(rid):
+    """Кто сейчас в смене ресторана: [{"id", "name", "first"}] без повторов (часы и телефон одного человека)."""
+    seen = {}
+    for v in staff_on.values():
+        if v["rid"] == rid and v["id"] not in seen:
+            seen[v["id"]] = {"id": v["id"], "name": v["name"]}
+    return list(seen.values())
+
+
+def staff_public(m):
+    return {k: m[k] for k in ("id", "from", "from_id", "to", "to_names", "text", "table", "ts", "time", "audio")}
+
+
+def staff_visible(m, wid):
+    return m["from_id"] == wid or not m["to"] or wid in m["to"]
+
+
+async def staff_new(ws, rid, wid, who, text, pcm=None, rate=16000):
+    """Новое сообщение рации от официанта wid: кому, и либо доставить, либо спросить, кому из тёзок."""
+    route = staff_voice.resolve(text, staff_roster(rid), wid)
+    _staff_counter[0] += 1
+    m = {"id": _staff_counter[0], "rid": rid, "from": who, "from_id": wid, "to": [], "to_names": [],
+         "text": text, "table": route["table"], "ts": time.time(), "time": time.strftime("%H:%M"), "audio": bool(pcm)}
+    if pcm:
+        staff_audio[m["id"]] = (rate, bytes(pcm))
+    if route["choose"]:
+        staff_pending[m["id"]] = m
+        names = {p["id"]: p["name"] for p in staff_roster(rid)}
+        log(f"Рация: {who} — «{text}»: тёзки {[names.get(i) for i in route['choose']]}, спрашиваем, кому")
+        await send_json(ws, {"type": "staff_choose", "id": m["id"], "text": text,
+                             "candidates": [{"id": i, "name": names.get(i, "?")} for i in route["choose"]]})
+        return
+    await staff_deliver(ws, m, route["to"])
+
+
+async def staff_deliver(ws, m, to_ids):
+    names = {p["id"]: p["name"] for p in staff_roster(m["rid"])}
+    m["to"], m["to_names"] = list(to_ids), [names.get(i, "?") for i in to_ids]
+    staff_msgs.append(m)
+    now = time.time()
+    while staff_msgs and (len(staff_msgs) > 500 or now - staff_msgs[0]["ts"] > STAFF_KEEP_S):
+        staff_audio.pop(staff_msgs.pop(0)["id"], None)
+    data = json.dumps(dict(staff_public(m), type="staff_msg"), ensure_ascii=False)
+    reached = set()
+    for w, v in list(staff_on.items()):
+        if v["rid"] == m["rid"] and staff_visible(m, v["id"]):
+            try:
+                await w.send(data)
+                if v["id"] != m["from_id"]:
+                    reached.add(v["id"])
+            except Exception:
+                pass
+    whom = ", ".join(m["to_names"]) or "всем в смене"
+    log(f"Рация: {m['from']} -> {whom}" + (f" (стол {m['table']})" if m["table"] else "")
+        + f": «{m['text'] or 'голосовое'}»; на связи получили: {len(reached)}")
+    await send_json(ws, {"type": "staff_sent", "id": m["id"], "to_names": m["to_names"], "text": m["text"],
+                         "table": m["table"], "reached": len(reached)})
+    if webpush:
+        asyncio.create_task(webpush.notify_staff(m))
+
+
+def staff_get_audio(m_id, wid, rid):
+    """Звук сообщения — только тем, кому оно видно."""
+    m = next((x for x in staff_msgs if x["id"] == m_id and x["rid"] == rid), None)
+    if not m or not staff_visible(m, wid) or m_id not in staff_audio:
+        return None
+    rate, pcm = staff_audio[m_id]
+    return {"type": "staff_audio", "id": m_id, "rate": rate, "pcm_b64": base64.b64encode(pcm).decode("ascii")}
+
+
+async def staff_recall(m_id, wid, rid):
+    m = next((x for x in staff_msgs if x["id"] == m_id and x["rid"] == rid and x["from_id"] == wid), None)
+    if not m or time.time() - m["ts"] > STAFF_RECALL_S:
+        return False
+    staff_msgs.remove(m)
+    staff_audio.pop(m_id, None)
+    for w, v in list(staff_on.items()):
+        if v["rid"] == rid:
+            try:
+                await send_json(w, {"type": "staff_recalled", "id": m_id})
+            except Exception:
+                pass
+    log(f"Рация: {m['from']} отменил(а) сообщение {m_id}")
+    return True
 
 
 async def devices_changed():
@@ -1837,6 +1971,23 @@ class WebPush:
         log(f"Push: заявка {req['id']} (стол {req['table']})" + (f", напоминание {reminder}" if reminder else "")
             + f" — {len(subs) - len(bad)} из {len(subs)} телефонов"
             + (f"; ошибки: {', '.join(bad)}" if bad else "") + (f"; удалено устаревших подписок: {len(gone)}" if gone else ""))
+
+    async def notify_staff(self, m):
+        """Push о сообщении рации: адресатам (или всем в смене, кроме отправителя) на телефоны."""
+        subs = {ep: s for ep, s in self.subs.items() if s.get("rid") == m["rid"] and s.get("waiter_id")
+                and s["waiter_id"] != m["from_id"] and (not m["to"] or s["waiter_id"] in m["to"])}
+        if not subs:
+            return
+        body = (m["text"] or "Голосовое сообщение") + (f" · стол {m['table']}" if m["table"] else "")
+        payload = json.dumps({"title": f"Рация · {m['from']}" + ("" if m["to"] else " (всем)"), "body": body,
+                              "tag": f"staff-{m['id']}", "url": "/waiter"}, ensure_ascii=False).encode()
+        results = await asyncio.gather(*[asyncio.to_thread(self.send_one, ep, s, payload) for ep, s in subs.items()],
+                                       return_exceptions=True)
+        gone = [ep for ep, code in zip(subs, results) if code in (404, 410)]
+        for ep in gone:
+            self.subs.pop(ep, None)
+        if gone:
+            self.save()
 
 
 webpush = None
@@ -2705,6 +2856,7 @@ async def handle(ws, path=None):
     rx = {"bytes": 0, "pcm": bytearray()}   # звук текущего хода (копия до 20 с, для разбора нераспознанного)
     role = {"v": ""}
     test_tables = set()                     # столы «тест-…» этой проверки (ключ журнала)
+    voice = {"buf": None, "rate": 16000}    # рация: идёт запись голосового официанта
 
     def my_table(v):
         """Ключ стола по номеру из сообщения; плата с ключом из кабинета всегда за своим столом."""
@@ -2834,6 +2986,10 @@ async def handle(ws, path=None):
     try:
         async for message in ws:
             if isinstance(message, (bytes, bytearray)):
+                if voice["buf"] is not None:          # голосовое рации, а не разговор с Катей
+                    if len(voice["buf"]) < STAFF_MAX_S * voice["rate"] * 2:
+                        voice["buf"] += message
+                    continue
                 if queue is not None:
                     queue.put_nowait(bytes(message))
                     rx["bytes"] += len(message)
@@ -2930,6 +3086,7 @@ async def handle(ws, path=None):
                 if role["v"] == "waiter":
                     waiters.add(ws)
                     waiter_rid[ws] = rest
+                    staff_set(ws, waiter_id, who, rest)       # вошёл по личному коду: сразу в смене для рации
                     if msg.get("watch"):
                         # общие часы ресторана: кто их носит, скажет PIN (watch_login)
                         watch_wearer[ws] = {"watch": str(msg["watch"])[:12], "name": ""}
@@ -3106,6 +3263,7 @@ async def handle(ws, path=None):
                 who, waiter_id = w["name"], w["id"]
                 watch_wearer[ws] = {"watch": watch, "name": who}
                 log(f"Часы {watch}: вошёл официант {who}")
+                staff_set(ws, waiter_id, who, rest)
                 await send_json(ws, {"type": "login_ok", "name": who})
                 await watches_changed(rest)
 
@@ -3126,6 +3284,7 @@ async def handle(ws, path=None):
                 _pin_fails.pop(lock, None)
                 who, waiter_id = w["name"], w["id"]
                 log(f"Приложение официанта: вошёл {who} по ПИН")
+                staff_set(ws, waiter_id, who, rest)
                 await send_json(ws, {"type": "app_login", "ok": True, "name": who})
 
             elif kind == "app_set_pin":
@@ -3156,6 +3315,7 @@ async def handle(ws, path=None):
                 if watch_wearer.get(ws, {}).get("name"):
                     log(f"Часы {watch_wearer[ws]['watch']}: {watch_wearer[ws]['name']} сдал(а) часы")
                     watch_wearer[ws]["name"] = ""
+                staff_on.pop(ws, None)
                 who, waiter_id = "", None
                 await send_json(ws, {"type": "logout_ok"})
                 await watches_changed(rest)
@@ -3195,6 +3355,54 @@ async def handle(ws, path=None):
                     sessions.save()
                     log(f"Стол {t_c}: корзина на планшете: {cart_line(items) or 'пусто'}")
 
+            elif kind in ("voice_start", "voice_end", "staff_text", "staff_route", "staff_audio", "staff_recall",
+                          "staff_history"):
+                # рация официантов: только тот, кто вошёл по ПИН или личному коду (сервер знает, кто говорит)
+                if staff_voice is None:
+                    await send_json(ws, {"type": "staff_error", "message": "Рация включится после следующего обновления сервера."})
+                    voice["buf"] = None
+                elif not waiter_id or rest is None:
+                    await send_json(ws, {"type": "staff_error", "message": "Войдите по ПИН, чтобы пользоваться рацией."})
+                    voice["buf"] = None
+                elif kind == "voice_start":
+                    try:
+                        voice["rate"] = min(max(int(msg.get("rate") or 16000), 8000), 48000)
+                    except (TypeError, ValueError):
+                        voice["rate"] = 16000
+                    voice["buf"] = bytearray()
+                elif kind == "voice_end":
+                    pcm, voice["buf"] = voice["buf"], None
+                    if not pcm or len(pcm) < voice["rate"] * 2 * 0.3:      # меньше 0,3 с — случайное нажатие
+                        await send_json(ws, {"type": "staff_error", "message": "Слишком коротко, ничего не отправлено."})
+                        continue
+                    text = ""
+                    if yandex.enabled:
+                        try:
+                            text = await yandex.recognize_pcm(bytes(pcm), voice["rate"])
+                        except grpc.aio.AioRpcError as err:
+                            log("Рация: ошибка распознавания:", explain_grpc_error(err))
+                    await staff_new(ws, rest, waiter_id, who, text, pcm, voice["rate"])
+                elif kind == "staff_text":
+                    text = str(msg.get("text") or "").strip()[:500]
+                    if text:
+                        await staff_new(ws, rest, waiter_id, who, text)
+                elif kind == "staff_route":
+                    # отправитель выбрал, кому из тёзок (или "all" — всем)
+                    m = staff_pending.pop(msg.get("id"), None)
+                    if m and m["from_id"] == waiter_id:
+                        to = msg.get("to")
+                        await staff_deliver(ws, m, [] if to == "all" else [to])
+                elif kind == "staff_audio":
+                    got = staff_get_audio(msg.get("id"), waiter_id, rest)
+                    await send_json(ws, got or {"type": "staff_error", "message": "Голосового уже нет."})
+                elif kind == "staff_recall":
+                    ok = await staff_recall(msg.get("id"), waiter_id, rest)
+                    if not ok:
+                        await send_json(ws, {"type": "staff_error", "message": "Отменить уже нельзя."})
+                elif kind == "staff_history":
+                    await send_json(ws, {"type": "staff_history", "items": [
+                        staff_public(m) for m in staff_msgs if m["rid"] == rest and staff_visible(m, waiter_id)]})
+
             elif kind == "history":
                 t_h = my_table(msg["table"]) if "table" in msg else table
                 await send_json(ws, for_waiter({"type": "history", "table": t_h, "items": sessions.get(t_h)["history"]}))
@@ -3210,6 +3418,7 @@ async def handle(ws, path=None):
             stt_task.cancel()
         waiters.discard(ws)
         waiter_rid.pop(ws, None)
+        staff_on.pop(ws, None)
         if watch_wearer.pop(ws, None) is not None:
             await watches_changed(rest)
         admins.discard(ws)
