@@ -173,6 +173,7 @@ async def run(port, keys):
     await d2.wait("reply")
     q2 = await w2.wait("request")
     check(q2 and q2["table"] == "3", "заявка стола 3 пришла официанту ресторана 2 (номер, не ключ)")
+    check(q2 and abs(q2.get("ts", 0) - time.time()) < 60, "у заявки точное время (таймер «ждёт N мин»)")
     await asyncio.sleep(0.3)
     check(not w1.kinds("request") and not wl.kinds("request"), "официантам ресторана 1 заявка ресторана 2 не пришла")
 
@@ -181,7 +182,11 @@ async def run(port, keys):
     await asyncio.sleep(0.3)
     check(not w1.kinds("request_done"), "официант ресторана 2 не закрывает заявку ресторана 1")
     await w1.send({"type": "request_done", "id": q1["id"]})
-    check(await wl.wait("request_done") is not None, "официант ресторана 1 закрыл свою заявку")
+    dn = await wl.wait("request_done")
+    check(dn is not None, "официант ресторана 1 закрыл свою заявку")
+    done = (dn or {}).get("done") or {}
+    check(done.get("how") == "выполнено" and done.get("by") == "Офик 1" and done.get("table") == "5",
+          "закрытая заявка ушла в историю смены: %s" % done)
 
     # история и посадка гостей ресторана 2: номер стола своего ресторана
     await w2.send({"type": "history", "table": "3"})
@@ -194,6 +199,26 @@ async def run(port, keys):
     await w1.send({"type": "history", "table": "3"})
     h = await w1.wait("history")
     check(h and not h["items"], "официант ресторана 1 не видит историю стола 3 ресторана 2")
+
+    # история смены приходит при входе; только своего ресторана
+    w2c = await connect(port, keys[2]["waiter"])
+    await w2c.send({"type": "hello", "role": "waiter"})
+    i2c = await w2c.wait("waiter_init")
+    hist = {x["id"]: x for x in (i2c or {}).get("history", [])}
+    check(q2 and hist.get(q2["id"], {}).get("how") == "посадили новых гостей" and hist[q2["id"]]["table"] == "3"
+          and q1["id"] not in hist and abs(i2c.get("now", 0) - time.time()) < 60,
+          "история смены при входе: заявка стола 3 закрыта посадкой гостей, чужих заявок нет")
+    # заявку никто не принял: напоминание, потом всем (здесь сроки 1 и 2 с вместо 3 и 6 минут)
+    await d2.send({"type": "text", "text": "Позовите официанта"})
+    await d2.wait("reply")
+    q3 = await w2c.wait("request")
+    r1 = await w2c.wait("request_remind", 8, pred=lambda m: q3 and m["id"] == q3["id"] and m["level"] == 1)
+    r2 = await w2c.wait("request_remind", 8, pred=lambda m: q3 and m["id"] == q3["id"] and m["level"] == 2)
+    check(r1 and r2, "заявку не приняли: напоминание, затем «никто не подошёл» всем официантам")
+    await w2c.send({"type": "request_take", "id": q3["id"]})
+    await w2c.wait("request_taken")
+    await w2c.send({"type": "request_done", "id": q3["id"]})
+    await w2c.wait("request_done")
 
     # старая плата с общим паролем: ресторан 1 (первый в кабинете), стол как прислала
     dl = await connect(port, "dev-legacy")
@@ -390,7 +415,14 @@ async def run_iiko(port, keys, db):
           and sent[0]["items"][0]["comment"] == "без пармезана" and sent[0]["items"][1]["amount"] == 0.3,
           "блюда добавлены в заказ стола «Тест 1», открытый этим официантом: 2 порции с комментарием и 0,3 весового")
     check(not [p for p, _ in FakeIiko.calls if p == "/api/1/order/create"], "новых заказов в iiko не создано")
-    check(await w.wait("request_done") is not None, "заявка Кати закрыта после отправки в iiko")
+    dn = await w.wait("request_done")
+    check(dn is not None and (dn.get("done") or {}).get("how") == "отправлено в iiko",
+          "заявка Кати закрыта после отправки в iiko и записана в историю")
+    await w.send({"type": "iiko_orders"})
+    o = await w.wait("iiko_orders")
+    mine = {x["table"]: x.get("me") for x in (o or {}).get("orders", [])}
+    check(mine == {"Тест 1": True, "Италия 5": False} and [h["name"] for h in o.get("halls", [])] == ["Тест", "Италия"],
+          "вкладка «Столы»: свой заказ отмечен, залы iiko переданы: %s" % mine)
     # стол открыт в iiko официантом Офик 1: новая заявка Кати знает, кто ведёт стол
     w.got = [m for m in w.got if m.get("type") != "request"]
     await d.send({"type": "cart", "items": [{"id": str(ds[0]["id"]) if ds else "0", "qty": 1}]})
@@ -533,7 +565,8 @@ def main():
         keys = make_cabinet(tmp)
         print("Кабинет с двумя ресторанами")
         port = free_port()
-        procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server", LAMP_KEYS_WATCH_S="1"))
+        procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server", LAMP_KEYS_WATCH_S="1",
+                                  REQUEST_REMIND_S="1", REQUEST_ESCALATE_S="2", REMIND_CHECK_S="0.3"))
         asyncio.run(run(port, keys))
         print("Светильник, привязанный с телефона")
         asyncio.run(run_lamp(port, os.path.join(tmp, "cabinet", "cabinet.db")))

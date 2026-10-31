@@ -1017,6 +1017,15 @@ waiters = set()      # соединения приложений официан�
 waiter_rid = {}      # соединение официанта -> ресторан
 open_requests = []   # заявки, которые официант ещё не отметил выполненными (table — ключ стола)
 _req_counter = [0]
+done_requests = []   # закрытые заявки смены для вкладки «История» (только в памяти: после перезапуска пусто)
+HISTORY_MAX = 500          # закрытых заявок храним не больше
+HISTORY_S = 16 * 3600      # и не старше смены
+# Заявку никто не принял: через REMIND_S повторный push тем же официантам, через ESCALATE_S — всем официантам
+# ресторана («никто не подошёл»). 0 — выключено. Отзывы гостей не напоминаем: ответа на них не ждут.
+REQUEST_REMIND_S = int(os.environ.get("REQUEST_REMIND_S", "180"))
+REQUEST_ESCALATE_S = int(os.environ.get("REQUEST_ESCALATE_S", "360"))
+REMIND_CHECK_S = float(os.environ.get("REMIND_CHECK_S", "15"))
+REMIND_KINDS = {"guests", "call_waiter", "bill", "order", "service", "cancel"}
 watch_wearer = {}    # соединение общих часов -> {"watch": номер часов, "name": кто вошёл по PIN ("" — никто)}
 _pin_fails = {}      # (ресторан, часы или "*") -> [неверных PIN, время последней ошибки]
 PIN_MAX_FAILS = 5    # столько ошибок подряд на одних часах, и они ждут PIN_LOCK_S
@@ -1081,6 +1090,49 @@ def requests_of(rid):
     return [for_waiter(r) for r in open_requests if key_rid(r["table"]) == rid]
 
 
+def history_of(rid):
+    """Закрытые заявки смены ресторана (старые сначала) для вкладки «История»."""
+    return [for_waiter(h) for h in done_requests if key_rid(h["table"]) == rid]
+
+
+async def close_request(r, how, by=""):
+    """Заявка закрыта (официант выполнил, отправил в iiko, стол открыли или закрыли в iiko …): убрать из открытых,
+    записать в историю смены и сообщить всем официантам ресторана."""
+    if r in open_requests:
+        open_requests.remove(r)
+    now = time.time()
+    h = {"id": r["id"], "table": r["table"], "kind": r["kind"], "text": r.get("text") or "", "time": r.get("time", ""),
+         "ts": r.get("ts", now), "done_ts": now, "how": how, "by": by or r.get("taken_by") or ""}
+    done_requests.append(h)
+    while done_requests and (len(done_requests) > HISTORY_MAX or now - done_requests[0]["done_ts"] > HISTORY_S):
+        done_requests.pop(0)
+    await broadcast_waiters({"type": "request_done", "id": r["id"], "by": h["by"], "how": how, "done": for_waiter(h)},
+                            key_rid(r["table"]))
+
+
+async def requests_remind():
+    """Раз в REMIND_CHECK_S: заявки, которые никто не принял, напоминаем (push ещё раз), а долгие — всем официантам."""
+    while True:
+        await asyncio.sleep(REMIND_CHECK_S)
+        now = time.time()
+        for r in list(open_requests):
+            if r["kind"] not in REMIND_KINDS or r.get("taken_by"):
+                continue
+            age, level = now - r.get("ts", now), r.get("reminded", 0)
+            if REQUEST_ESCALATE_S and age >= REQUEST_ESCALATE_S and level < 2:
+                level = 2
+            elif REQUEST_REMIND_S and age >= REQUEST_REMIND_S and level < 1:
+                level = 1
+            else:
+                continue
+            r["reminded"] = level
+            log(f"Заявка {r['id']} (стол {r['table']}) ждёт {int(age // 60)} мин: "
+                + ("напоминание всем официантам" if level == 2 else "напоминание"))
+            await broadcast_waiters({"type": "request_remind", "id": r["id"], "level": level}, key_rid(r["table"]))
+            if webpush:
+                asyncio.create_task(webpush.notify_request(r, level))
+
+
 async def watches_changed(rid):
     await broadcast_waiters({"type": "watches", "list": watches_of(rid)}, rid)
 
@@ -1093,7 +1145,7 @@ async def devices_changed():
 async def new_request(table, kind, text, guest="", items=None):
     _req_counter[0] += 1
     req = {"id": _req_counter[0], "table": table, "kind": kind, "text": text, "guest": guest,
-           "time": time.strftime("%H:%M:%S")}
+           "time": time.strftime("%H:%M:%S"), "ts": time.time()}
     if items:
         # блюда заказа: приложение официанта откроет по ним заказ для iiko
         req["items"] = [{"name": str(it.get("name") or ""), "qty": int(it.get("qty") or 1),
@@ -1188,10 +1240,14 @@ def iiko_orders_for(rid, waiter_id=None):
     except iiko.IikoError as err:
         return {"on": False, "message": str(err)}
     hall_of = {t["label"]: h["name"] for h in halls for t in h["tables"]}
-    out = [dict(o, table=labels[o["table_id"]], hall=hall_of.get(labels[o["table_id"]], ""))
+    my_staff = cabinet.waiter_iiko_id(waiter_id) if waiter_id else ""
+    # me — заказ открыл в iiko этот официант (его сотрудник iiko, связь — в кабинете)
+    out = [dict(o, table=labels[o["table_id"]], hall=hall_of.get(labels[o["table_id"]], ""),
+                me=bool(my_staff) and o["waiter_id"] == my_staff)
            for o in orders if o["table_id"] in labels]
     mine = sorted(cabinet.waiter_tables(waiter_id)) if waiter_id else []
-    return {"on": True, "orders": out, "mine": mine}
+    return {"on": True, "orders": out, "mine": mine,
+            "halls": [{"name": h["name"], "tables": [t["label"] for t in h["tables"]]} for h in halls]}
 
 
 def iiko_table_waiter(rid, number):
@@ -1473,8 +1529,7 @@ async def guests_arrived(table):
     sessions.reset(table)
     _iiko_was_open.discard(str(table))
     for r in [r for r in open_requests if str(r["table"]) == str(table)]:
-        open_requests.remove(r)
-        await broadcast_waiters({"type": "request_done", "id": r["id"]}, key_rid(table))
+        await close_request(r, "новые гости за столом")
     await new_request(table, "guests", "Гости сели за стол и ждут официанта")
     log(f"Стол {key_number(table)}: новые гости, всем официантам ушло «гости сели»")
     return True
@@ -1522,15 +1577,13 @@ async def iiko_watch_restaurant(rid):
         key = table_key(rid, number)
         _iiko_was_open.add(key)
         for r in [r for r in open_requests if r["kind"] == "guests" and str(r["table"]) == key]:
-            open_requests.remove(r)
             log(f"Стол {number}: официант {waiter or '?'} открыл заказ в iiko, вызов «гости сели» снят")
-            await broadcast_waiters({"type": "request_done", "id": r["id"], "by": waiter or ""}, rid)
+            await close_request(r, "стол открыт в iiko", waiter or "")
     for key in [k for k in _iiko_was_open if key_rid(k) == rid and key_number(k) not in opened]:
         _iiko_was_open.discard(key)
         sessions.reset(key)
         for r in [r for r in open_requests if str(r["table"]) == key and r["kind"] != "guests"]:
-            open_requests.remove(r)
-            await broadcast_waiters({"type": "request_done", "id": r["id"]}, rid)
+            await close_request(r, "заказ стола закрыт в iiko")
         log(f"Стол {key_number(key)}: заказ в iiko закрыт, стол ждёт новых гостей (память стола очищена)")
 
 
@@ -1758,15 +1811,18 @@ class WebPush:
                 chosen[ep] = s
         return chosen or mine
 
-    async def notify_request(self, req):
+    async def notify_request(self, req, reminder=0):
+        """Push о заявке. reminder: 0 — новая, 1 — напоминание тем же официантам, 2 — никто не подошёл: всем."""
         number = key_number(req["table"])
-        if req["kind"] == "guests":     # гости сели, стол ничей: всем официантам ресторана, кто в приложении
+        if req["kind"] == "guests" or reminder >= 2:     # стол ничей или ждут долго: всем официантам ресторана
             subs = {ep: s for ep, s in self.subs.items() if s.get("rid") == key_rid(req["table"])}
         else:
             subs = self.targets(key_rid(req["table"]), number, req.get("waiter_id"))
         if not subs:
             return
-        payload = json.dumps({"title": f"Стол {number} · {PUSH_KIND.get(req['kind'], req['kind'])}",
+        mins = int((time.time() - req.get("ts", time.time())) // 60)
+        prefix = {1: f"Ждут {mins} мин · ", 2: f"Никто не подошёл {mins} мин · "}.get(reminder, "")
+        payload = json.dumps({"title": f"{prefix}Стол {number} · {PUSH_KIND.get(req['kind'], req['kind'])}",
                               "body": re.sub(r"^заказ:\s*", "", req.get("text") or ""),
                               "tag": f"req-{req['id']}", "id": req["id"], "url": "/waiter"},
                              ensure_ascii=False).encode()
@@ -1778,7 +1834,8 @@ class WebPush:
             self.subs.pop(ep, None)
         if gone:
             self.save()
-        log(f"Push: заявка {req['id']} (стол {req['table']}) — {len(subs) - len(bad)} из {len(subs)} телефонов"
+        log(f"Push: заявка {req['id']} (стол {req['table']})" + (f", напоминание {reminder}" if reminder else "")
+            + f" — {len(subs) - len(bad)} из {len(subs)} телефонов"
             + (f"; ошибки: {', '.join(bad)}" if bad else "") + (f"; удалено устаревших подписок: {len(gone)}" if gone else ""))
 
 
@@ -2877,6 +2934,7 @@ async def handle(ws, path=None):
                         # общие часы ресторана: кто их носит, скажет PIN (watch_login)
                         watch_wearer[ws] = {"watch": str(msg["watch"])[:12], "name": ""}
                     await send_json(ws, {"type": "waiter_init", "requests": requests_of(rest),
+                                         "history": history_of(rest), "now": time.time(),
                                          "tables": [key_number(k) for k in tables_of(rest)], "name": who,
                                          "all_tables": cabinet.table_numbers(rest) if rest is not None else [],
                                          "watches": watches_of(rest),
@@ -2945,8 +3003,7 @@ async def handle(ws, path=None):
                 sessions.reset(t_new)
                 gone = [r for r in open_requests if str(r["table"]) == t_new]
                 for r in gone:
-                    open_requests.remove(r)
-                    await broadcast_waiters({"type": "request_done", "id": r["id"]}, rest)
+                    await close_request(r, "посадили новых гостей", who)
                 text = seat_welcome()
                 dev = devices.get(t_new)
                 announced, reason = False, ""
@@ -2972,10 +3029,12 @@ async def handle(ws, path=None):
 
             elif kind == "request_done":
                 rid = msg.get("id")
-                for r in [r for r in open_requests if r["id"] == rid and key_rid(r["table"]) == rest]:
-                    open_requests.remove(r)
+                found = [r for r in open_requests if r["id"] == rid and key_rid(r["table"]) == rest]
+                for r in found:
                     log(f"Заявка {rid} (стол {r['table']}) выполнена")
-                await broadcast_waiters({"type": "request_done", "id": rid}, rest)
+                    await close_request(r, "выполнено", who)
+                if not found:           # уже закрыта (другим официантом): пусть исчезнет и здесь
+                    await broadcast_waiters({"type": "request_done", "id": rid}, rest)
 
             elif kind == "iiko_menu":
                 # приложение официанта: меню iiko для заказа
@@ -3011,10 +3070,12 @@ async def handle(ws, path=None):
                 if ok:
                     _iiko_cache.pop(("orders", cabinet.iiko_org(rest)), None)     # новый заказ сразу виден
                 if ok and rid_req is not None:
-                    for r in [r for r in open_requests if r["id"] == rid_req and key_rid(r["table"]) == rest]:
-                        open_requests.remove(r)
+                    found = [r for r in open_requests if r["id"] == rid_req and key_rid(r["table"]) == rest]
+                    for r in found:
                         log(f"Заявка {rid_req} (стол {r['table']}) отправлена в iiko")
-                    await broadcast_waiters({"type": "request_done", "id": rid_req}, rest)
+                        await close_request(r, "отправлено в iiko", who)
+                    if not found:
+                        await broadcast_waiters({"type": "request_done", "id": rid_req}, rest)
 
             elif kind == "request_take":
                 # официант нажал «Принял» (на часах): остальные видят, что заявка уже не их
@@ -3716,6 +3777,7 @@ async def main():
         firmware_info()
         asyncio.create_task(firmware_watch())
         asyncio.create_task(guests_watch())
+        asyncio.create_task(requests_remind())
         asyncio.create_task(lamp_keys_watch())
         log(f"Панель «Платы»: {PUBLIC_URL or ''}/devices " + ("(пароль ADMIN_TOKEN)" if ADMIN_TOKEN else
             "— НЕТ ADMIN_TOKEN: команды платам выключены, просмотр только через /devices/api по LOGS_TOKEN"))
