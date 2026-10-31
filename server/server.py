@@ -3335,6 +3335,7 @@ DEVICES_PAGE = r'''<!doctype html>
     <span id="keymsg" style="flex-basis:100%" class="bad">Нужен пароль панели</span>
     <input id="keyinput" type="password" placeholder="ADMIN_TOKEN" style="flex:1;min-width:200px">
     <button id="keysave" class="primary">Войти</button>
+    <label style="flex-basis:100%;display:flex;align-items:center;gap:8px" class="muted"><input id="keyshow" type="checkbox" style="width:auto"> Показать пароль</label>
   </div>
   <section>
     <h2>Столы</h2>
@@ -3474,6 +3475,7 @@ for (const b of document.querySelectorAll("[data-set]")) b.onclick = () => {
 };
 $("cmdsend").onclick = () => { sendCmd($("cmd").value); $("cmd").value = ""; };
 $("cmd").addEventListener("keydown", (e) => { if (e.key === "Enter") $("cmdsend").onclick(); });
+$("keyshow").onchange = () => { $("keyinput").type = $("keyshow").checked ? "text" : "password"; };
 $("keysave").onclick = () => { KEY = $("keyinput").value.trim(); store("akey", KEY); $("keybox").style.display = "none"; if (ws) ws.close(); else connect(); };
 function askKey(msg) { $("keybox").style.display = "flex"; $("keymsg").textContent = msg; }
 

@@ -47,6 +47,8 @@
   .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
   .row > label { flex: 1 1 160px; }
   .muted { color: var(--muted); font-size: 14px; }
+  .showpw { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--muted); cursor: pointer; user-select: none; }
+  .showpw input { width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--accent); }
   .bad { color: var(--bad); }
   .good { color: var(--good); }
   .warn { color: var(--warn); }
@@ -622,6 +624,22 @@ async function people(pane) {
           showSecret("Ссылка-приглашение", r.invite_link, "Отправьте ссылку этому человеку. Она одноразовая и действует 7 дней."); } catch (e) { fail(e); }
   };
 }
+
+// ---------------------------------------------------------------- «Показать пароль»
+// Под каждым полем пароля — галочка, чтобы не вводить вслепую. Формы рисуются по ходу работы, поэтому следим за страницей.
+function addShowToggles() {
+  document.querySelectorAll('input[type="password"]:not([data-eye])').forEach(inp => {
+    inp.dataset.eye = "1";
+    const s = document.createElement("span"), cb = document.createElement("input");
+    s.className = "showpw"; cb.type = "checkbox";
+    s.append(cb, document.createTextNode(" Показать пароль"));
+    cb.onchange = () => { inp.type = cb.checked ? "text" : "password"; };
+    // поле лежит внутри <label>: щелчок по надписи не должен уводить фокус в поле пароля
+    s.addEventListener("click", e => { if (e.target !== cb) { e.preventDefault(); cb.checked = !cb.checked; cb.onchange(); } });
+    inp.after(s);
+  });
+}
+new MutationObserver(addShowToggles).observe(document.body, { childList: true, subtree: true });
 
 // ---------------------------------------------------------------- старт
 // приложение на телефоне: «На экран Домой» (iPhone) или «Установить приложение» (Android)

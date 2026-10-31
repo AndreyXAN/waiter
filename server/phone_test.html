@@ -59,6 +59,7 @@
     <span id="keymsg" style="flex-basis:100%;color:var(--bad)">Нужен пароль</span>
     <input id="keyinput" type="password" placeholder="Пароль" autocomplete="current-password" style="flex:1;min-width:0;font:inherit;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--text)">
     <button id="keysave" type="button">Войти</button>
+    <label style="flex-basis:100%;display:flex;align-items:center;gap:8px;color:var(--muted)"><input id="keyshow" type="checkbox" style="width:20px;height:20px"> Показать пароль</label>
   </div>
   <div class="card row">
     <label>Стол <input id="table" type="number" min="1" value="5"></label>
@@ -480,6 +481,7 @@ if (!window.isSecureContext || !navigator.mediaDevices || !window.AudioWorklet) 
     "впишите адрес этой страницы (" + location.origin + "), выберите Enabled и перезапустите Chrome. " +
     "Либо откройте сервер через https-туннель (см. README).";
 }
+$("keyshow").addEventListener("change", () => { $("keyinput").type = $("keyshow").checked ? "text" : "password"; });
 $("keysave").addEventListener("click", () => {
   KEY = $("keyinput").value.trim();
   store("key", KEY);

@@ -109,10 +109,13 @@ class MainActivity : Activity() {
     // ---------- вход по PIN: 5 цифр, отправляется сам после пятой ----------
 
     private var typed = ""
+    private var pinVisible = false
 
     private fun drawPin() {
         list.addView(Ui.text(this, "Введите PIN", 14f, bold = true, center = true))
-        val dots = (0 until 5).joinToString(" ") { if (it < typed.length) "●" else "○" }
+        val dots = (0 until 5).joinToString(" ") {
+            if (it >= typed.length) "○" else if (pinVisible) typed[it].toString() else "●"
+        }
         list.addView(Ui.text(this, dots, 20f, center = true))
         val (msg, color) = when {
             !Store.online -> Store.status to Ui.RED
@@ -127,6 +130,10 @@ class MainActivity : Activity() {
             for (k in row) line.addView(Ui.key(this, k) { press(k) })
             list.addView(line)
         }
+        list.addView(Ui.button(this, if (pinVisible) "Скрыть PIN" else "Показать PIN", Ui.MUTED) {
+            pinVisible = !pinVisible
+            draw()
+        })
         list.addView(Ui.button(this, "Настройки", Ui.MUTED) {
             startActivity(Intent(this, SettingsActivity::class.java))
         })
