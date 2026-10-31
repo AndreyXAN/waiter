@@ -31,13 +31,14 @@ class MainActivity : Activity() {
             startActivity(Intent(this, SettingsActivity::class.java))
             return
         }
-        if (Build.VERSION.SDK_INT >= 33 &&
-            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-        } else {
-            askBatteryOnce(cfg)
-        }
-        WaiterService.start(this)
+        // уведомления и микрофон (рация) — одним запросом
+        val need = listOfNotNull(
+            Manifest.permission.POST_NOTIFICATIONS.takeIf { Build.VERSION.SDK_INT >= 33 },
+            Manifest.permission.RECORD_AUDIO,
+        ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1) else askBatteryOnce(cfg)
+        // приложение на экране: служба поднимается с микрофоном, и кнопка наушника работает при погашенном экране
+        WaiterService.start(this, WaiterService.ACTION_MIC)
         Store.listen(render)
         draw()
     }
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        WaiterService.start(this, WaiterService.ACTION_MIC)      // микрофон только что разрешили
         askBatteryOnce(Prefs(this))
     }
 
@@ -68,6 +70,8 @@ class MainActivity : Activity() {
         list.addView(Ui.text(this, Store.waiter, 15f, bold = true, center = true))
         list.addView(Ui.text(this, (if (Store.online) "● " else "○ ") + Store.status, 13f,
             if (Store.online) Ui.GREEN else Ui.RED, center = true))
+
+        drawRadio()
 
         if (Store.requests.isEmpty()) {
             list.addView(Ui.text(this, "\nНовых заявок нет", 16f, Ui.MUTED, center = true))
@@ -104,6 +108,38 @@ class MainActivity : Activity() {
         list.addView(Ui.button(this, "Настройки", Ui.MUTED) {
             startActivity(Intent(this, SettingsActivity::class.java))
         })
+    }
+
+    // ---------- рация: кнопка наушника (или «Говорить» здесь), выбор тёзки, последние сообщения ----------
+
+    private fun drawRadio() {
+        Store.choice?.let { c ->
+            val card = Ui.card(this)
+            card.addView(Ui.text(this, "Кому отправить?", 15f, Ui.ORANGE, bold = true))
+            card.addView(Ui.text(this, c.text, 13f))
+            for ((to, name) in c.candidates) {
+                card.addView(Ui.button(this, name, Ui.ORANGE) {
+                    WaiterService.start(this, WaiterService.ACTION_STAFF_ROUTE, c.id, to = to)
+                })
+            }
+            card.addView(Ui.button(this, "Всем в смене", Ui.MUTED) {
+                WaiterService.start(this, WaiterService.ACTION_STAFF_ROUTE, c.id, to = -1)
+            })
+            list.addView(card)
+        }
+        list.addView(Ui.button(this, if (Store.recording) "■ Отправить" else "● Говорить",
+            if (Store.recording) Ui.RED else Ui.GREEN) { WaiterService.start(this, WaiterService.ACTION_PTT) })
+        if (Store.radioMsg.isNotEmpty()) list.addView(Ui.text(this, Store.radioMsg, 12f, Ui.MUTED, center = true))
+        for (s in Store.staff.takeLast(5).asReversed()) {
+            val card = Ui.card(this)
+            card.addView(Ui.text(this, s.title + " · " + s.time, 13f, if (s.mine) Ui.MUTED else Ui.ORANGE, bold = !s.mine))
+            if (s.table.isNotEmpty()) card.addView(Ui.text(this, "Стол ${s.table}", 18f, bold = true))
+            card.addView(Ui.text(this, s.text.ifEmpty { "Голосовое сообщение" }, 14f))
+            if (s.audio) card.addView(Ui.button(this, "▶ Прослушать", Ui.GREEN) {
+                WaiterService.start(this, WaiterService.ACTION_STAFF_PLAY, s.id)
+            })
+            list.addView(card)
+        }
     }
 
     // ---------- вход по PIN: 5 цифр, отправляется сам после пятой ----------

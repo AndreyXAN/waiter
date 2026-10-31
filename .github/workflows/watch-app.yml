@@ -1,0 +1,80 @@
+name: Часы официанта — сборка APK
+
+on:
+  push:
+    paths:
+      - "watch/**"
+      - ".github/workflows/watch-app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: watch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Android SDK
+        run: |
+          if [ -z "$ANDROID_HOME" ] || [ ! -d "$ANDROID_HOME/cmdline-tools" ]; then
+            export ANDROID_HOME="$HOME/android-sdk"
+            mkdir -p "$ANDROID_HOME/cmdline-tools"
+            curl -sSL -o /tmp/ct.zip https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip
+            unzip -q /tmp/ct.zip -d "$ANDROID_HOME/cmdline-tools"
+            mv "$ANDROID_HOME/cmdline-tools/cmdline-tools" "$ANDROID_HOME/cmdline-tools/latest"
+          fi
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          SDKM="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin | head -1)/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-34" "build-tools;34.0.0" "platform-tools" > /dev/null
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+      # Ключ подписи — из секретов репозитория (Settings → Secrets → Actions):
+      #   WATCH_KEYSTORE_B64     — файл waiter-watch.jks в base64
+      #   WATCH_KEYSTORE_PROPS   — содержимое keystore.properties (storeFile=waiter-watch.jks, пароли, keyAlias)
+      # Без них APK подписан отладочным ключом: на часы встанет только после удаления старой версии.
+      - name: Ключ подписи
+        env:
+          KS_B64: ${{ secrets.WATCH_KEYSTORE_B64 }}
+          KS_PROPS: ${{ secrets.WATCH_KEYSTORE_PROPS }}
+        run: |
+          if [ -n "$KS_B64" ] && [ -n "$KS_PROPS" ]; then
+            echo "$KS_B64" | base64 -d > waiter-watch.jks
+            printf '%s\n' "$KS_PROPS" > keystore.properties
+            echo "SIGNED=1" >> "$GITHUB_ENV"
+          else
+            echo "::warning title=Часы::Нет ключа подписи в секретах — APK подписан отладочным ключом"
+            echo "SIGNED=0" >> "$GITHUB_ENV"
+          fi
+      - name: Сборка APK
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease 2>&1 | tee build.log
+          cp app/build/outputs/apk/release/app-release.apk ../waiter-watch.apk
+      - name: Ошибки сборки (кратко)
+        if: failure()
+        run: |
+          MSG=$(grep -E "^e: |error:|What went wrong|Could not|> " build.log | grep -v "^> Task" | head -40 | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          echo "::error title=Сборка часов::${MSG}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waiter-watch-apk
+          path: waiter-watch.apk
+      - name: Выложить APK для скачивания
+        if: github.ref == 'refs/heads/main' && env.SIGNED == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release delete watch-latest -y --cleanup-tag || true
+          gh release create watch-latest ../waiter-watch.apk --target "$GITHUB_SHA" --latest=false \
+            --title "Часы официанта — последняя сборка" \
+            --notes "Сборка из $GITHUB_SHA. Установщик: watch/installer (положите рядом waiter-watch.apk)."
