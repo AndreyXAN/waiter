@@ -538,6 +538,69 @@ async def run_lamp(port, db):
     check(e and e.get("where") == "auth", "светильник отвязали в кабинете: сервер его отключил")
 
 
+async def run_staff(port, keys, db):
+    """Рация официантов: адресат по имени среди тех, кто в смене; тёзки; всем; голосовое; отмена; чужой ресторан."""
+    st = Store(db)
+    people = {}
+    for name in ("Ковалёва Анна", "Смирнова Анна", "Смирнов Анатолий"):
+        wid, code = st.add_waiter(1, name)
+        c = await connect(port, code)
+        await c.send({"type": "hello", "role": "waiter"})
+        await c.wait("waiter_init")
+        people[name] = (wid, c)
+    (a1, ak), (a2, asm), (t, tl) = people["Ковалёва Анна"], people["Смирнова Анна"], people["Смирнов Анатолий"]
+    other = await connect(port, keys[2]["waiter"])          # официант другого ресторана
+    await other.send({"type": "hello", "role": "waiter"})
+    await other.wait("waiter_init")
+
+    await tl.send({"type": "staff_text", "text": "Аня Ковалёва, тебя ждут за пятым столом"})
+    got = await ak.wait("staff_msg")
+    sent = await tl.wait("staff_sent")
+    check(got and got["to"] == [a1] and got["table"] == "5" and got["from"] == "Смирнов Анатолий",
+          "рация: «Аня Ковалёва, …» пришло Ковалёвой, стол 5: %s" % got)
+    check(sent and sent["to_names"] == ["Ковалёва Анна"] and sent["reached"] == 1, "отправитель видит, кому ушло")
+    await asyncio.sleep(0.3)
+    check(not asm.kinds("staff_msg") and not other.kinds("staff_msg"), "второй Ане и чужому ресторану не пришло")
+
+    await tl.send({"type": "staff_text", "text": "Аня, подойди к бару"})
+    ch = await tl.wait("staff_choose")
+    check(ch and sorted(c["id"] for c in ch["candidates"]) == sorted([a1, a2]), "две Ани в смене: отправителя спросили, какой")
+    await tl.send({"type": "staff_route", "id": ch["id"] if ch else 0, "to": a2})
+    got = await asm.wait("staff_msg")
+    check(got and got["to"] == [a2] and got["text"] == "Аня, подойди к бару", "выбрал Смирнову — пришло ей")
+
+    await tl.send({"type": "staff_text", "text": "Кто свободен, заберите заказ с кухни"})
+    g1, g2 = await ak.wait("staff_msg"), await asm.wait("staff_msg")
+    await asyncio.sleep(0.3)
+    check(g1 and g2 and g1["to"] == [] and not other.kinds("staff_msg"), "без имени — всем в смене своего ресторана")
+
+    # голосовое: 1 с тишины (без ключа Яндекса текста нет — уходит всем со звуком)
+    await ak.send({"type": "voice_start", "rate": 16000})
+    await ak.ws.send(bytes(32000))
+    await ak.send({"type": "voice_end"})
+    v = await tl.wait("staff_msg", pred=lambda m: m.get("audio"))
+    check(v is not None, "голосовое дошло до коллег")
+    await tl.send({"type": "staff_audio", "id": v["id"] if v else 0})
+    au = await tl.wait("staff_audio")
+    check(au and len(base64.b64decode(au["pcm_b64"])) == 32000 and au["rate"] == 16000, "звук голосового по запросу")
+    await other.send({"type": "staff_audio", "id": v["id"] if v else 0})
+    e = await other.wait("staff_error")
+    check(e is not None and not other.kinds("staff_audio"), "чужой ресторан звук не получит")
+    await ak.send({"type": "staff_recall", "id": v["id"] if v else 0})
+    check(await tl.wait("staff_recalled") is not None, "отправитель отменил голосовое — у коллег оно исчезло")
+
+    await asm.send({"type": "staff_history"})
+    h = await asm.wait("staff_history")
+    texts = [m["text"] for m in (h or {}).get("items", [])]
+    check(texts == ["Аня, подойди к бару", "Кто свободен, заберите заказ с кухни"],
+          "история рации: только свои и общие, без чужих личных и отменённых: %s" % texts)
+    wl = await connect(port, "wai-legacy")                  # общий пароль, ПИН не введён
+    await wl.send({"type": "hello", "role": "waiter"})
+    await wl.wait("waiter_init")
+    await wl.send({"type": "staff_text", "text": "Аня, привет"})
+    check(await wl.wait("staff_error") is not None, "без входа по ПИН рацией пользоваться нельзя")
+
+
 def start_server(tmp, port, cabinet_db, log_name, **extra):
     env = dict(os.environ, **extra, HOST="127.0.0.1", PORT=str(port), YC_API_KEY="", LLM="0", LLM_CHAT="off",
                DEVICE_TOKEN="dev-legacy", WAITER_TOKEN="wai-legacy", ADMIN_TOKEN="", LOGS_TOKEN="",
@@ -570,6 +633,8 @@ def main():
         asyncio.run(run(port, keys))
         print("Светильник, привязанный с телефона")
         asyncio.run(run_lamp(port, os.path.join(tmp, "cabinet", "cabinet.db")))
+        print("Рация официантов")
+        asyncio.run(run_staff(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
         print("Заказ в iiko из приложения официанта")
         sys.path.insert(0, SERVER)
         from menu_logic import load_menu
