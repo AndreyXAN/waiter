@@ -241,7 +241,7 @@ function showHome() {
 }
 
 // ---------------------------------------------------------------- ресторан
-const TABS = [["overview", "Обзор"], ["tables", "Столы"], ["waiters", "Официанты"], ["menu", "Меню"], ["iiko", "iiko"], ["settings", "Настройки"], ["people", "Доступ"]];
+const TABS = [["overview", "Обзор"], ["tables", "Столы"], ["waiters", "Официанты"], ["menu", "Меню"], ["photos", "Фото блюд"], ["iiko", "iiko"], ["settings", "Настройки"], ["people", "Доступ"]];
 
 async function openRestaurant(rid, toTab) {
   try { cur = await api("GET", "r/" + rid); } catch (e) { fail(e); return showHome(); }
@@ -255,7 +255,7 @@ async function openRestaurant(rid, toTab) {
   if (many) document.getElementById("back").onclick = showHome;
   app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; openRestaurant(rid); });
   const pane = document.getElementById("pane");
-  try { await ({ overview, tables, waiters, menu, iiko, settings, people })[tab](pane, rid); } catch (e) { fail(e); }
+  try { await ({ overview, tables, waiters, menu, photos, iiko, settings, people })[tab](pane, rid); } catch (e) { fail(e); }
 }
 const R = () => "r/" + cur.restaurant.id;
 const reload = () => openRestaurant(cur.restaurant.id);
@@ -287,6 +287,9 @@ async function tables(pane) {
       <form id="tc" class="row"><label>Сколько столов в зале<input name="count" type="number" min="1" max="500" value="${ts.length || ""}" required></label>
       <button class="primary">Создать столы</button></form>
       <p class="muted">Создаёт столы с номерами от 1 до указанного, которых ещё нет. Столы с другими номерами (например, «VIP-1») добавьте кнопкой ниже.</p></div>
+    <div class="card"><h2>QR-коды для гостей</h2>
+      <p class="muted">Наклейка с QR-кодом на светильник. Гость наводит камеру телефона, и у него открывается страница стола: фото или видео блюда, о котором сейчас рассказывает Катя, и его заказ, как его поняла Катя. Заказать с этой страницы нельзя. Код у каждого стола свой и не меняется, перепечатывать не нужно.</p>
+      <div class="row"><a class="btn primary" href="${API}${R()}/qr" target="_blank" rel="noopener">QR-коды всех столов для печати</a></div></div>
     <div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Столы (${ts.length})</h2><button id="add">Добавить стол</button></div>
     ${ts.length ? `<div class="grid-tables">${ts.map(t => `<div class="tbl" data-id="${t.id}"><b>${esc(t.number)}</b>
         <span class="muted">${esc(t.zone || "без зоны")}${t.seats ? " · " + t.seats + " мест" : ""}</span>
@@ -312,7 +315,8 @@ function tableDialog(t) {
       <details><summary class="muted">Для мастера: ключ платы вручную</summary>
       <p class="muted">${t.has_key ? "Ключ выдан (заканчивается на …" + esc(t.device_key_hint) + "). Новый ключ отключит старый." : "Ключ ещё не выдан."}</p>
       <button type="button" id="key">${t.has_key ? "Выдать новый ключ" : "Выдать ключ платы"}</button></details>
-      <div class="row"><button type="button" class="danger" id="del">Удалить стол</button></div></div>` : ""}`,
+      <div class="row"><a class="btn" href="${API}${R()}/qr?table=${t.id}" target="_blank" rel="noopener">QR-код стола для печати</a>
+      <button type="button" class="danger" id="del">Удалить стол</button></div></div>` : ""}`,
     async d => {
       const body = { number: d.number, zone: d.zone, seats: Number(d.seats || 0) };
       if (t) await api("PUT", R() + "/tables/" + t.id, body); else await api("POST", R() + "/tables", body);
@@ -480,6 +484,64 @@ async function menu(pane) {
     try { const r = await api("POST", R() + "/menu/" + active.id + "/ask", fdata(ev.target));
           document.getElementById("ans").innerHTML = `<div class="qa"><b>${esc(r.q)}</b><div>${esc(r.a)}</div></div>`; } catch (e) { fail(e); }
   };
+}
+
+// ---------- фото и видео блюд: их видит гость на странице стола (QR на светильнике)
+let photoFilter = "all";
+async function photos(pane) {
+  const st = await api("GET", R() + "/photos");
+  const ds = st.dishes;
+  const withPhoto = ds.filter(d => (d.photo && d.photo.url) || (d.video && d.video.url)).length;
+  const dt = t => new Date(t * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const ik = st.iiko;
+  const iikoNote = !st.iiko_linked ? `<p class="muted">Ресторан не связан с iiko. Фото можно загрузить вручную.</p>`
+    : !ik ? `<p class="muted">Фото из меню iiko скачиваются сами, раз в ${st.every_h} ч и сразу после включения нового меню. Первая загрузка скоро начнётся.</p>`
+    : ik.error ? `<p class="warn">Фото из iiko: не получилось (${esc(ik.error)}). Повторю позже.</p>`
+    : `<p class="muted">Фото из меню iiko скачиваются сами, раз в ${st.every_h} ч и после включения нового меню. Последняя проверка ${dt(ik.at)}: в iiko фото у ${ik.iiko_photos} позиций, совпало с меню Кати ${ik.matched} из ${ik.katya}${ik.new ? ", скачано новых " + ik.new : ""}${ik.failed ? `, <span class="warn">не скачалось ${ik.failed}</span>` : ""}. Своё фото главнее: iiko его не заменяет.</p>`;
+  const list = ds.filter(d => photoFilter === "all" || (photoFilter === "none") !== !!((d.photo && d.photo.url) || (d.video && d.video.url)));
+  const thumb = d => d.video && d.video.url ? `<video src="${esc(d.video.url)}#t=0.5" muted playsinline preload="metadata" style="width:72px;height:72px;object-fit:cover;border-radius:8px"></video>`
+    : d.photo && d.photo.url ? `<img src="${esc(d.photo.url)}" alt="" loading="lazy" style="width:72px;height:72px;object-fit:cover;border-radius:8px">`
+    : `<div style="width:72px;height:72px;border-radius:8px;border:1px dashed var(--line)"></div>`;
+  const src = m => m.source === "iiko" ? "из iiko" : m.source === "removed" ? "убрано" : "своё";
+  pane.innerHTML = ds.length ? `<div class="card"><h2>Фото и видео блюд</h2>
+      <p class="muted">Их видит гость на странице стола, когда Катя рассказывает о блюде (QR-код на светильнике, Столы → «QR-коды»). Видео: 5–10 секунд, без звука, MP4 до 25 МБ. Фото: JPG или PNG, кабинет сам уменьшит его для телефона.</p>
+      ${iikoNote}
+      <div class="chips">${[["all", "Все (" + ds.length + ")"], ["none", "Без фото (" + (ds.length - withPhoto) + ")"], ["has", "С фото (" + withPhoto + ")"]]
+        .map(([k, n]) => `<span class="chip ${photoFilter === k ? "on" : ""}" data-f="${k}">${n}</span>`).join("")}</div></div>
+    <div class="card"><div class="list">${list.map(d => `<div class="item" data-name="${esc(d.name)}">${thumb(d)}<div class="grow"><b>${esc(d.name)}</b>
+        <div class="muted">${esc(d.category)}${d.photo ? " · фото " + src(d.photo) : ""}${d.video && d.video.url ? " · видео" : ""}</div></div>
+        <div class="row"><label class="btn small" style="padding:6px 10px;font-size:14px">Фото<input type="file" accept="image/*" hidden data-up="photo"></label>
+        <label class="btn small" style="padding:6px 10px;font-size:14px">Видео<input type="file" accept="video/mp4,video/webm,video/quicktime" hidden data-up="video"></label>
+        ${d.photo && d.photo.url ? `<button class="small danger" data-del="${d.photo.id}">Убрать фото</button>` : ""}
+        ${d.video && d.video.url ? `<button class="small danger" data-del="${d.video.id}">Убрать видео</button>` : ""}</div></div>`).join("") || `<p class="muted">Здесь пусто.</p>`}</div></div>`
+    : `<div class="card"><h2>Фото и видео блюд</h2><p class="muted">Сначала включите меню на вкладке «Меню».</p></div>`;
+  pane.querySelectorAll("[data-f]").forEach(c => c.onclick = () => { photoFilter = c.dataset.f; photos(pane); });
+  pane.querySelectorAll("[data-up]").forEach(inp => inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    const name = inp.closest("[data-name]").dataset.name;
+    try {
+      toast("Загружаю…", 60000);
+      const data = inp.dataset.up === "photo" ? await shrinkPhoto(f) : f;
+      await api("POST", R() + "/photos?dish=" + encodeURIComponent(name), undefined, { data, name: f.name });
+      toast("Готово"); photos(pane);
+    } catch (e) { fail(e); }
+  });
+  pane.querySelectorAll("[data-del]").forEach(b => b.onclick = async () => {
+    if (!confirm("Убрать? Гости его больше не увидят.")) return;
+    try { await api("DELETE", R() + "/photos/" + b.dataset.del); photos(pane); } catch (e) { fail(e); }
+  });
+}
+// фото с телефона весит 3–8 МБ: уменьшаем до 1280 точек, чтобы у гостя открывалось быстро
+async function shrinkPhoto(file) {
+  try {
+    const img = await createImageBitmap(file);
+    const k = Math.min(1, 1280 / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(res => c.toBlob(res, "image/jpeg", 0.85));
+    return blob && blob.size < file.size ? blob : file;
+  } catch (e) { return file; }
 }
 
 // ---------- iiko (касса): только чтение из iiko

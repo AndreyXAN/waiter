@@ -217,7 +217,8 @@ class Client:
                              prices[0].get("price") if prices else None)
                 out.append({"id": it.get("itemId") or "", "name": (it.get("name") or "").strip(),
                             "group": (cat.get("name") or "").strip(), "price": price, "size_id": size.get("sizeId"),
-                            "weight": size.get("portionWeightGrams"), "description": (it.get("description") or "").strip()})
+                            "weight": size.get("portionWeightGrams"), "description": (it.get("description") or "").strip(),
+                            "image": image_url(size, it)})
         return out
 
     def dishes(self, org_id):
@@ -235,7 +236,7 @@ class Client:
                     price = pr["currentPrice"]
                     break
             out.append({"id": p["id"], "name": (p.get("name") or "").strip(),
-                        "group": groups.get(p.get("parentGroup"), ""), "price": price})
+                        "group": groups.get(p.get("parentGroup"), ""), "price": price, "image": image_url(p)})
         return out
 
     def stop_list(self, org_id):
@@ -370,6 +371,22 @@ class Client:
         res = self.post("/api/1/commands/status", {"organizationId": org_id, "correlationId": correlation_id})
         exc = res.get("exception") or {}
         return res.get("state") or "", (exc.get("message") or exc.get("description") or "") if isinstance(exc, dict) else str(exc)
+
+
+def image_url(*objs):
+    """Ссылка на фото блюда из ответа iiko, "" — фото нет. Во внешнем меню (QR-меню) фото лежит
+    в buttonImageUrl размера или самого блюда, в номенклатуре — в imageLinks."""
+    for o in objs:
+        if not isinstance(o, dict):
+            continue
+        for k in ("buttonImageUrl", "buttonImageCroppedUrl", "imageUrl", "imageLinks", "imageUrls", "images"):
+            v = o.get(k)
+            for u in (v if isinstance(v, list) else [v]):
+                if isinstance(u, dict):
+                    u = u.get("url") or u.get("src") or next((x for x in u.values() if isinstance(x, str)), "")
+                if isinstance(u, str) and u.strip().lower().startswith(("https://", "http://")) and len(u) < 2000:
+                    return u.strip()
+    return ""
 
 
 def order_lines(items):

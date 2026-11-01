@@ -538,6 +538,71 @@ async def run_lamp(port, db):
     check(e and e.get("where") == "auth", "светильник отвязали в кабинете: сервер его отключил")
 
 
+async def run_guest(port, keys, db):
+    """Страница стола по QR: фото блюда, о котором говорит Катя, и заказ; Катя один раз предлагает QR; заказать нельзя."""
+    import urllib.request
+    sys.path.insert(0, SERVER)
+    from menu_logic import load_menu
+    st = Store(db)
+    tid = st.add_table(1, "Гостевой")
+    key = st.new_table_key(1, tid)
+    code = st.guest_code(1, tid)
+    carb = next(d.name for d in load_menu(os.path.join(SERVER, "menu.xlsx")) if "арбонар" in d.name)
+    mk = " ".join("".join(ch if ch.isalnum() else " " for ch in carb.lower().replace("ё", "е")).split())
+    st.set_media(1, mk, carb, "photo", "abcdefgh12.jpg")
+    html = urllib.request.urlopen("http://127.0.0.1:%d/m/%s" % (port, code), timeout=5).read().decode()
+    check("guest_update" in html and "?guest=" in html, "страница стола открывается по адресу из QR")
+    w = await connect(port, keys[1]["waiter"])
+    await w.send({"type": "hello", "role": "waiter"})
+    await w.wait("waiter_init")
+    d = await connect(port, key)
+    await d.send({"type": "hello", "role": "device", "table": 0, "fw": 5})
+    await d.send({"type": "text", "text": "Расскажите про карбонару"})
+    r = await d.wait("reply")
+    check(r and "QR-код" in r["text"], "Катя рассказала о блюде с фото и предложила QR: %s" % (r or {}).get("text", "")[-90:])
+    await d.send({"type": "text", "text": "Сколько стоит карбонара?"})
+    r = await d.wait("reply")
+    check(r and "QR" not in r["text"], "второй раз за визит QR не предлагает")
+
+    bad = await websockets.connect(f"ws://127.0.0.1:{port}/?guest=nosuchcode1")
+    gb = Client(bad)
+    asyncio.create_task(gb.pump())
+    check(await gb.wait("guest_error") is not None, "чужой код страницы не открывает")
+    g = Client(await websockets.connect(f"ws://127.0.0.1:{port}/?guest={code}", max_size=2 ** 22))
+    asyncio.create_task(g.pump())
+    h = await g.wait("guest_hello")
+    m = {x["name"]: x for x in (h or {}).get("menu", [])}
+    check(h and h["table"] == "Гостевой" and m.get(carb, {}).get("photo") == "/cabinet/media/1/abcdefgh12.jpg",
+          "гость видит меню ресторана с фото из кабинета")
+    u = await g.wait("guest_update")
+    check(u and [x["name"] for x in u["shown"]][:1] == [carb], "на странице блюдо, о котором уже говорили")
+    await d.send({"type": "text", "text": "Расскажите про цезарь с курицей"})
+    r2 = await d.wait("reply")
+    u = await g.wait("guest_update")
+    names = [x["name"] for x in (u or {}).get("shown", [])]
+    check(u and u["focus"] and names[0] == "Цезарь с курицей" and carb in names, "Катя заговорила о другом блюде — оно сразу на странице")
+    await d.send({"type": "text", "text": "Давайте карбонару"})
+    await d.wait("reply")
+    u = await g.wait("guest_update")
+    check(u and any(o["name"] == carb for o in u["order"]), "гость видит заказ, как его поняла Катя: %s" % (u or {}).get("order"))
+    await asyncio.sleep(0.3)
+    w.got.clear()
+    await g.send({"type": "text", "text": "Давайте борщ"})
+    await g.send({"type": "call_waiter"})
+    await asyncio.sleep(0.5)
+    check(not g.kinds("reply") and not w.kinds("request"), "со страницы гостя заказать и позвать нельзя (только смотрит)")
+    await w.send({"type": "seat", "table": "Гостевой"})
+    check(await g.wait("guest_bye") is not None, "новые гости за столом: страница прежних гостей закрылась")
+    g2 = Client(await websockets.connect(f"ws://127.0.0.1:{port}/?guest={code}", max_size=2 ** 22))
+    asyncio.create_task(g2.pump())
+    await g2.wait("guest_hello")
+    u = await g2.wait("guest_update")
+    check(u and not u["shown"] and not u["order"], "новые гости не видят, что заказывали прежние")
+    await d.send({"type": "text", "text": "Расскажите про карбонару"})
+    r = await d.wait("reply")
+    check(r and "QR" not in r["text"], "страница уже открыта: QR не предлагает")
+
+
 async def run_staff(port, keys, db):
     """Рация официантов: адресат по имени среди тех, кто в смене; тёзки; всем; голосовое; отмена; чужой ресторан."""
     st = Store(db)
@@ -633,6 +698,8 @@ def main():
         asyncio.run(run(port, keys))
         print("Светильник, привязанный с телефона")
         asyncio.run(run_lamp(port, os.path.join(tmp, "cabinet", "cabinet.db")))
+        print("Страница стола для гостя (QR)")
+        asyncio.run(run_guest(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
         print("Рация официантов")
         asyncio.run(run_staff(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
         print("Заказ в iiko из приложения официанта")

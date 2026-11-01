@@ -8,10 +8,12 @@
 import http.client
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
 import threading
+from urllib.parse import quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -255,6 +257,7 @@ def run(port):
 
     check_iiko(andrey, owner, rid)
     check_iiko_order()
+    check_photos(owner, stranger, rid, rid2, port)
 
     print("Доступ")
     st, mem = owner.call("GET", "r/%d" % rid)
@@ -278,6 +281,7 @@ class FakeIiko:
         self.fail = None
         self.hall2 = '"Веранда"'         # в настоящей iiko названия залов в кавычках, номера в залах повторяются
         self.empty_nomenclature = False  # блюда только во внешнем меню (как у «Династии»)
+        self.photo = None                # ссылка на фото борща в QR-меню
         self.staff = [
             {"id": "e-maria", "name": "Мария", "mainRoleId": "r-w", "isFired": False, "mainOrganizationId": self.ORG},
             {"id": "e-ivan", "firstName": "Иван", "lastName": "Иванов", "mainRoleId": "r-w", "isFired": False,
@@ -330,7 +334,7 @@ class FakeIiko:
             "/api/2/menu/by_id": {"itemCategories": [
                 {"name": "Супы", "items": [
                     {"itemId": self.BORSCH, "name": "Борщ с говядиной", "description": "Свекла, говядина",
-                     "itemSizes": [{"isDefault": True, "portionWeightGrams": 300.0,
+                     "itemSizes": [{"isDefault": True, "portionWeightGrams": 300.0, "buttonImageUrl": self.photo,
                                     "prices": [{"organizationId": self.ORG, "price": 390.0}]}]},
                     {"itemId": "p-hidden", "name": "Скрытое", "isHidden": True}]},
                 {"name": "Скрытый раздел", "isHidden": True, "items": [{"itemId": "p-x", "name": "Икс"}]}]},
@@ -547,6 +551,146 @@ def check_iiko(andrey, owner, rid):
     st, res = owner.call("GET", "r/%d/iiko/tables" % rid)
     check(st == 502 and "License expired" in res.get("error", ""), "ошибка iiko показывается понятным текстом")
     cabinet.IIKO = None
+
+
+def get_raw(port, path, headers=None):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+    c.request("GET", path, headers=headers or {})
+    r = c.getresponse()
+    body = r.read()
+    c.close()
+    return r.status, dict((k.lower(), v) for k, v in r.getheaders()), body
+
+
+def check_photos(owner, stranger, rid, rid2, port):
+    print("Фото и видео блюд, QR-коды столов")
+    import struct
+    import zlib
+    png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    png += struct.pack(">I", zlib.crc32(b"IHDR" + png[-13:]))
+    jpg = b"\xff\xd8\xff\xe0" + b"j" * 2000
+    mp4 = b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 40
+    st, res = owner.call("GET", "r/%d/photos" % rid)
+    ds = {d["name"]: d for d in res.get("dishes", [])}
+    check(st == 200 and len(ds) == 15 and ds["Борщ с говядиной"]["photo"] is None, "список блюд включённого меню без фото")
+    st, _ = owner.call("POST", "r/%d/photos?dish=%s" % (rid, quote("Нет такого")), raw=png)
+    check(st == 400, "фото к блюду не из меню не принимается")
+    st, _ = owner.call("POST", "r/%d/photos?dish=%s" % (rid, quote("Борщ с говядиной")), raw=b"<html>not a photo")
+    check(st == 400, "не фото и не видео не принимается")
+    st, _ = stranger.call("POST", "r/%d/photos?dish=%s" % (rid, quote("Борщ с говядиной")), raw=png)
+    check(st in (401, 403), "чужой не загружает фото")
+    st, res = owner.call("POST", "r/%d/photos?dish=%s" % (rid, quote("борщ  С говядиной")), raw=png)
+    check(st == 200 and res.get("kind") == "photo", "фото блюда загружено (название без учёта регистра)")
+    st, res = owner.call("POST", "r/%d/photos?dish=%s" % (rid, quote("Борщ с говядиной")), raw=mp4)
+    check(st == 200 and res.get("kind") == "video", "видео блюда загружено")
+    st, res = owner.call("GET", "r/%d/photos" % rid)
+    b = {d["name"]: d for d in res["dishes"]}["Борщ с говядиной"]
+    check(b["photo"] and b["photo"]["source"] == "upload" and b["video"] and b["video"]["url"].endswith(".mp4"),
+          "у блюда есть фото и видео")
+    st, h, body = get_raw(port, b["photo"]["url"])
+    check(st == 200 and body == png and h.get("content-type") == "image/png" and "immutable" in h.get("cache-control", ""),
+          "фото открывается без входа (для страницы стола)")
+    st, h, body = get_raw(port, b["video"]["url"], {"Range": "bytes=100-199"})
+    check(st == 206 and body == mp4[100:200] and h.get("content-range") == "bytes 100-199/%d" % len(mp4)
+          and h.get("accept-ranges") == "bytes", "видео отдаётся кусками (iPhone)")
+    st, h, body = get_raw(port, b["video"]["url"], {"Range": "bytes=-10"})
+    check(st == 206 and body == mp4[-10:], "последние байты видео")
+    st, _, _ = get_raw(port, "/cabinet/media/%d/..%%2Fcabinet.db" % rid)
+    st2, _, _ = get_raw(port, "/cabinet/media/%d/nosuchfile12.jpg" % rid)
+    check(st == 404 and st2 == 404, "чужие файлы по адресу фото не открываются")
+    old = b["photo"]["url"]
+    st, _ = owner.call("POST", "r/%d/photos?dish=%s" % (rid, quote("Борщ с говядиной")), raw=jpg)
+    st, _, _ = get_raw(port, old)
+    check(st == 404, "новое фото заменяет старое, старый файл удалён")
+
+    # фото из меню iiko скачиваются сами
+    fake = FakeIiko()
+    fake.empty_nomenclature = True
+    cabinet.IIKO = iiko.Client("login", "app", "secret", opener=fake)
+    fake.photo = "https://img.iiko.example/borsch.jpg"
+    got = []
+
+    def fetch(url, limit=None):
+        got.append(url)
+        if "broken" in url:
+            raise OSError("нет связи")
+        return jpg
+    real_fetch = cabinet.fetch_url
+    cabinet.fetch_url = fetch
+    try:
+        _src, ext = cabinet.IIKO.menu(fake.ORG)
+        check(ext[0].get("image") == fake.photo, "у блюда из QR-меню iiko видна ссылка на фото")
+        res = cabinet.sync_iiko_photos(rid)
+        check(res and res["iiko_photos"] == 1 and res["matched"] == 1 and res["new"] == 0 and got == [],
+              "своё фото главнее фото из iiko")
+        st, res = owner.call("GET", "r/%d/photos" % rid)
+        bp = {d["name"]: d for d in res["dishes"]}["Борщ с говядиной"]["photo"]
+        owner.call("DELETE", "r/%d/photos/%d" % (rid, bp["id"]))
+        res = cabinet.sync_iiko_photos(rid)
+        st, res2 = owner.call("GET", "r/%d/photos" % rid)
+        bp = {d["name"]: d for d in res2["dishes"]}["Борщ с говядиной"]["photo"]
+        check(res["new"] == 1 and got == [fake.photo] and bp["source"] == "iiko" and bp["url"],
+              "своё фото убрали — подставилось фото из iiko")
+        st, res2 = owner.call("GET", "r/%d/photos" % rid)
+        check(res2.get("iiko", {}).get("matched") == 1, "в кабинете видно, сколько фото совпало с iiko")
+        res = cabinet.sync_iiko_photos(rid)
+        check(res["new"] == 0 and len(got) == 1, "то же фото повторно не скачивается")
+        owner.call("DELETE", "r/%d/photos/%d" % (rid, bp["id"]))
+        res = cabinet.sync_iiko_photos(rid)
+        st, res2 = owner.call("GET", "r/%d/photos" % rid)
+        bp = {d["name"]: d for d in res2["dishes"]}["Борщ с говядиной"]["photo"]
+        check(res["new"] == 0 and len(got) == 1 and bp["source"] == "removed" and not bp["url"],
+              "убранное вручную фото из iiko не скачивается снова")
+        fake.fail = 500
+        cabinet.IIKO.token = ""
+        res = cabinet.sync_iiko_photos(rid)
+        check(res and res["error"], "iiko недоступна: ошибка запоминается, кабинет работает")
+        check(all(p in iiko.READ_ONLY_PATHS for p in fake.paths), "за фото в iiko ходили только на чтение")
+    finally:
+        cabinet.fetch_url = real_fetch
+        cabinet.IIKO = None
+
+    # QR-коды столов
+    st, page = owner.call("GET", "r/%d/qr" % rid)
+    page = page.decode() if isinstance(page, bytes) else str(page)
+    ts = cabinet.store.tables(rid)
+    check(st == 200 and page.count("<svg") == len(ts), "лист QR-кодов: по коду на каждый стол")
+    rows = cabinet.store.q("SELECT guest_code FROM tables WHERE restaurant_id = ?", rid)
+    gc = [r["guest_code"] for r in rows]
+    check(all(len(c) >= 8 for c in gc) and len(set(gc)) == len(gc), "у каждого стола свой случайный код")
+    st, page2 = owner.call("GET", "r/%d/qr" % rid)
+    page2 = page2.decode() if isinstance(page2, bytes) else str(page2)
+    check(page2 == page, "код стола не меняется (напечатанный QR остаётся рабочим)")
+    t0 = ts[0]
+    st, one = owner.call("GET", "r/%d/qr?table=%d" % (rid, t0["id"]))
+    one = one.decode() if isinstance(one, bytes) else str(one)
+    check(st == 200 and one.count("<svg") == 1 and "Стол " + t0["number"] in one, "QR-код одного стола")
+    st, _ = owner.call("GET", "r/%d/qr" % rid2)
+    check(st == 403, "QR-коды чужого ресторана закрыты")
+    check(all(t["has_qr"] for t in cabinet.store.tables(rid)), "у столов отмечено, что QR напечатан")
+    check_qr_codes()
+
+
+def check_qr_codes():
+    """QR-код, который рисует кабинет, читается: сверяем с эталонным декодером, если он установлен."""
+    url = "https://81-26-176-15.sslip.io/m/aB3_x-Yz"
+    m = cabinet.qr_matrix(url)
+    check(len(m) == 29 and all(len(r) == 29 for r in m), "QR-код адреса стола: версия 3 (29×29)")
+    finder = [[r in (0, 6) or c in (0, 6) or (2 <= r <= 4 and 2 <= c <= 4) for c in range(7)] for r in range(7)]
+    check([row[:7] for row in m[:7]] == finder and [row[-7:] for row in m[:7]] == finder, "угловые квадраты на месте")
+    try:
+        import cv2
+        import numpy
+    except ImportError:
+        return
+    det = cv2.QRCodeDetector()
+    bad = []
+    for text in (url, "https://example.ru/m/" + "x" * 60, "https://example.ru/" + "y" * 150):
+        a = numpy.pad(numpy.where(numpy.array(cabinet.qr_matrix(text)), 0, 255).astype(numpy.uint8), 4, constant_values=255)
+        got, _, _ = det.detectAndDecode(cv2.resize(a, None, fx=8, fy=8, interpolation=cv2.INTER_NEAREST))
+        if got != text:
+            bad.append(len(text))
+    check(not bad, "QR-коды читаются сканером (длины с ошибкой: %s)" % bad)
 
 
 if __name__ == "__main__":

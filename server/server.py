@@ -775,6 +775,7 @@ class TableSessions:
             # стол молчал несколько часов: это уже другие гости, даже если официант не отметил посадку
             # (иначе «отзыв уже спрашивали» и заказы остаются от вчерашних гостей)
             self.data.pop(key, None)
+            guest_table_reset(key)
         if key not in self.data:
             self.data[key] = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "state": {}, "history": []}
         return self.data[key]
@@ -789,6 +790,7 @@ class TableSessions:
     def reset(self, table):
         self.data.pop(str(table), None)
         self.save()
+        guest_table_reset(str(table))
 
     def save(self):
         tmp = self.path + ".tmp"
@@ -2666,6 +2668,14 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     if not dry and IIKO and any(a["type"] in ("call_waiter", "bill", "order", "service") for a in reply.actions):
         reply.text = await name_the_waiter(table, reply.text)     # «позову вашего официанта Аню»
 
+    shown = []
+    if not dry:
+        shown = note_shown(table, reply, state)
+        offer = qr_offer(table, reply, shown, state)
+        if offer:
+            reply.text = (reply.text or "").rstrip() + offer
+            log(f"Стол {table}: Катя предложила QR-код (фото блюда на телефоне)")
+
     logic_ms = int((time.time() - t) * 1000)
     sessions.add(table, heard, reply)
 
@@ -2688,6 +2698,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                stt_ms=stt_ms or None, logic_ms=logic_ms,
                chat_tokens=(chat_info or {}).get("total_tokens"), chat_error=(chat_info or {}).get("error"))
 
+    if not dry:
+        await guest_push(table, shown)
     will_speak = USE_TTS and yandex.enabled
     await send_json(ws, {
         "type": "reply", "heard": heard, "intent": reply.intent, "text": reply.text,
@@ -2713,6 +2725,190 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         await send_json(ws, {"type": "audio_end"})  # чтобы клиент не ждал звук
     if spoken:
         log(f"   озвучка: {tts_ms} мс")
+
+
+# ---------------------------------------------------------------- страница стола для гостя (QR на светильнике)
+# Гость наводит камеру на QR-код светильника (лист для печати — в кабинете, Столы → «QR-коды»), открывается
+# https://сервер/m/КОД. Страница держит WebSocket ?guest=КОД и только смотрит: когда Катя рассказывает о блюде,
+# сервер шлёт его сюда (фото или видео из кабинета, описание, цена), и видно, как Катя поняла заказ.
+# Заказать с неё нельзя: если QR сфотографировали и открыли дома, заказ всё равно идёт только голосом за столом.
+# Новые гости за столом (посадка, заказ в iiko закрыт, стол долго молчал) — страница прежних гостей закрывается.
+GUEST_MAX_PER_TABLE = 8
+GUEST_MAX = 400
+GUEST_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{6,40}$")
+GUEST_SHOWN = 12          # столько последних блюд разговора видно на странице
+guest_pages = {}          # ключ стола -> {соединение страницы гостя: когда начался визит}
+_media_cache = {}         # ресторан -> (время, {ключ блюда: {"photo": адрес, "video": адрес}})
+_qr_cache = {}            # ключ стола -> (время, есть ли у стола QR-код)
+# ответы, после которых Катя не предлагает QR (заказ, счёт, официант, аллергия ...): только рассказ о блюде
+QR_OFFER_SKIP = FREE_KEEP | FREE_ORDERISH | {"free_order", "allergy", "repeat", "bill_sum", "wait_time", "cart_order", "orders",
+                                             "goodbye", "unclear", "out_of_scope", "not_in_menu", "clarify"}
+
+
+def media_key(name):
+    """Ключ блюда для фото: как norm_name в кабинете (без регистра, «ё», кавычек и лишних пробелов)."""
+    s = (name or "").lower().replace("ё", "е")
+    s = "".join(ch if ch.isalnum() else " " for ch in s)
+    return " ".join(s.split())
+
+
+def media_of(rid):
+    """Фото и видео блюд ресторана из кабинета (только чтение)."""
+    if rid is None:
+        return {}
+    c = _media_cache.get(rid)
+    if c and time.time() - c[0] < CABINET_CACHE_S:
+        return c[1]
+    out = {}
+    for r in cabinet.q("SELECT dish_key, kind, file FROM dish_media WHERE restaurant_id = ? AND file != ''", rid):
+        out.setdefault(r["dish_key"], {})[r["kind"]] = "/cabinet/media/%d/%s" % (int(rid), r["file"])
+    _media_cache[rid] = (time.time(), out)
+    return out
+
+
+def table_has_qr(table):
+    """У стола есть QR-код для гостей (его хоть раз печатали в кабинете)."""
+    key = str(table)
+    c = _qr_cache.get(key)
+    if c and time.time() - c[0] < 60:
+        return c[1]
+    rid = key_rid(key)
+    rows = cabinet.q("SELECT guest_code FROM tables WHERE restaurant_id = ? AND number = ?", rid, key_number(key)) \
+        if rid is not None else []
+    has = bool(rows and rows[0].get("guest_code"))
+    _qr_cache[key] = (time.time(), has)
+    return has
+
+
+def guest_card(d, media):
+    m = media.get(media_key(d.name), {})
+    return {"id": d.id, "name": d.name, "cat": d.category, "price": d.price, "per": d.price_per, "vol": d.volume,
+            "text": d.story or "", "comp": d.composition or "", "hit": bool(d.hit), "off": not d.available,
+            "photo": m.get("photo", ""), "video": m.get("video", "")}
+
+
+def guest_order(state):
+    """Заказ стола, как его поняла Катя (официант его ещё проверит)."""
+    lines = {}
+    for o in state.get("orders", []):
+        k = o.get("name", "")
+        lines[k] = lines.get(k, 0) + int(o.get("qty", 1) or 1)
+    out = [{"name": k, "qty": q, "state": "sent"} for k, q in lines.items()]
+    po = state.get("pending_order") or {}
+    out += [{"name": it.get("name", ""), "qty": it.get("qty", 1), "state": "asking"} for it in po.get("items", [])]
+    out += [{"name": c.get("name", ""), "qty": c.get("qty", 1), "state": "cart"} for c in state.get("cart", [])]
+    return out
+
+
+def guest_update(table, focus=()):
+    sess = sessions.get(table)
+    st = sess["state"]
+    media = media_of(key_rid(table))
+    cards = [guest_card(bot.by_id[i], media) for i in st.get("shown", []) if i in bot.by_id]
+    return {"type": "guest_update", "focus": list(focus), "shown": cards, "order": guest_order(st)}
+
+
+async def guest_push(table, focus=()):
+    pages = guest_pages.get(str(table))
+    if not pages:
+        return
+    msg = guest_update(table, focus)
+    for ws in list(pages):
+        try:
+            await send_json(ws, msg)
+        except Exception:
+            pages.pop(ws, None)
+
+
+def note_shown(table, reply, state):
+    """Блюда ответа — в «показанные» стола. Возвращает их id."""
+    # сначала блюда, о которых ответ по правилам (в тексте «Цезарь» может стоять рядом с «пармезаном» из состава),
+    # иначе — названные в тексте ответа (так говорит нейросеть)
+    ids = [i for i in (getattr(reply, "dish_ids", None) or []) if i in bot.by_id][:3] or \
+        [d["id"] for d in reply_dishes(reply)]
+    if ids:
+        old = state.get("shown", [])
+        state["shown"] = (ids + [i for i in old if i not in ids])[:GUEST_SHOWN]
+    return ids
+
+
+def qr_offer(table, reply, ids, state):
+    """Один раз за визит, когда Катя впервые рассказывает о блюде с фото: «наведите камеру на QR-код».
+    Не предлагаем, если страница стола уже открыта (или открывалась у этих гостей)."""
+    if not ids or reply.intent in QR_OFFER_SKIP or state.get("qr_offered") or state.get("qr_seen"):
+        return ""
+    if guest_pages.get(str(table)) or key_rid(table) is None:
+        return ""
+    media = media_of(key_rid(table))
+    m = next((media[k] for k in (media_key(bot.by_id[i].name) for i in ids if i in bot.by_id) if k in media), None)
+    if not m or not table_has_qr(table):
+        return ""
+    state["qr_offered"] = 1
+    if m.get("video"):
+        return " Если хотите увидеть, как это выглядит, наведите камеру телефона на QR-код на светильнике: там короткое видео."
+    return " Если хотите посмотреть фото, наведите камеру телефона на QR-код на светильнике."
+
+
+def guest_table_reset(table):
+    """За столом новые гости: страницы прежних гостей закрываются (им больше не видно, что заказывают другие)."""
+    pages = guest_pages.pop(str(table), None)
+    if not pages:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def bye():
+        for ws in list(pages):
+            try:
+                await send_json(ws, {"type": "guest_bye"})
+                await ws.close(1000, "new guests")
+            except Exception:
+                pass
+    loop.create_task(bye())
+
+
+async def guest_conn(ws, code):
+    code = (code or "").strip()
+    rows = cabinet.q("SELECT restaurant_id, number FROM tables WHERE guest_code = ?", code) \
+        if GUEST_CODE_RE.match(code) else []
+    if not rows:
+        await send_json(ws, {"type": "guest_error", "message": "QR-код не найден. Спросите официанта."})
+        await ws.close(4004, "code")
+        return
+    rid, number = rows[0]["restaurant_id"], rows[0]["number"]
+    current_rid.set(rid)
+    table = table_key(rid, number)
+    sess = sessions.get(table)      # до учёта страницы: стол мог долго молчать, тогда это уже новые гости
+    pages = guest_pages.setdefault(table, {})
+    if len(pages) >= GUEST_MAX_PER_TABLE or sum(len(p) for p in guest_pages.values()) >= GUEST_MAX:
+        await send_json(ws, {"type": "guest_error", "message": "Слишком много открытых страниц у этого стола."})
+        await ws.close(4008, "busy")
+        return
+    pages[ws] = sess.get("started")
+    if not sess["state"].get("qr_seen"):
+        sess["state"]["qr_seen"] = 1
+        sessions.save()
+        log(f"Стол {table}: гость открыл страницу стола по QR")
+        dialog_log(table, "guest_page", note="гость открыл страницу стола по QR")
+    brain = brain_for(rid)
+    media = media_of(rid)
+    try:
+        await send_json(ws, {"type": "guest_hello", "table": number, "restaurant": brain.venue.get("name") or "",
+                             "assistant": brain.bot.assistant_name or "Катя",
+                             "menu": [guest_card(d, media) for d in brain.bot.dishes]})
+        await send_json(ws, guest_update(table))
+        async for _ in ws:      # страница только смотрит: всё, что она присылает, не читаем
+            pass
+    except websockets.ConnectionClosed:
+        pass
+    finally:
+        p = guest_pages.get(table)
+        if p is not None:
+            p.pop(ws, None)
+            if not p:
+                guest_pages.pop(table, None)
 
 
 # ---------------------------------------------------------------- панель «Платы»
@@ -2835,6 +3031,13 @@ def devices_api_response(path, headers):
 
 async def handle(ws, path=None):
     peer = getattr(ws, "remote_address", None)
+    guest = (parse_qs(urlparse(connection_path(ws, path)).query).get("guest") or [""])[0]
+    if guest:                    # страница стола гостя (QR на светильнике): только смотрит
+        try:
+            await guest_conn(ws, guest)
+        except websockets.ConnectionClosed:
+            pass
+        return
     rights, rest, fixed_table, who, waiter_id = identify(connection_path(ws, path))
     current_rid.set(rest)        # ресторан этого подключения: его меню, его столы, его официанты
     if rights is None:
@@ -3480,6 +3683,180 @@ PAGES = {"/": "phone_test.html", "/index.html": "phone_test.html", "/phone_test.
          "/waiter": "waiter.html", "/waiter.html": "waiter.html"}
 
 
+# страница стола для гостя по QR-коду светильника (здесь же, в server.py: автообновление ставит только известные файлы)
+GUEST_PAGE = r'''<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#f7f4ee" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#161513" media="(prefers-color-scheme: dark)">
+<title>Меню стола</title>
+<style>
+  :root { --bg: #f7f4ee; --card: #ffffff; --text: #1d1b18; --muted: #6d675e; --line: #e5dfd4; --accent: #9a4a1c;
+          --accent-text: #ffffff; --soft: #f1e7dc; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #161513; --card: #211f1c; --text: #f1ece4; --muted: #a59d91; --line: #35312b; --accent: #e08a52;
+            --accent-text: #1a1107; --soft: #2d2620; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--line);
+           padding: max(10px, env(safe-area-inset-top)) 16px 0; }
+  .top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .top b { font-size: 17px; }
+  .top span { color: var(--muted); font-size: 14px; white-space: nowrap; }
+  nav { display: flex; gap: 4px; margin-top: 8px; }
+  nav button { flex: 1; font: inherit; font-size: 15px; background: none; border: 0; border-bottom: 2px solid transparent;
+               color: var(--muted); padding: 8px 4px; cursor: pointer; }
+  nav button.on { color: var(--text); border-color: var(--accent); font-weight: 600; }
+  main { max-width: 640px; margin: 0 auto; padding: 16px 16px max(24px, env(safe-area-inset-bottom)); display: grid; gap: 16px; }
+  .dish { background: var(--card); border: 1px solid var(--line); border-radius: 16px; overflow: hidden; }
+  .dish .media { width: 100%; aspect-ratio: 4 / 3; object-fit: cover; display: block; background: var(--soft); }
+  .dish .body { padding: 14px 16px 16px; display: grid; gap: 6px; }
+  .dish h2 { margin: 0; font-size: 21px; line-height: 1.25; }
+  .meta { color: var(--muted); font-size: 15px; }
+  .price { font-weight: 700; color: var(--text); }
+  .tag { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 999px; background: var(--soft); color: var(--accent); margin-right: 4px; }
+  .off { color: var(--muted); font-style: italic; }
+  .empty { text-align: center; color: var(--muted); padding: 36px 12px; border: 1px dashed var(--line); border-radius: 16px; }
+  .empty b { display: block; color: var(--text); font-size: 18px; margin-bottom: 6px; }
+  h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 4px 0 -6px; }
+  .strip { display: flex; gap: 10px; overflow-x: auto; padding-bottom: 4px; scroll-snap-type: x mandatory; }
+  .mini { flex: 0 0 132px; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
+          cursor: pointer; scroll-snap-align: start; text-align: left; padding: 0; font: inherit; color: inherit; }
+  .mini .ph { width: 100%; height: 88px; object-fit: cover; display: block; background: var(--soft); }
+  .mini div { padding: 6px 8px 8px; font-size: 13px; line-height: 1.3; }
+  .mini.on { border-color: var(--accent); }
+  .order { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 12px 16px; display: grid; gap: 6px; }
+  .order .ln { display: flex; justify-content: space-between; gap: 10px; }
+  .order .st { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .note { color: var(--muted); font-size: 14px; }
+  .chips { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
+  .chip { flex: 0 0 auto; font: inherit; font-size: 14px; border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px;
+          background: var(--card); color: var(--text); cursor: pointer; }
+  .chip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  .row { display: flex; gap: 12px; align-items: center; background: var(--card); border: 1px solid var(--line);
+         border-radius: 12px; padding: 8px; cursor: pointer; text-align: left; font: inherit; color: inherit; width: 100%; }
+  .row .ph { width: 64px; height: 64px; border-radius: 8px; object-fit: cover; background: var(--soft); flex: 0 0 64px; }
+  .row .t { min-width: 0; }
+  .row .t b { display: block; font-weight: 600; }
+  .list { display: grid; gap: 8px; }
+  .status { position: fixed; left: 16px; right: 16px; bottom: max(16px, env(safe-area-inset-bottom)); max-width: 608px; margin: 0 auto;
+            background: var(--text); color: var(--bg); border-radius: 12px; padding: 10px 14px; font-size: 14px; display: none; z-index: 5; }
+  .flash { animation: flash 1.2s ease-out; }
+  @keyframes flash { from { box-shadow: 0 0 0 4px var(--accent); } to { box-shadow: 0 0 0 0 transparent; } }
+  @media (prefers-reduced-motion: reduce) { .flash { animation: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="top"><b id="rest">Меню</b><span id="tbl"></span></div>
+  <nav><button data-tab="now" class="on">Сейчас</button><button data-tab="menu">Меню</button><button data-tab="order">Заказ</button></nav>
+</header>
+<main id="main"></main>
+<div class="status" id="status"></div>
+<script>
+"use strict";
+const code = (location.pathname.split("/")[2] || "").replace(/[^A-Za-z0-9_-]/g, "");
+let menu = [], shown = [], order = [], cur = null, tab = "now", cat = "", katya = "Катя", closed = false, tries = 0;
+const main = document.getElementById("main");
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function status(t) { const s = document.getElementById("status"); s.textContent = t || ""; s.style.display = t ? "block" : "none"; }
+function rub(n) { return n ? Number(n).toLocaleString("ru-RU") + " ₽" : ""; }
+function priceLine(d) {
+  const p = [d.price ? `<span class="price">${rub(d.price)}${d.per ? " за " + esc(d.per) : ""}</span>` : "", esc(d.vol || "")].filter(Boolean);
+  return p.join(" · ");
+}
+function mediaHtml(d, cls) {
+  if (d.video) return `<video class="${cls}" src="${esc(d.video)}" ${d.photo ? `poster="${esc(d.photo)}"` : ""} autoplay muted loop playsinline preload="auto"></video>`;
+  if (d.photo) return `<img class="${cls}" src="${esc(d.photo)}" alt="${esc(d.name)}" loading="lazy">`;
+  return "";
+}
+function dishCard(d) {
+  return `<article class="dish" id="cur">${mediaHtml(d, "media")}<div class="body">
+    <div>${d.hit ? `<span class="tag">хит</span>` : ""}<span class="meta">${esc(d.cat)}</span></div>
+    <h2>${esc(d.name)}</h2>
+    ${priceLine(d) ? `<div class="meta">${priceLine(d)}</div>` : ""}
+    ${d.off ? `<div class="off">Сейчас нет в наличии</div>` : ""}
+    ${d.text ? `<div>${esc(d.text)}</div>` : ""}
+    ${d.comp ? `<div class="meta">Состав: ${esc(d.comp)}</div>` : ""}</div></article>`;
+}
+function thumb(d, cls) {
+  return d.photo ? `<img class="${cls}" src="${esc(d.photo)}" alt="" loading="lazy">`
+    : d.video ? `<video class="${cls}" src="${esc(d.video)}#t=0.5" muted playsinline preload="metadata"></video>` : `<div class="${cls}"></div>`;
+}
+function orderHtml() {
+  if (!order.length) return `<div class="empty"><b>Заказа пока нет</b>Скажите вслух, что хотите заказать, и заказ появится здесь.</div>`;
+  const st = { sent: "передано официанту", asking: `${esc(katya)} уточняет`, cart: "в корзине" };
+  return `<div class="order">${order.map(o => `<div class="ln"><span>${esc(o.name)}${o.qty > 1 ? " × " + o.qty : ""}</span><span class="st">${st[o.state] || ""}</span></div>`).join("")}</div>
+    <p class="note">Так ${esc(katya)} поняла ваш заказ. Официант его проверит. Если что-то не так, скажите об этом вслух или официанту: заказать или изменить заказ с этой страницы нельзя.</p>`;
+}
+function render(flash) {
+  document.querySelectorAll("nav button").forEach(b => b.classList.toggle("on", b.dataset.tab === tab));
+  if (tab === "now") {
+    const c = cur || shown[0];
+    main.innerHTML = (c ? dishCard(c) : `<div class="empty"><b>Спросите вслух о любом блюде</b>${esc(katya)} расскажет о нём, а здесь появятся фото, описание и цена.</div>`)
+      + (shown.length > 1 ? `<h3>Вы спрашивали</h3><div class="strip">${shown.map(d => `<button class="mini ${c && d.id === c.id ? "on" : ""}" data-id="${d.id}">${thumb(d, "ph")}<div>${esc(d.name)}</div></button>`).join("")}</div>` : "")
+      + (order.length ? `<h3>Ваш заказ</h3>` + orderHtml() : "");
+    if (flash && c) { const el = document.getElementById("cur"); if (el) { el.classList.add("flash"); window.scrollTo({ top: 0, behavior: "smooth" }); } }
+  } else if (tab === "menu") {
+    const cats = [...new Set(menu.map(d => d.cat))];
+    if (!cat || !cats.includes(cat)) cat = cats[0] || "";
+    const list = menu.filter(d => d.cat === cat);
+    main.innerHTML = menu.length ? `<div class="chips">${cats.map(c => `<button class="chip ${c === cat ? "on" : ""}" data-cat="${esc(c)}">${esc(c)}</button>`).join("")}</div>
+      <div class="list">${list.map(d => `<button class="row" data-id="${d.id}">${thumb(d, "ph")}<span class="t"><b>${esc(d.name)}</b><span class="meta">${priceLine(d)}${d.off ? " · сейчас нет" : ""}</span></span></button>`).join("")}</div>`
+      : `<div class="empty">Меню загружается…</div>`;
+  } else {
+    main.innerHTML = orderHtml();
+  }
+  main.querySelectorAll("[data-id]").forEach(b => b.onclick = () => {
+    const id = Number(b.dataset.id);
+    cur = shown.find(d => d.id === id) || menu.find(d => d.id === id) || cur;
+    tab = "now"; render(true);
+  });
+  main.querySelectorAll("[data-cat]").forEach(b => b.onclick = () => { cat = b.dataset.cat; render(); });
+}
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => { tab = b.dataset.tab; render(); });
+function connect() {
+  if (!code) { status("Неверная ссылка. Отсканируйте QR-код на светильнике ещё раз."); return; }
+  const ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/?guest=" + encodeURIComponent(code));
+  ws.onopen = () => { tries = 0; status(""); };
+  ws.onmessage = ev => {
+    let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+    if (m.type === "guest_hello") {
+      menu = m.menu || []; katya = m.assistant || katya;
+      document.getElementById("rest").textContent = m.restaurant || "Меню";
+      document.getElementById("tbl").textContent = "стол " + m.table;
+      document.title = (m.restaurant || "Меню") + " · стол " + m.table;
+      render();
+    } else if (m.type === "guest_update") {
+      shown = m.shown || []; order = m.order || [];
+      const f = (m.focus || [])[0];
+      if (f !== undefined) { cur = shown.find(d => d.id === f) || cur; tab = "now"; }
+      render(f !== undefined);
+    } else if (m.type === "guest_bye") {
+      closed = true; menu = []; shown = []; order = []; cur = null;
+      main.innerHTML = `<div class="empty"><b>Спасибо, что были у нас!</b>За столом новые гости. Чтобы снова открыть меню, отсканируйте QR-код на светильнике.</div>`;
+    } else if (m.type === "guest_error") {
+      closed = true; status(m.message || "Ошибка");
+    }
+  };
+  ws.onclose = () => {
+    if (closed) return;
+    status("Нет связи, подключаюсь…");
+    setTimeout(connect, Math.min(15000, 1000 * Math.pow(2, tries++)));
+  };
+}
+render();
+connect();
+</script>
+</body>
+</html>
+'''
+
+
 # страница «Платы» (лежит прямо здесь, чтобы автообновление не требовало нового файла в списке)
 DEVICES_PAGE = r'''<!doctype html>
 <html lang="ru">
@@ -3873,6 +4250,9 @@ def process_request(*args):
     elif path.split("?")[0] == "/devices/api":
         status, ctype, body = devices_api_response(path, headers)
         extra = {"Cache-Control": "no-store"}
+    elif path.split("?")[0].startswith("/m/"):
+        status, ctype, body = HTTPStatus.OK, "text/html; charset=utf-8", GUEST_PAGE.encode()
+        extra = {"Cache-Control": "no-cache", "Referrer-Policy": "no-referrer"}
     elif path.split("?")[0] == "/logs":
         status, ctype, body = logs_response(path, headers)
         extra = {"Cache-Control": "no-store"}
