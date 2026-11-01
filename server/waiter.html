@@ -64,7 +64,7 @@
 
   /* вкладки «Заявки | Столы | История» */
   .tabs { display: flex; background: var(--card); border-radius: 10px; padding: 3px; margin: 4px 0 12px; }
-  .tabs button { flex: 1; padding: 8px 4px; border-radius: 8px; font-weight: 600; font-size: 15px; color: var(--muted); }
+  .tabs button { flex: 1; padding: 8px 2px; border-radius: 8px; font-weight: 600; font-size: 14px; color: var(--muted); }
   .tabs button.on { background: var(--tile); color: var(--text); }
   .tabs .cnt { display: inline-block; min-width: 18px; padding: 0 5px; border-radius: 9px; background: var(--katya);
                color: #000; font-size: 12px; margin-left: 4px; }
@@ -83,6 +83,15 @@
   .hist { background: var(--card); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
   .hist .h { display: flex; justify-content: space-between; font-weight: 700; font-size: 14px; }
   .hist .tx { font-size: 14px; margin-top: 2px; }
+  /* рация */
+  .ptt { width: 100%; height: 76px; border-radius: 38px; background: var(--busy); color: #000; font-size: 18px; font-weight: 700;
+         touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  .ptt.rec { background: var(--bad); color: #fff; }
+  .rcard { background: var(--card); border-radius: 12px; padding: 10px 12px; margin-bottom: 8px; }
+  .rcard.new { border: 1.5px solid var(--katya); }
+  .rcard .h { display: flex; justify-content: space-between; font-weight: 700; font-size: 14px; }
+  .rcard .tx { margin: 4px 0; }
+  .rcard .play { background: var(--tile); border-radius: 8px; padding: 7px 12px; font-size: 14px; font-weight: 600; }
   .sugs { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 4px; }
   .sugs button { background: var(--tile); border-radius: 8px; padding: 6px 9px; font-size: 13px; font-weight: 600; text-align: left; }
   .sugs button.find { background: none; color: var(--accent); }
@@ -197,6 +206,7 @@
       <button type="button" data-tab="reqs">Заявки<span id="t-cnt" class="cnt" style="display:none"></span></button>
       <button type="button" data-tab="tables">Столы</button>
       <button type="button" data-tab="hist">История</button>
+      <button type="button" data-tab="radio">Рация<span id="r-cnt" class="cnt" style="display:none"></span></button>
     </div>
     <div id="pane-reqs"><div id="reqs"></div></div>
     <div id="pane-tables" style="display:none">
@@ -204,6 +214,11 @@
       <div id="tables"></div>
     </div>
     <div id="pane-hist" style="display:none"><div id="hist"></div></div>
+    <div id="pane-radio" style="display:none">
+      <button id="ptt" type="button" class="ptt">● Держите и говорите</button>
+      <div id="r-msg" class="muted" style="text-align:center;min-height:20px;margin:8px 0"></div>
+      <div id="radio"></div>
+    </div>
   </div>
 </div>
 
@@ -318,10 +333,11 @@ $("me").addEventListener("click", () => { renderBoards(); show("s-more"); });
 function setTab(t) {
   tab = t; store("wtab", t);
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("on", b.dataset.tab === t));
-  for (const p of ["reqs", "tables", "hist"]) $("pane-" + p).style.display = p === t ? "" : "none";
+  for (const p of ["reqs", "tables", "hist", "radio"]) $("pane-" + p).style.display = p === t ? "" : "none";
   if (t === "tables") { askOrders(true); renderTables(); }
   if (t === "hist") renderHistory();
   if (t === "reqs") renderOrders();
+  if (t === "radio") { staffSeenText(); renderRadio(); }
 }
 document.querySelectorAll(".tabs button").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tab)));
 function setFilter(f) {
@@ -629,9 +645,9 @@ function renderBoards() {
   }
 }
 // ---------- вкладка «Столы»: светильник, открытый заказ iiko (только чтение), заявки ----------
+// «Мой» стол — тот, что официант сам открыл в iikoWaiter (закрепления столов в кабинете нет)
 function isMine(t) {
   if (ordersOf(t).some((o) => o.me)) return true;
-  if (iikoOrders && (iikoOrders.mine || []).map(String).includes(t)) return true;
   return requests.some((r) => String(r.table) === t && r.waiter && r.waiter === myName);
 }
 function tableTile(t) {
@@ -857,7 +873,164 @@ $("p-code").addEventListener("click", () => askKey("Личный код офиц
 function unlocked(name) {
   if (name) { myName = name; $("me").textContent = name.trim().charAt(0).toUpperCase(); $("m-name").textContent = name; }
   show("s-orders");
+  send({ type: "staff_history" });       // рация: сообщения за сутки
 }
+
+// ---------- рация: держишь кнопку — говоришь, отпустил — сервер распознаёт и отправляет по имени ----------
+// «Аня, тебя ждут за пятым» -> Ане; без имени — всем в смене. Сообщения хранятся на сервере сутки.
+let staff = [], heardSet = new Set();
+try { heardSet = new Set(JSON.parse(load("wheard", "[]"))); } catch (e) {}
+const staffUid = (m) => m.id + "|" + m.time;
+const staffMine = (m) => m.from === myName;
+function markHeard(m) {
+  if (heardSet.has(staffUid(m))) return;
+  heardSet.add(staffUid(m));
+  store("wheard", JSON.stringify([...heardSet].slice(-300)));
+}
+function staffSeenText() {               // текст без голоса прочитан, как только открыли вкладку
+  staff.filter((m) => !m.audio && !staffMine(m)).forEach(markHeard);
+}
+function renderRadio() {
+  const unheard = staff.filter((m) => !staffMine(m) && !heardSet.has(staffUid(m))).length;
+  const c = $("r-cnt"); c.textContent = unheard; c.style.display = unheard ? "" : "none";
+  if (tab !== "radio") return;
+  const box = $("radio"); box.innerHTML = "";
+  if (!staff.length) {
+    box.append(el("div", "empty", "Сообщений пока нет. Держите кнопку и скажите, например: «Аня, тебя ждут за пятым столом» — уйдёт Ане."));
+    return;
+  }
+  staff.slice().reverse().forEach((m) => {
+    const fresh = !staffMine(m) && !heardSet.has(staffUid(m));
+    const card = el("div", "rcard" + (fresh ? " new" : ""));
+    const who = staffMine(m) ? "Вы → " + ((m.to_names || []).join(", ") || "всем")
+                             : m.from + ((m.to || []).length ? "" : " (всем)");
+    const h = el("div", "h"); h.append(el("span", "", who), el("span", "muted", m.time || ""));
+    card.append(h);
+    if (m.table) card.append(el("span", "chip", "Стол " + m.table));
+    card.append(el("div", "tx", m.text || "Голосовое сообщение"));
+    if (m.audio) {
+      const b = el("button", "play", "▶ Прослушать"); b.type = "button";
+      b.addEventListener("click", () => { send({ type: "staff_audio", id: m.id }); markHeard(m); renderRadio(); });
+      card.append(b);
+    }
+    box.append(card);
+  });
+}
+function gotStaff(m) {
+  if (m.type === "staff_msg") {
+    staff = staff.filter((x) => x.id !== m.id); staff.push(m);
+    if (staff.length > 200) staff.shift();
+    if (!staffMine(m)) {
+      ding(); toast("Рация · " + m.from + ": " + (m.text || "голосовое"));
+      if (tab === "radio" && !m.audio) markHeard(m);
+    }
+    renderRadio();
+  } else if (m.type === "staff_history") {
+    staff = m.items || []; if (tab === "radio") staffSeenText(); renderRadio();
+  } else if (m.type === "staff_sent") {
+    const away = (m.offline || []).join(", ");
+    $("r-msg").textContent = "Ушло: " + ((m.to_names || []).join(", ") || "всем в смене") +
+      (away ? " · " + away + " не на связи — получит позже" : "");
+    if (navigator.vibrate) { try { navigator.vibrate(60); } catch (e) {} }
+  } else if (m.type === "staff_choose") {
+    modal((d) => {
+      dlgHead(d, "Кому отправить?", m.text);
+      const route = (to) => { send({ type: "staff_route", id: m.id, to: to }); closeModal(); $("r-msg").textContent = "Отправляю…"; };
+      for (const c of m.candidates || []) {
+        const b = el("button", "btn", c.name); b.type = "button"; b.addEventListener("click", () => route(c.id)); d.append(b);
+      }
+      const all = el("button", "btn alt", "Всем в смене"); all.type = "button"; all.addEventListener("click", () => route("all")); d.append(all);
+    });
+  } else if (m.type === "staff_audio") {
+    try {
+      const bin = atob(m.pcm_b64 || ""), u8 = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+      playPcm16(u8.buffer, m.rate || 16000);
+    } catch (e) { toast("Не удалось проиграть голосовое"); }
+  } else if (m.type === "staff_recalled") {
+    staff = staff.filter((x) => x.id !== m.id); renderRadio();
+  } else if (m.type === "staff_error") {
+    $("r-msg").textContent = m.message || "Ошибка рации"; toast(m.message || "Ошибка рации");
+  }
+}
+let radioPlayCtx = null;
+function playPcm16(buf, rate) {
+  if (!radioPlayCtx) radioPlayCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (radioPlayCtx.state === "suspended") radioPlayCtx.resume();
+  const i16 = new Int16Array(buf, 0, buf.byteLength >> 1), f32 = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f32[i] = i16[i] / 32768;
+  const ab = radioPlayCtx.createBuffer(1, f32.length, rate); ab.copyToChannel(f32, 0);
+  const src = radioPlayCtx.createBufferSource(); src.buffer = ab; src.connect(radioPlayCtx.destination); src.start();
+}
+
+// запись: PCM 16 бит моно 16 кГц, копится и уходит целиком, когда кнопку отпустили
+let rec = null;
+async function recStart() {
+  if (rec) return;
+  if (!myName) { $("r-msg").textContent = "Сначала войдите по ПИН"; return; }
+  const r = rec = { pcm: [], acc: [], pos: 0, stopAsked: false };
+  $("ptt").classList.add("rec"); $("ptt").textContent = "Говорите… отпустите — отправится"; $("r-msg").textContent = "";
+  if (navigator.vibrate) { try { navigator.vibrate(40); } catch (e) {} }
+  try {
+    r.stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } });
+    try { r.ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 }); }
+    catch (e) { r.ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+    await r.ctx.resume();
+    const push = (f32) => {                // понижение частоты до 16 кГц и в 16 бит
+      const ratio = r.ctx.sampleRate / 16000;
+      if (ratio === 1) for (let i = 0; i < f32.length; i++) r.acc.push(f32[i]);
+      else { while (r.pos < f32.length) { r.acc.push(f32[Math.floor(r.pos)]); r.pos += ratio; } r.pos -= f32.length; }
+      if (r.acc.length >= 1600) {
+        const i16 = new Int16Array(r.acc.length);
+        for (let i = 0; i < r.acc.length; i++) { const v = Math.max(-1, Math.min(1, r.acc[i])); i16[i] = v < 0 ? v * 32768 : v * 32767; }
+        r.pcm.push(i16); r.acc = [];
+      }
+    };
+    r.src = r.ctx.createMediaStreamSource(r.stream);
+    r.mute = r.ctx.createGain(); r.mute.gain.value = 0;
+    try {
+      const code = "class P extends AudioWorkletProcessor{process(i){const c=i[0][0];if(c)this.port.postMessage(c.slice(0));return true}}registerProcessor('pcm-cap',P);";
+      await r.ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code], { type: "application/javascript" })));
+      r.node = new AudioWorkletNode(r.ctx, "pcm-cap"); r.node.port.onmessage = (e) => push(e.data);
+    } catch (werr) {
+      r.node = r.ctx.createScriptProcessor(4096, 1, 1);
+      r.node.onaudioprocess = (e) => push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    }
+    r.src.connect(r.node); r.node.connect(r.mute); r.mute.connect(r.ctx.destination);
+    r.timer = setTimeout(recStop, 30000);  // дольше 30 с — наверняка забыли отпустить
+  } catch (err) {
+    recClose(r); rec = null;
+    $("r-msg").textContent = "Микрофон не включился: " + (err.message || err) + ". Разрешите микрофон для этого сайта.";
+    return;
+  }
+  if (r.stopAsked) recStop();            // отпустили, пока микрофон включался
+}
+function recClose(r) {
+  clearTimeout(r.timer);
+  try { if (r.node) { if (r.node.port) r.node.port.onmessage = null; r.node.onaudioprocess = null; r.node.disconnect(); } } catch (e) {}
+  try { if (r.src) r.src.disconnect(); } catch (e) {}
+  try { if (r.ctx) r.ctx.close(); } catch (e) {}
+  try { if (r.stream) r.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}   // значок микрофона гаснет
+  $("ptt").classList.remove("rec"); $("ptt").textContent = "● Держите и говорите";
+}
+function recStop() {
+  const r = rec; if (!r) return;
+  if (!r.node) { r.stopAsked = true; return; }
+  rec = null; recClose(r);
+  const n = r.pcm.reduce((a, x) => a + x.length, 0);
+  if (n < 16000 * 0.3) { $("r-msg").textContent = "Слишком коротко, не отправлено"; return; }
+  const all = new Int16Array(n); let o = 0;
+  for (const x of r.pcm) { all.set(x, o); o += x.length; }
+  if (!send({ type: "voice_start", rate: 16000 })) { $("r-msg").textContent = "Нет связи с сервером, не отправлено"; return; }
+  const bytes = new Uint8Array(all.buffer);
+  for (let i = 0; i < bytes.length; i += 32000) ws.send(bytes.slice(i, i + 32000));
+  send({ type: "voice_end" });
+  $("r-msg").textContent = "Отправляю…";
+}
+$("ptt").addEventListener("pointerdown", (e) => { e.preventDefault(); try { $("ptt").setPointerCapture(e.pointerId); } catch (x) {} recStart(); });
+$("ptt").addEventListener("pointerup", recStop);
+$("ptt").addEventListener("pointercancel", recStop);
+$("ptt").addEventListener("contextmenu", (e) => e.preventDefault());
 
 // ---------- связь ----------
 function connect() {
@@ -923,13 +1096,15 @@ function connect() {
     } else if (m.type === "push_subscribed") {
       if (m.ok) { pushInfo(""); if (pushAsked) toast("Уведомления включены"); } else toast("Сервер не принял подписку на уведомления.");
       pushAsked = false;
+    } else if (m.type && m.type.startsWith("staff_")) {
+      gotStaff(m);
     } else if (m.type === "seat_done") {
       toast("Стол " + m.table + ": гости посажены. " + (m.announced ? "Катя поздоровалась." : "Приветствия не было: " + m.reason + "."));
     }
   };
 }
 tablesFilter = load("wtf", "mine") === "all" ? "all" : "mine";
-setTab(["reqs", "tables", "hist"].includes(load("wtab", "reqs")) ? load("wtab", "reqs") : "reqs");
+setTab(["reqs", "tables", "hist", "radio"].includes(load("wtab", "reqs")) ? load("wtab", "reqs") : "reqs");
 if (KEY) { showPin("login", "Подключаюсь…"); connect(); } else askKey("Первый вход: личный код из кабинета");
 </script>
 </body>

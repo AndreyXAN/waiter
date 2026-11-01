@@ -3,7 +3,6 @@ package ru.waiter.watch
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
@@ -13,23 +12,20 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.ToneGenerator
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
-import android.view.KeyEvent
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 
 /**
- * Рация на часах. Кнопка Bluetooth-наушника: первое нажатие — сигнал и запись, второе — сигнал и отправка.
+ * Рация на часах: держишь кнопку (на экране или на корпусе часов) — пишется голос, отпустил — уходит на сервер.
  * Голос пишется с микрофона наушника (Bluetooth, если наушник его отдаёт) или часов, копится на часах и уходит
- * на сервер целиком: так тишину (микрофон не выдан) видно сразу, а обрыв связи не отправит пол-фразы.
+ * целиком: тишину (микрофон не выдан) видно сразу, а обрыв связи не отправит пол-фразы. Во время звонка не пишем.
  * Пришедшее голосовое играет в наушник по кнопке «Прослушать».
- *
- * send(sendJson, sendBytes) — отправка на сервер через соединение службы.
  */
 class Radio(
     private val ctx: Context,
@@ -39,65 +35,34 @@ class Radio(
 ) {
     private val main = Handler(Looper.getMainLooper())
     private val am = ctx.getSystemService(AudioManager::class.java)
-    private val session = MediaSession(ctx, "waiter-radio")
     private var record: AudioRecord? = null
     private var reader: Thread? = null
     private var pcm = ByteArrayOutputStream()
-    private var lastToggle = 0L
     private var player: AudioTrack? = null
     private val autoStop = Runnable { if (recording) stop() }
 
     var recording = false
         private set
 
-    init {
-        // кнопка наушника приходит как медиа-кнопка: в «плеер», который последним был активен, — то есть сюда
-        session.setCallback(object : MediaSession.Callback() {
-            override fun onMediaButtonEvent(intent: Intent): Boolean {
-                val ev = keyEvent(intent) ?: return false
-                if (ev.keyCode !in BUTTONS) return false
-                if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) toggle()
-                return true
-            }
-
-            // некоторые наушники присылают сразу «играть / пауза», а не нажатие кнопки
-            override fun onPlay() = toggle()
-            override fun onPause() = toggle()
-        }, main)
-        session.setPlaybackState(PlaybackState.Builder()
-            .setActions(PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE)
-            .setState(PlaybackState.STATE_PAUSED, 0, 1f)
-            .build())
-        session.isActive = true
-    }
-
     fun release() {
         if (recording) cancel()
         player?.release()
-        session.release()
     }
 
-    /** Нажатие кнопки наушника или «Говорить» на экране часов. */
-    fun toggle() {
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastToggle < 600) return            // одно нажатие наушники иногда присылают дважды
-        lastToggle = now
-        if (recording) stop() else start()
-    }
-
+    /** Кнопку нажали: начинаем запись. */
     @SuppressLint("MissingPermission")
-    private fun start() {
+    fun start() {
+        if (recording) return
         if (ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            beep(ToneGenerator.TONE_PROP_NACK)
-            Store.radioMsg = "Нет доступа к микрофону: откройте приложение на часах"
-            onChanged()
-            return
+            return fail("Нет доступа к микрофону: откройте приложение и разрешите микрофон")
         }
-        if (Store.waiter.isEmpty()) {
-            beep(ToneGenerator.TONE_PROP_NACK)
-            return
+        if (Store.waiter.isEmpty()) return fail("Сначала войдите по PIN")
+        if (am.mode == AudioManager.MODE_IN_CALL || am.mode == AudioManager.MODE_RINGTONE ||
+            am.mode == AudioManager.MODE_IN_COMMUNICATION) {
+            return fail("Идёт звонок — рация не пишет")
         }
         beep(ToneGenerator.TONE_PROP_BEEP)
+        vibrate(60)
         useHeadsetMic(true)
         val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = try {
@@ -109,16 +74,13 @@ class Radio(
         if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
             rec?.release()
             useHeadsetMic(false)
-            beep(ToneGenerator.TONE_PROP_NACK)
-            Store.radioMsg = "Микрофон не включился"
-            onChanged()
-            return
+            return fail("Микрофон не включился")
         }
         pcm = ByteArrayOutputStream()
         record = rec
         recording = true
         Store.recording = true
-        Store.radioMsg = "Говорите… нажмите ещё раз, чтобы отправить"
+        Store.radioMsg = "Говорите… отпустите кнопку — отправится"
         rec.startRecording()
         val out = pcm
         reader = Thread {
@@ -132,6 +94,24 @@ class Radio(
         onChanged()
     }
 
+    /** Кнопку отпустили: отправляем (или говорим, почему нет). */
+    fun stop() {
+        if (!recording) return
+        val data = finishRecording()
+        when {
+            data.size < RATE * 2 * 3 / 10 -> fail("Слишком коротко, не отправлено")    // меньше 0,3 с
+            silent(data) -> fail("Тишина: часы не дали микрофон. Откройте приложение и повторите")
+            send(data) -> { Store.radioMsg = "Отправляю…"; onChanged() }              // кому — скажет сервер
+            else -> fail("Нет связи с сервером, не отправлено")
+        }
+    }
+
+    private fun fail(msg: String) {
+        beep(ToneGenerator.TONE_PROP_NACK)
+        Store.radioMsg = msg
+        onChanged()
+    }
+
     private fun finishRecording(): ByteArray {
         main.removeCallbacks(autoStop)
         recording = false
@@ -142,28 +122,6 @@ class Radio(
         record = null
         useHeadsetMic(false)
         return synchronized(pcm) { pcm.toByteArray() }
-    }
-
-    private fun stop() {
-        val data = finishRecording()
-        when {
-            data.size < RATE * 2 * 3 / 10 -> {           // меньше 0,3 с — случайное нажатие
-                beep(ToneGenerator.TONE_PROP_NACK)
-                Store.radioMsg = "Слишком коротко, не отправлено"
-            }
-            silent(data) -> {
-                beep(ToneGenerator.TONE_PROP_NACK)
-                Store.radioMsg = "Тишина: часы не дали микрофон. Откройте приложение на часах и повторите"
-            }
-            send(data) -> {
-                Store.radioMsg = "Отправляю…"            // кому ушло, скажет сервер (staff_sent)
-            }
-            else -> {
-                beep(ToneGenerator.TONE_PROP_NACK)
-                Store.radioMsg = "Нет связи с сервером, не отправлено"
-            }
-        }
-        onChanged()
     }
 
     private fun cancel() {
@@ -246,7 +204,7 @@ class Radio(
         player = t
     }
 
-    /** Короткий сигнал в наушник: «пишу», «ушло», «ошибка», «выберите на часах». */
+    /** Короткий сигнал в наушник: «пишу», «ушло», «ошибка», «пришло / выберите на часах». */
     fun beep(tone: Int) {
         try {
             val g = ToneGenerator(AudioManager.STREAM_MUSIC, 90)
@@ -256,16 +214,16 @@ class Radio(
         }
     }
 
+    private fun vibrate(ms: Long) {
+        val v: Vibrator = if (Build.VERSION.SDK_INT >= 31)
+            ctx.getSystemService(VibratorManager::class.java).defaultVibrator
+        else @Suppress("DEPRECATION") ctx.getSystemService(Vibrator::class.java)
+        v.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+
     companion object {
         const val RATE = 16000
-        private const val MAX_S = 60
+        private const val MAX_S = 30                 // дольше — почти наверняка забыли отпустить
         private const val CHUNK = 32000              // 1 с звука в одном сообщении
-        private val BUTTONS = setOf(KeyEvent.KEYCODE_HEADSETHOOK, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
-            KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE)
-
-        @Suppress("DEPRECATION")
-        private fun keyEvent(i: Intent): KeyEvent? =
-            if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-            else i.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
     }
 }

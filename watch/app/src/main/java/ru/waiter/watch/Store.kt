@@ -51,6 +51,8 @@ data class StaffMsg(
     val time: String,
     val audio: Boolean,
 ) {
+    /** Сервер после перезапуска снова считает с 1, поэтому «то же самое» узнаём по номеру и времени. */
+    val uid get() = "$id|$time"
     val mine get() = from == Store.waiter
     val title get() = if (mine) "Вы → " + toNames.joinToString().ifEmpty { "всем" }
                       else from + if (toNames.isEmpty()) " (всем)" else ""
@@ -71,7 +73,8 @@ data class StaffChoice(val id: Int, val text: String, val candidates: List<Pair<
 /** Общее состояние приложения. Меняется и читается только в главном потоке. */
 object Store {
     val requests = mutableListOf<Req>()
-    val staff = mutableListOf<StaffMsg>()     // рация: сообщения смены, новые в конце
+    val staff = mutableListOf<StaffMsg>()     // рация: непрослушанные сообщения коллег, новые в конце
+    val heard = LinkedHashSet<String>()       // uid прослушанных: история смены их больше не вернёт
     var choice: StaffChoice? = null
     var radioMsg = ""        // что сейчас с рацией: «Говорите…», «→ Ане», ошибка
     var recording = false

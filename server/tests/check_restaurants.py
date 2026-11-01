@@ -583,22 +583,64 @@ async def run_staff(port, keys, db):
     await tl.send({"type": "staff_audio", "id": v["id"] if v else 0})
     au = await tl.wait("staff_audio")
     check(au and len(base64.b64decode(au["pcm_b64"])) == 32000 and au["rate"] == 16000, "звук голосового по запросу")
+    radio_dir = os.path.join(os.path.dirname(os.path.dirname(db)), "staff_radio")
+    pcm_file = os.path.join(radio_dir, "%d.pcm" % (v["id"] if v else 0))
+    check(os.path.getsize(pcm_file) == 32000 if os.path.exists(pcm_file) else False, "голосовое сохранено на диске")
     await other.send({"type": "staff_audio", "id": v["id"] if v else 0})
     e = await other.wait("staff_error")
     check(e is not None and not other.kinds("staff_audio"), "чужой ресторан звук не получит")
     await ak.send({"type": "staff_recall", "id": v["id"] if v else 0})
     check(await tl.wait("staff_recalled") is not None, "отправитель отменил голосовое — у коллег оно исчезло")
+    check(not os.path.exists(pcm_file), "отменённое голосовое стёрто с диска")
 
     await asm.send({"type": "staff_history"})
     h = await asm.wait("staff_history")
     texts = [m["text"] for m in (h or {}).get("items", [])]
     check(texts == ["Аня, подойди к бару", "Кто свободен, заберите заказ с кухни"],
           "история рации: только свои и общие, без чужих личных и отменённых: %s" % texts)
+    # адресат не на связи: сообщение ему (увидит при входе), а не всем
+    vid, vcode = st.add_waiter(1, "Апостолов Вадим")
+    await tl.send({"type": "staff_text", "text": "Вадим, забери с кухни тортик"})
+    sent = await tl.wait("staff_sent", pred=lambda m: m["text"].startswith("Вадим"))
+    await asyncio.sleep(0.3)
+    check(sent and sent["to_names"] == ["Апостолов Вадим"] and sent["offline"] == ["Апостолов Вадим"]
+          and not [m for m in ak.kinds("staff_msg") + asm.kinds("staff_msg") if m["text"].startswith("Вадим")],
+          "Вадим не на связи: сообщение ему, а не всем; отправитель знает, что он получит позже: %s" % sent)
+    vc = await connect(port, vcode)
+    await vc.send({"type": "hello", "role": "waiter"})
+    await vc.wait("waiter_init")
+    await vc.send({"type": "staff_history"})
+    vh = await vc.wait("staff_history")
+    check(vh and any(m["text"] == "Вадим, забери с кухни тортик" for m in vh["items"]), "Вадим вошёл — сообщение у него")
+    return vcode
     wl = await connect(port, "wai-legacy")                  # общий пароль, ПИН не введён
     await wl.send({"type": "hello", "role": "waiter"})
     await wl.wait("waiter_init")
     await wl.send({"type": "staff_text", "text": "Аня, привет"})
     check(await wl.wait("staff_error") is not None, "без входа по ПИН рацией пользоваться нельзя")
+
+
+async def run_staff_restart(port, vcode):
+    vc = await connect(port, vcode)
+    await vc.send({"type": "hello", "role": "waiter"})
+    await vc.wait("waiter_init")
+    await vc.send({"type": "staff_history"})
+    vh = await vc.wait("staff_history")
+    check(vh and any(m["text"] == "Вадим, забери с кухни тортик" for m in vh["items"]),
+          "после перезапуска сервера сообщения рации за сутки на месте")
+    await vc.send({"type": "staff_text", "text": "Вадим проверяет номера"})
+    s = await vc.wait("staff_sent")
+    check(s and s["id"] > max(m["id"] for m in vh["items"]), "новые сообщения после перезапуска не путаются со старыми")
+
+
+async def run_staff_expired(port, vcode, tmp):
+    vc = await connect(port, vcode)
+    await vc.send({"type": "hello", "role": "waiter"})
+    await vc.wait("waiter_init")
+    await vc.send({"type": "staff_history"})
+    vh = await vc.wait("staff_history")
+    left = [n for n in os.listdir(os.path.join(tmp, "staff_radio")) if n.endswith(".pcm")]
+    check(vh is not None and not vh["items"] and not left, "сообщения рации старше срока хранения стёрты (и звук)")
 
 
 def start_server(tmp, port, cabinet_db, log_name, **extra):
@@ -634,7 +676,14 @@ def main():
         print("Светильник, привязанный с телефона")
         asyncio.run(run_lamp(port, os.path.join(tmp, "cabinet", "cabinet.db")))
         print("Рация официантов")
-        asyncio.run(run_staff(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
+        vcode = asyncio.run(run_staff(port, keys, os.path.join(tmp, "cabinet", "cabinet.db")))
+        port = free_port()               # перезапуск: сообщения рации за сутки — с диска
+        procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server-restart"))
+        asyncio.run(run_staff_restart(port, vcode))
+        time.sleep(1.5)                  # срок хранения 1 с вместо суток: старое стирается
+        port = free_port()
+        procs.append(start_server(tmp, port, os.path.join(tmp, "cabinet", "cabinet.db"), "server-expired", STAFF_KEEP_S="1"))
+        asyncio.run(run_staff_expired(port, vcode, tmp))
         print("Заказ в iiko из приложения официанта")
         sys.path.insert(0, SERVER)
         from menu_logic import load_menu

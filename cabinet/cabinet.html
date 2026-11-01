@@ -383,37 +383,30 @@ async function lampDialog(t) {
 async function waiters(pane) {
   const [ws, ts] = await Promise.all([api("GET", R() + "/waiters"), api("GET", R() + "/tables")]);
   tablesCache = ts;
-  const tname = id => (ts.find(t => t.id === id) || {}).number;
   pane.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Официанты (${ws.length})</h2><button class="primary" id="add">Добавить официанта</button></div>
     <div class="card"><div class="list">${ws.length ? ws.map(w => `<div class="item"><div class="grow">
         <b>${esc(w.name)}</b>${w.active ? "" : ` <span class="warn">не работает</span>`}
-        <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}${w.table_ids.length ? "столы: " + w.table_ids.map(tname).filter(Boolean).map(esc).join(", ") : "все столы"} · код …${esc(w.code_hint)} · ${w.has_pin ? "ПИН есть" : `<span class="warn">нет ПИН</span>`}${w.iiko_id ? ` · <span class="good">связан с iiko</span>` : ""}</div></div>
+        <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}код …${esc(w.code_hint)} · ${w.has_pin ? "ПИН есть" : `<span class="warn">нет ПИН</span>`}${w.iiko_id ? ` · <span class="good">связан с iiko</span>` : ""}</div></div>
         <button class="small" data-id="${w.id}">Изменить</button></div>`).join("")
       : `<p class="muted">Официантов пока нет. У каждого будет личный код: им официант входит в приложение на телефоне и на часах.</p>`}</div></div>`;
   document.getElementById("add").onclick = () => waiterDialog(null);
   pane.querySelectorAll("[data-id]").forEach(b => b.onclick = () => waiterDialog(ws.find(w => w.id === Number(b.dataset.id))));
 }
 function waiterDialog(w) {
-  const sel = new Set(w ? w.table_ids : []);
   dialog(w ? w.name : "Новый официант", `
     <div class="row"><label>Имя<input name="name" required maxlength="60" value="${esc(w ? w.name : "")}"></label>
     <label>Телефон<input name="phone" maxlength="30" type="tel" value="${esc(w ? w.phone : "")}"></label></div>
-    <div><div class="muted" style="margin-bottom:6px">Столы официанта (не выбраны — заявки со всех столов)</div>
-    <div class="chips" id="chips">${tablesCache.map(t => `<span class="chip ${sel.has(t.id) ? "on" : ""}" data-t="${t.id}">${esc(t.number)}</span>`).join("") || `<span class="muted">Сначала добавьте столы.</span>`}</div></div>
+    <p class="muted">Столы за официантами не закрепляются: стол берёт себе тот, кто откроет его в iikoWaiter, а пока стол ничей, заявки Кати видят все официанты смены.</p>
     ${w ? `<label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" name="active" style="width:auto" ${w.active ? "checked" : ""}> Работает (получает заявки)</label>
       <div class="row"><button type="button" id="code">Новый код входа</button><button type="button" id="pin">${w.has_pin ? "Новый PIN часов" : "Выдать PIN часов"}</button><button type="button" class="danger" id="del">Удалить</button></div>` : ""}`,
     async d => {
-      const body = { name: d.name, phone: d.phone, table_ids: [...sel], active: w ? !!d.active : true };
+      const body = { name: d.name, phone: d.phone, table_ids: [], active: w ? !!d.active : true };
       if (w) { await api("PUT", R() + "/waiters/" + w.id, body); reload(); return; }
       const r = await api("POST", R() + "/waiters", body);
       document.getElementById("dlg").close(); await reload();
       showSecret("Код входа и PIN: " + body.name, "код " + r.code + " · PIN " + r.pin, "Показываются один раз, передайте их официанту. Код — вход в приложение на телефоне. PIN из 5 цифр — вход на общих часах ресторана: официант вводит его, когда надевает часы. Потерянные код и PIN можно заменить новыми.");
       return false;
     });
-  document.getElementById("chips").onclick = ev => {
-    const c = ev.target.closest(".chip"); if (!c) return;
-    const id = Number(c.dataset.t); sel.has(id) ? sel.delete(id) : sel.add(id); c.classList.toggle("on");
-  };
   if (!w) return;
   document.getElementById("code").onclick = async () => {
     if (!confirm("Старый код перестанет работать. Продолжить?")) return;

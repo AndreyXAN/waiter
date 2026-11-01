@@ -102,19 +102,15 @@ def main():
     check(set(json.load(open(os.path.join(tmp, "subs.json")))) == {"https://push.example/%d" % i for i in (1, 2, 3)},
           "подписки сохранены в файл")
 
-    # закрепление столов: Мария — стол 5, Иван — без столов (все)
+    # стол официант берёт себе сам (открывает в iikoWaiter); закрепление столов в кабинете не учитывается
     server.cabinet.waiter_tables = lambda wid: {"5"} if wid == 11 else set()
-    t = wp.targets(1, "5")
-    check(set(t) == {"https://push.example/1", "https://push.example/2"}, "стол 5: Марии и Ивану (у него все столы)")
     t = wp.targets(1, "7")
-    check(set(t) == {"https://push.example/2"}, "стол 7: только Ивану (Мария ведёт стол 5)")
-    server.cabinet.waiter_tables = lambda wid: {"5"}
-    t = wp.targets(1, "7")
-    check(set(t) == {"https://push.example/1", "https://push.example/2"}, "стол 7 ничей: всем официантам ресторана")
+    check(set(t) == {"https://push.example/1", "https://push.example/2"},
+          "стол не открыт в iiko: всем официантам ресторана (закрепление в кабинете не мешает)")
     check(set(wp.targets(2, "1")) == {"https://push.example/3"}, "другой ресторан — только его официанту")
     check(set(wp.targets(1, "5", 12)) == {"https://push.example/2"}, "стол открыт в iiko Иваном: заявка только ему")
     check(set(wp.targets(1, "7", 99)) == {"https://push.example/1", "https://push.example/2"},
-          "официант стола не подписан на уведомления: как раньше, по закреплению")
+          "официант стола не подписан на уведомления: всем")
     # отправка: недоступная служба push не роняет сервер; «подписка больше не действует» (410) — удаляется
     import asyncio
     server.cabinet.waiter_tables = lambda wid: set()
