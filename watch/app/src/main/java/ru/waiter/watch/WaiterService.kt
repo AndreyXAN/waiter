@@ -315,8 +315,7 @@ class WaiterService : Service() {
                 val off = m.optJSONArray("offline")
                 val away = (0 until (off?.length() ?: 0)).joinToString { off!!.getString(it) }
                 Store.radioMsg = "Ушло: " + names.ifEmpty { "всем в смене" } +
-                    if (away.isNotEmpty()) "
-$away не на связи — получит позже" else ""
+                    if (away.isNotEmpty()) " · $away не на связи — получит позже" else ""
                 radio.beep(ToneGenerator.TONE_PROP_ACK)
                 Store.changed()
             }
