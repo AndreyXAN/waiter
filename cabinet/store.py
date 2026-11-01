@@ -97,6 +97,18 @@ CREATE TABLE IF NOT EXISTS menus (
     uploaded INTEGER NOT NULL,
     active INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS dish_media (       -- фото и видео блюд для страницы стола (QR на светильнике)
+    id INTEGER PRIMARY KEY,
+    restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+    dish_key TEXT NOT NULL,                   -- название блюда без регистра и знаков (media_key): переживает новое меню
+    dish_name TEXT NOT NULL DEFAULT '',
+    kind TEXT NOT NULL,                       -- photo | video
+    file TEXT NOT NULL DEFAULT '',            -- имя файла в папке media ресторана; '' — фото из iiko убрали вручную
+    source TEXT NOT NULL DEFAULT 'upload',    -- upload (загрузили в кабинете) | iiko (скачано из меню iiko)
+    source_url TEXT NOT NULL DEFAULT '',
+    created INTEGER NOT NULL,
+    UNIQUE (restaurant_id, dish_key, kind)
+);
 CREATE TABLE IF NOT EXISTS lamp_tickets (     -- одноразовые билеты привязки светильника к столу
     ticket_hash TEXT PRIMARY KEY,
     restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
@@ -200,6 +212,9 @@ class Store:
         if "lamp" not in cols:          # база создана до привязки светильников с телефона
             self.db.execute("ALTER TABLE tables ADD COLUMN lamp TEXT NOT NULL DEFAULT ''")
             self.db.execute("ALTER TABLE tables ADD COLUMN lamp_at INTEGER NOT NULL DEFAULT 0")
+        if "guest_code" not in cols:    # база создана до QR-кода стола для гостей
+            self.db.execute("ALTER TABLE tables ADD COLUMN guest_code TEXT NOT NULL DEFAULT ''")
+        self.db.execute("CREATE UNIQUE INDEX IF NOT EXISTS tables_guest_code ON tables(guest_code) WHERE guest_code != ''")
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(restaurants)")}
         if "wifi_ssid" not in cols:     # Wi-Fi ресторана: его получает светильник при привязке
             self.db.execute("ALTER TABLE restaurants ADD COLUMN wifi_ssid TEXT NOT NULL DEFAULT ''")
@@ -363,13 +378,55 @@ class Store:
 
     def tables(self, rid):
         rows = self.q("SELECT id, number, zone, seats, device_key_hint, device_key_hash IS NOT NULL AS has_key, "
-                      "lamp, lamp_at "
+                      "lamp, lamp_at, guest_code != '' AS has_qr "
                       "FROM tables WHERE restaurant_id = ?", rid)
         rows.sort(key=lambda t: natural_key(t["number"]))     # «Италия 2» раньше «Италия 10»
         return rows
 
     def table(self, rid, tid):
         return self.one("SELECT * FROM tables WHERE id = ? AND restaurant_id = ?", tid, rid)
+
+    def guest_code(self, rid, tid):
+        """Код стола в QR-коде для гостей (https://сервер/m/КОД). Создаётся один раз: напечатанный QR не устаревает.
+        Код случайный (не номер стола), поэтому чужой стол по нему не угадать."""
+        for _ in range(5):
+            t = self.table(rid, tid)
+            if not t or t["guest_code"]:
+                return t["guest_code"] if t else ""
+            try:
+                self.run("UPDATE tables SET guest_code = ? WHERE id = ? AND restaurant_id = ? AND guest_code = ''",
+                         secrets.token_urlsafe(6), tid, rid)
+            except sqlite3.IntegrityError:      # такой код уже есть у другого стола: берём другой
+                continue
+        return (self.table(rid, tid) or {}).get("guest_code", "")
+
+    # ---------------------------------------------------------------- фото и видео блюд
+
+    def media(self, rid):
+        return self.q("SELECT * FROM dish_media WHERE restaurant_id = ? ORDER BY dish_key, kind", rid)
+
+    def set_media(self, rid, key, name, kind, file, source="upload", url=""):
+        """Фото или видео блюда (одно каждого вида). Возвращает имя прежнего файла, чтобы его удалить."""
+        with self.tx():
+            old = self.one("SELECT file FROM dish_media WHERE restaurant_id = ? AND dish_key = ? AND kind = ?", rid, key, kind)
+            self.run("INSERT INTO dish_media (restaurant_id, dish_key, dish_name, kind, file, source, source_url, created) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (restaurant_id, dish_key, kind) DO UPDATE SET "
+                     "dish_name = excluded.dish_name, file = excluded.file, source = excluded.source, "
+                     "source_url = excluded.source_url, created = excluded.created",
+                     rid, key, name, kind, file, source, url, now())
+        return old["file"] if old and old["file"] != file else ""
+
+    def delete_media(self, rid, mid):
+        """Убрать фото или видео. Фото из iiko не удаляется из базы, а помечается пустым: иначе оно скачается снова."""
+        with self.tx():
+            m = self.one("SELECT * FROM dish_media WHERE id = ? AND restaurant_id = ?", mid, rid)
+            if not m:
+                return None
+            if m["source"] == "iiko" or m["source"] == "removed":
+                self.run("UPDATE dish_media SET file = '', source = 'removed' WHERE id = ?", mid)
+            else:
+                self.run("DELETE FROM dish_media WHERE id = ?", mid)
+        return m
 
     def add_table(self, rid, number, zone="", seats=0):
         return self.run("INSERT INTO tables (restaurant_id, number, zone, seats, created) VALUES (?, ?, ?, ?, ?)",
