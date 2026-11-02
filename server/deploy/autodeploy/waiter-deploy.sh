@@ -28,6 +28,7 @@ FILES="server.py staff_voice.py menu_logic.py llm.py feedback.py check_logic.py 
 FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
 IIKO_CHANGED=0                # обновился cabinet/iiko.py, которым пользуется и Катя
 CAB_NOTE=""                   # итог обновления кабинета ресторанов (строка «cabinet:» в deploy-status.txt)
+MGR_NOTE=""                   # итог обновления кабинета управляющего (строка «manager:»)
 
 [ -f "$CONF" ] || { echo "Нет $CONF. Сначала: sudo bash deploy/autodeploy/install.sh"; exit 1; }
 # shellcheck disable=SC1090
@@ -47,6 +48,7 @@ status() {   # status ИТОГ КОММИТ "пояснение" [файл с п
     echo "time:   $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "note:   $3"
     [ -n "$CAB_NOTE" ] && echo "cabinet: $CAB_NOTE"
+    [ -n "$MGR_NOTE" ] && echo "manager: $MGR_NOTE"
     if [ -n "${4:-}" ] && [ -f "$4" ]; then
       echo "----"
       # на всякий случай вырезаем всё похожее на пароли из адресов
@@ -128,6 +130,56 @@ deploy_cabinet() {
   logger -t waiter-deploy "cabinet $CAB_NOTE"
 }
 deploy_cabinet
+
+# ---------------------------------------------------------------- кабинет управляющего
+# Отдельная служба waiter-manager (manager/deploy/install.sh): отчёты iiko. Своя проверка, копия, откат;
+# ни Катю, ни кабинет ресторанов не перезапускает.
+MGR_APP=$APP/manager
+MGR_FILES="manager.py reports.py check_manager.py manager.html"
+manager_changed() {
+  local f
+  for f in $MGR_FILES; do cmp -s "$REPO/manager/$f" "$MGR_APP/$f" || return 0; done
+  return 1
+}
+manager_healthy() {
+  local i
+  for i in $(seq 1 10); do
+    sleep 1
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:8780/manager/health)" = "200" ] && return 0
+  done
+  return 1
+}
+deploy_manager() {
+  [ -f /etc/systemd/system/waiter-manager.service ] && [ -d "$REPO/manager" ] || return 0
+  manager_changed || return 0
+  local chk bk f
+  chk=$(mktemp -d)
+  cp -a "$REPO/manager"/. "$chk"/
+  if ! ( cd "$chk" && "$APP/venv/bin/python" -m py_compile ./*.py && \
+         timeout 120 "$APP/venv/bin/python" check_manager.py ) >"$STATE/manager-check.log" 2>&1; then
+    rm -rf "$chk"
+    MGR_NOTE="CHECK_FAILED $SHORT: новая версия кабинета управляющего не прошла проверку, работает прежняя"
+    logger -t waiter-deploy "manager $MGR_NOTE"
+    return 0
+  fi
+  rm -rf "$chk"
+  bk="$BACKUPS/manager-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$bk"
+  for f in $MGR_FILES; do [ -f "$MGR_APP/$f" ] && cp -a "$MGR_APP/$f" "$bk/"; done
+  ls -1dt "$BACKUPS"/manager-*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+  install -d -m 755 "$MGR_APP"
+  for f in $MGR_FILES; do install -m 644 "$REPO/manager/$f" "$MGR_APP/$f"; done
+  systemctl restart waiter-manager
+  if manager_healthy; then
+    MGR_NOTE="OK $SHORT"
+  else
+    for f in $MGR_FILES; do [ -f "$bk/$f" ] && install -m 644 "$bk/$f" "$MGR_APP/$f"; done
+    systemctl restart waiter-manager
+    MGR_NOTE="ROLLED_BACK $SHORT: новая версия кабинета управляющего не запустилась, вернул прежнюю"
+  fi
+  logger -t waiter-deploy "manager $MGR_NOTE"
+}
+deploy_manager
 
 # ---------------------------------------------------------------- изменилось ли что-то у Кати
 server_changed() {
