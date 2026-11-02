@@ -142,3 +142,16 @@ def resolve(text, roster, sender_id=None):
             return {"to": [hit[0][0]], "choose": [], "table": table}
         return {"to": [], "choose": [h[0] for h in hit], "table": table}
     return {"to": [], "choose": [], "table": table}
+
+
+def to_all(text):
+    """Сказано «всем» / «кто свободен» раньше любого имени — сообщение для всех."""
+    for w in words(text)[:12]:
+        if w in ALL_WORDS:
+            return True
+        if w in ALL_FORMS:
+            return False
+    return False
+
+
+ALL_FORMS = {f for n in ALL_NAMES for f in forms(n)}

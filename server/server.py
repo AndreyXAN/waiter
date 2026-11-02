@@ -887,6 +887,10 @@ class Cabinet:
         finally:
             con.close()
 
+    def waiters(self, rid):
+        """Работающие официанты ресторана: [{"id", "name"}] (рация: адресат, который сейчас не на связи)."""
+        return self.q("SELECT id, name FROM waiters WHERE restaurant_id = ? AND active = 1", rid)
+
     def waiter_tables(self, wid):
         """Номера столов, закреплённых за официантом; пусто — все столы."""
         return {r["number"] for r in self.q("SELECT t.number FROM waiter_tables wt JOIN tables t ON t.id = wt.table_id "
@@ -1169,15 +1173,81 @@ async def watches_changed(rid):
 # «voice_end». Сервер распознаёт речь, по имени в начале фразы находит адресата среди тех, кто сейчас в смене
 # (вошёл по ПИН на часах или в приложении), и отправляет ему текст и звук. Имени нет — всем в смене;
 # два человека с одним именем и уточнить нечем — отправитель выбирает сам (staff_choose -> staff_route).
-# Сообщения и звук живут в памяти сервера до конца смены (после перезапуска пусто).
+# Сообщения и их звук хранятся на диске ровно сутки (STAFF_KEEP_S), переживают перезапуск сервера, потом стираются:
+# список — staff_radio/messages.json, звук каждого — staff_radio/<id>.pcm (PCM 16 бит моно).
 staff_on = {}              # соединение -> {"id": официант кабинета, "name", "rid"}: кто в смене и где его часы/телефон
-staff_msgs = []            # сообщения смены (без звука)
-staff_audio = {}           # id сообщения -> (частота, PCM)
+staff_msgs = []            # сообщения за сутки (звук — в файлах)
 staff_pending = {}         # id -> сообщение, ждёт, кому из тёзок его отправить
 _staff_counter = [0]
 STAFF_MAX_S = 60           # самое длинное голосовое
-STAFF_KEEP_S = 16 * 3600
+STAFF_KEEP_S = int(os.environ.get("STAFF_KEEP_S", str(24 * 3600)))
 STAFF_RECALL_S = 120       # «Отменить» отправленное — в течение 2 минут
+STAFF_DIR = os.path.join(DATA_DIR, "staff_radio")
+STAFF_INDEX = os.path.join(STAFF_DIR, "messages.json")
+
+
+def staff_audio_path(m_id):
+    return os.path.join(STAFF_DIR, "%d.pcm" % int(m_id))
+
+
+def staff_save():
+    try:
+        os.makedirs(STAFF_DIR, exist_ok=True)
+        with open(STAFF_INDEX + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(staff_msgs, f, ensure_ascii=False)
+        os.replace(STAFF_INDEX + ".tmp", STAFF_INDEX)
+    except OSError as err:
+        log("Рация: не удалось сохранить сообщения:", err)
+
+
+def staff_prune():
+    """Стереть всё старше суток: сообщения и их звук (и звук неотправленных, кому из тёзок — так и не выбрали)."""
+    now = time.time()
+    old = [m for m in staff_msgs if now - m["ts"] > STAFF_KEEP_S]
+    for m in old:
+        staff_msgs.remove(m)
+    keep = {m["id"] for m in staff_msgs} | set(staff_pending)
+    try:
+        names = os.listdir(STAFF_DIR)
+    except OSError:
+        names = []
+    for name in names:
+        path = os.path.join(STAFF_DIR, name)
+        if name.endswith(".pcm") and name[:-4].isdigit() and int(name[:-4]) not in keep:
+            try:
+                if now - os.path.getmtime(path) > STAFF_KEEP_S or int(name[:-4]) in {m["id"] for m in old}:
+                    os.remove(path)
+            except OSError:
+                pass
+    for i in [i for i, m in staff_pending.items() if now - m["ts"] > STAFF_KEEP_S]:
+        staff_pending.pop(i, None)
+    return bool(old)
+
+
+def staff_load():
+    """При запуске: сообщения за последние сутки с диска; номера новых — дальше самого большого."""
+    try:
+        with open(STAFF_INDEX, encoding="utf-8") as f:
+            staff_msgs[:] = [m for m in json.load(f) if isinstance(m, dict) and "id" in m and "ts" in m]
+    except (OSError, ValueError):
+        staff_msgs[:] = []
+    try:
+        files = [int(n[:-4]) for n in os.listdir(STAFF_DIR) if n.endswith(".pcm") and n[:-4].isdigit()]
+    except OSError:
+        files = []
+    _staff_counter[0] = max([m["id"] for m in staff_msgs] + files + [0])
+    if staff_prune():
+        staff_save()
+    if staff_msgs:
+        log(f"Рация: с диска {len(staff_msgs)} сообщений за последние сутки")
+
+
+async def staff_cleanup():
+    """Раз в 10 минут стираем то, чему больше суток."""
+    while True:
+        await asyncio.sleep(600)
+        if staff_prune():
+            staff_save()
 
 
 def staff_set(ws, wid, name, rid):
@@ -1205,28 +1275,52 @@ def staff_visible(m, wid):
 async def staff_new(ws, rid, wid, who, text, pcm=None, rate=16000):
     """Новое сообщение рации от официанта wid: кому, и либо доставить, либо спросить, кому из тёзок."""
     route = staff_voice.resolve(text, staff_roster(rid), wid)
+    if not route["to"] and not route["choose"] and not staff_voice.to_all(text):
+        # среди тех, кто на связи, имени нет: может, это официант ресторана, который сейчас не в сети —
+        # тогда сообщение ему (увидит при входе, на телефон придёт push), а не всем
+        offline = staff_voice.resolve(text, cabinet.waiters(rid), wid)
+        if offline["to"] or offline["choose"]:
+            route = offline
     _staff_counter[0] += 1
     m = {"id": _staff_counter[0], "rid": rid, "from": who, "from_id": wid, "to": [], "to_names": [],
-         "text": text, "table": route["table"], "ts": time.time(), "time": time.strftime("%H:%M"), "audio": bool(pcm)}
+         "text": text, "table": route["table"], "ts": time.time(), "time": time.strftime("%H:%M"), "audio": bool(pcm),
+         "rate": rate}
     if pcm:
-        staff_audio[m["id"]] = (rate, bytes(pcm))
+        try:
+            os.makedirs(STAFF_DIR, exist_ok=True)
+            with open(staff_audio_path(m["id"]), "wb") as f:
+                f.write(bytes(pcm))
+        except OSError as err:
+            log("Рация: не удалось сохранить звук:", err)
+            m["audio"] = False
     if route["choose"]:
         staff_pending[m["id"]] = m
-        names = {p["id"]: p["name"] for p in staff_roster(rid)}
-        log(f"Рация: {who} — «{text}»: тёзки {[names.get(i) for i in route['choose']]}, спрашиваем, кому")
+        names = staff_names(rid)
+        log(f"Рация: {who} — «{staff_short(text)}»: тёзки {[names.get(i) for i in route['choose']]}, спрашиваем, кому")
         await send_json(ws, {"type": "staff_choose", "id": m["id"], "text": text,
                              "candidates": [{"id": i, "name": names.get(i, "?")} for i in route["choose"]]})
         return
     await staff_deliver(ws, m, route["to"])
 
 
+def staff_names(rid):
+    """{id: имя} — кто на связи и все работающие официанты ресторана."""
+    names = {w["id"]: w["name"] for w in cabinet.waiters(rid)}
+    names.update({p["id"]: p["name"] for p in staff_roster(rid)})
+    return names
+
+
+def staff_short(text, n=60):
+    """Начало сообщения рации для журнала сервера: целиком текст в журнал не пишем (это переговоры людей)."""
+    return text if len(text) <= n else text[:n].rstrip() + "…"
+
+
 async def staff_deliver(ws, m, to_ids):
-    names = {p["id"]: p["name"] for p in staff_roster(m["rid"])}
+    names = staff_names(m["rid"])
     m["to"], m["to_names"] = list(to_ids), [names.get(i, "?") for i in to_ids]
     staff_msgs.append(m)
-    now = time.time()
-    while staff_msgs and (len(staff_msgs) > 500 or now - staff_msgs[0]["ts"] > STAFF_KEEP_S):
-        staff_audio.pop(staff_msgs.pop(0)["id"], None)
+    staff_prune()
+    staff_save()
     data = json.dumps(dict(staff_public(m), type="staff_msg"), ensure_ascii=False)
     reached = set()
     for w, v in list(staff_on.items()):
@@ -1239,9 +1333,11 @@ async def staff_deliver(ws, m, to_ids):
                 pass
     whom = ", ".join(m["to_names"]) or "всем в смене"
     log(f"Рация: {m['from']} -> {whom}" + (f" (стол {m['table']})" if m["table"] else "")
-        + f": «{m['text'] or 'голосовое'}»; на связи получили: {len(reached)}")
+        + f": «{staff_short(m['text']) or 'голосовое'}»; на связи получили: {len(reached)}")
+    # адресаты не на связи: получат при входе (история смены) и push на телефон
+    away = [names.get(i, "?") for i in to_ids if i not in reached]
     await send_json(ws, {"type": "staff_sent", "id": m["id"], "to_names": m["to_names"], "text": m["text"],
-                         "table": m["table"], "reached": len(reached)})
+                         "table": m["table"], "reached": len(reached), "offline": away})
     if webpush:
         asyncio.create_task(webpush.notify_staff(m))
 
@@ -1249,10 +1345,15 @@ async def staff_deliver(ws, m, to_ids):
 def staff_get_audio(m_id, wid, rid):
     """Звук сообщения — только тем, кому оно видно."""
     m = next((x for x in staff_msgs if x["id"] == m_id and x["rid"] == rid), None)
-    if not m or not staff_visible(m, wid) or m_id not in staff_audio:
+    if not m or not staff_visible(m, wid) or not m.get("audio"):
         return None
-    rate, pcm = staff_audio[m_id]
-    return {"type": "staff_audio", "id": m_id, "rate": rate, "pcm_b64": base64.b64encode(pcm).decode("ascii")}
+    try:
+        with open(staff_audio_path(m_id), "rb") as f:
+            pcm = f.read()
+    except OSError:
+        return None
+    return {"type": "staff_audio", "id": m_id, "rate": m.get("rate", 16000),
+            "pcm_b64": base64.b64encode(pcm).decode("ascii")}
 
 
 async def staff_recall(m_id, wid, rid):
@@ -1260,7 +1361,11 @@ async def staff_recall(m_id, wid, rid):
     if not m or time.time() - m["ts"] > STAFF_RECALL_S:
         return False
     staff_msgs.remove(m)
-    staff_audio.pop(m_id, None)
+    try:
+        os.remove(staff_audio_path(m_id))
+    except OSError:
+        pass
+    staff_save()
     for w, v in list(staff_on.items()):
         if v["rid"] == rid:
             try:
@@ -1379,8 +1484,7 @@ def iiko_orders_for(rid, waiter_id=None):
     out = [dict(o, table=labels[o["table_id"]], hall=hall_of.get(labels[o["table_id"]], ""),
                 me=bool(my_staff) and o["waiter_id"] == my_staff)
            for o in orders if o["table_id"] in labels]
-    mine = sorted(cabinet.waiter_tables(waiter_id)) if waiter_id else []
-    return {"on": True, "orders": out, "mine": mine,
+    return {"on": True, "orders": out,
             "halls": [{"name": h["name"], "tables": [t["label"] for t in h["tables"]]} for h in halls]}
 
 
@@ -1932,18 +2036,12 @@ class WebPush:
             return 0
 
     def targets(self, rid, number, waiter_id=None):
-        """Подписки ресторана. Стол открыт в iiko — официанту этого заказа; иначе (или он не подписан) — официантам,
-        закреплённым за столом в кабинете; никто из них не подписан — всем."""
+        """Подписки ресторана. Стол открыт в iiko — официанту этого заказа (стол официант берёт себе сам, открывая
+        его в iikoWaiter); стол ещё никто не открыл (или официант не подписан) — всем официантам ресторана.
+        Закрепление столов за официантами в кабинете не используется: стол за собой закрепляет сам официант."""
         mine = {ep: s for ep, s in self.subs.items() if s.get("rid") == rid}
         own = {ep: s for ep, s in mine.items() if waiter_id and s.get("waiter_id") == waiter_id}
-        if own:
-            return own
-        chosen = {}
-        for ep, s in mine.items():
-            tables = cabinet.waiter_tables(s["waiter_id"]) if s.get("waiter_id") else set()
-            if not tables or number in tables:
-                chosen[ep] = s
-        return chosen or mine
+        return own or mine
 
     async def notify_request(self, req, reminder=0):
         """Push о заявке. reminder: 0 — новая, 1 — напоминание тем же официантам, 2 — никто не подошёл: всем."""
@@ -3981,6 +4079,7 @@ async def main():
             "без распознавания и озвучки.")
     else:
         log(f"Яндекс подключён. Голос: {VOICE}, озвучка: {'вкл' if USE_TTS else 'выкл'}")
+    staff_load()                 # рация: сообщения за последние сутки
 
     async with websockets.serve(handle, HOST, PORT, max_size=2 ** 22, ping_interval=20,
                                 process_request=process_request):
@@ -3989,6 +4088,7 @@ async def main():
         asyncio.create_task(firmware_watch())
         asyncio.create_task(guests_watch())
         asyncio.create_task(requests_remind())
+        asyncio.create_task(staff_cleanup())
         asyncio.create_task(lamp_keys_watch())
         log(f"Панель «Платы»: {PUBLIC_URL or ''}/devices " + ("(пароль ADMIN_TOKEN)" if ADMIN_TOKEN else
             "— НЕТ ADMIN_TOKEN: команды платам выключены, просмотр только через /devices/api по LOGS_TOKEN"))

@@ -6,7 +6,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from staff_voice import resolve, table_of, person   # noqa: E402
+from staff_voice import resolve, table_of, person, to_all   # noqa: E402
 
 failed, total = [], [0]
 
@@ -43,6 +43,9 @@ print("Всем и без имени")
 check(to("Кто свободен, заберите заказ с кухни") == ([], [], ""), "без имени — всем")
 check(to("Всем: через пять минут летучка") == ([], [], ""), "«всем» — всем")
 check(to("Таня, подойди") == ([], [], ""), "Тани нет в смене — всем, а не первой попавшейся")
+
+check(to_all("Всем: летучка") and to_all("Кто свободен, заберите заказ") and not to_all("Вадим, забери тортик")
+      and not to_all("Аня, кто-то просил воду"), "«всем» раньше имени — всем; имя раньше — не всем")
 
 print("Две Ани в смене")
 check(to("Аня, тебя ждут", TWO_ANNAS) == ([], [1, 6], ""), "просто «Аня» — спросить отправителя: обе на выбор")

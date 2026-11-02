@@ -102,8 +102,10 @@ class WaiterService : Service() {
             ACTION_LOGIN -> login(intent.getStringExtra(EXTRA_PIN) ?: "")
             ACTION_LOGOUT -> logout()
             ACTION_MIC -> goForeground(mic = true)
-            ACTION_PTT -> radio.toggle()
+            ACTION_PTT_DOWN -> radio.start()
+            ACTION_PTT_UP -> radio.stop()
             ACTION_STAFF_PLAY -> send(JSONObject().put("type", "staff_audio").put("id", id))
+            ACTION_STAFF_READ -> heard(id)
             ACTION_STAFF_ROUTE -> {
                 val to = intent.getIntExtra(EXTRA_TO, -1)
                 if (send(JSONObject().put("type", "staff_route").put("id", id).put("to", if (to < 0) "all" else to))) {
@@ -287,10 +289,11 @@ class WaiterService : Service() {
             // ---------- рация ----------
             "staff_msg" -> {
                 val s = StaffMsg.from(m)
+                if (s.mine || s.uid in Store.heard) return    // свои не копим: хватит «Ушло: …»
                 Store.staff.removeAll { it.id == s.id }
                 Store.staff.add(s)
                 while (Store.staff.size > STAFF_KEEP) Store.staff.removeAt(0)
-                if (!s.mine && Store.waiter.isNotEmpty()) {
+                if (Store.waiter.isNotEmpty()) {
                     showStaff(s)
                     wakeScreen()
                     vibrate(longArrayOf(0, 150, 100, 150))
@@ -301,14 +304,18 @@ class WaiterService : Service() {
             "staff_history" -> {
                 val arr = m.optJSONArray("items")
                 Store.staff.clear()
-                (0 until (arr?.length() ?: 0)).forEach { Store.staff.add(StaffMsg.from(arr!!.getJSONObject(it))) }
+                (0 until (arr?.length() ?: 0)).map { StaffMsg.from(arr!!.getJSONObject(it)) }
+                    .filter { !it.mine && it.uid !in Store.heard }.forEach { Store.staff.add(it) }
                 while (Store.staff.size > STAFF_KEEP) Store.staff.removeAt(0)
                 Store.changed()
             }
             "staff_sent" -> {
                 val to = m.optJSONArray("to_names")
                 val names = (0 until (to?.length() ?: 0)).joinToString { to!!.getString(it) }
-                Store.radioMsg = "Ушло: " + names.ifEmpty { "всем в смене" }
+                val off = m.optJSONArray("offline")
+                val away = (0 until (off?.length() ?: 0)).joinToString { off!!.getString(it) }
+                Store.radioMsg = "Ушло: " + names.ifEmpty { "всем в смене" } +
+                    if (away.isNotEmpty()) " · $away не на связи — получит позже" else ""
                 radio.beep(ToneGenerator.TONE_PROP_ACK)
                 Store.changed()
             }
@@ -326,6 +333,7 @@ class WaiterService : Service() {
             "staff_audio" -> {
                 val data = try { Base64.decode(m.optString("pcm_b64"), Base64.DEFAULT) } catch (e: Exception) { ByteArray(0) }
                 radio.play(m.optInt("rate", Radio.RATE), data)
+                heard(m.optInt("id"))                // прослушали — с часов убираем, чтобы не копилось
             }
             "staff_recalled" -> {
                 val id = m.optInt("id")
@@ -451,6 +459,16 @@ class WaiterService : Service() {
         }
     }
 
+    /** Сообщение прослушано (или прочитано): убрать с часов и из уведомлений; история смены его не вернёт. */
+    private fun heard(id: Int) {
+        val s = Store.staff.firstOrNull { it.id == id } ?: return
+        Store.heard.add(s.uid)
+        while (Store.heard.size > 500) Store.heard.remove(Store.heard.first())
+        Store.staff.remove(s)
+        getSystemService(NotificationManager::class.java).cancel(NOTIF_STAFF + id)
+        Store.changed()
+    }
+
     /** Сообщение рации: уведомление с кнопкой «Прослушать» (голос — в наушник). */
     private fun showStaff(s: StaffMsg) {
         val body = s.text.ifEmpty { "Голосовое сообщение" } + if (s.table.isNotEmpty()) " · стол ${s.table}" else ""
@@ -464,6 +482,7 @@ class WaiterService : Service() {
             .setContentIntent(openApp())
             .setAutoCancel(true)
         if (s.audio) b.addAction(0, "Прослушать", action(ACTION_STAFF_PLAY, s.id, 3))
+        else b.addAction(0, "Прочитано", action(ACTION_STAFF_READ, s.id, 7))
         try {
             getSystemService(NotificationManager::class.java).notify(NOTIF_STAFF + s.id, b.build())
         } catch (e: SecurityException) {
@@ -543,7 +562,9 @@ class WaiterService : Service() {
         const val ACTION_LOGIN = "ru.waiter.watch.LOGIN"
         const val ACTION_LOGOUT = "ru.waiter.watch.LOGOUT"
         const val ACTION_MIC = "ru.waiter.watch.MIC"
-        const val ACTION_PTT = "ru.waiter.watch.PTT"
+        const val ACTION_PTT_DOWN = "ru.waiter.watch.PTT_DOWN"
+        const val ACTION_PTT_UP = "ru.waiter.watch.PTT_UP"
+        const val ACTION_STAFF_READ = "ru.waiter.watch.STAFF_READ"
         const val ACTION_STAFF_PLAY = "ru.waiter.watch.STAFF_PLAY"
         const val ACTION_STAFF_ROUTE = "ru.waiter.watch.STAFF_ROUTE"
         const val EXTRA_ID = "id"

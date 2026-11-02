@@ -1,14 +1,19 @@
 package ru.waiter.watch
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ScrollView
 
@@ -16,7 +21,7 @@ import android.widget.ScrollView
 class MainActivity : Activity() {
 
     private lateinit var list: LinearLayout
-    private val render: () -> Unit = { draw() }
+    private val render: () -> Unit = { if (!holding) draw() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -44,6 +49,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        pttUp()                                  // ушли с экрана с зажатой кнопкой — отправляем, что успели
         Store.unlisten(render)
         super.onPause()
     }
@@ -110,7 +116,76 @@ class MainActivity : Activity() {
         })
     }
 
-    // ---------- рация: кнопка наушника (или «Говорить» здесь), выбор тёзки, последние сообщения ----------
+    // ---------- рация: держишь кнопку — говоришь, отпустил — отправилось ----------
+
+    private var holding = false                 // кнопку рации держат: экран не перерисовываем (иначе касание сорвётся)
+    private var holdBtn: Button? = null
+    private var backHold = false                // «Назад» на корпусе зажали надолго — это рация, а не «назад»
+
+    private fun pttDown() {
+        if (holding) return
+        holding = true
+        WaiterService.start(this, WaiterService.ACTION_PTT_DOWN)
+        holdBtn?.let { it.text = "Говорите… отпустите"; (it.background as? GradientDrawable)?.setColor(Ui.RED) }
+    }
+
+    private fun pttUp() {
+        if (!holding) return
+        holding = false
+        WaiterService.start(this, WaiterService.ACTION_PTT_UP)
+        draw()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun holdButton(): Button = Ui.button(this, "● Держите и говорите", Ui.GREEN) {}.apply {
+        layoutParams.height = Ui.dp(this@MainActivity, 64)
+        setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.parent.requestDisallowInterceptTouchEvent(true)   // палец сдвинулся — не прокрутка, запись идёт
+                    pttDown()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pttUp()
+            }
+            true
+        }
+    }
+
+    // Кнопки на корпусе: многофункциональные (STEM) — сразу рация; «Назад» — рация при долгом нажатии,
+    // короткое нажатие остаётся «назад». Работают, пока приложение на экране.
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode in STEMS && Store.waiter.isNotEmpty()) {
+            if (event.repeatCount == 0) pttDown()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && Store.waiter.isNotEmpty()) {
+            event.startTracking()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyLongPress(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && Store.waiter.isNotEmpty()) {
+            backHold = true
+            pttDown()
+            return true
+        }
+        return super.onKeyLongPress(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode in STEMS && holding) {
+            pttUp()
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_BACK && backHold) {
+            backHold = false
+            pttUp()
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
 
     private fun drawRadio() {
         Store.choice?.let { c ->
@@ -127,16 +202,18 @@ class MainActivity : Activity() {
             })
             list.addView(card)
         }
-        list.addView(Ui.button(this, if (Store.recording) "■ Отправить" else "● Говорить",
-            if (Store.recording) Ui.RED else Ui.GREEN) { WaiterService.start(this, WaiterService.ACTION_PTT) })
+        holdBtn = holdButton().also { list.addView(it) }
         if (Store.radioMsg.isNotEmpty()) list.addView(Ui.text(this, Store.radioMsg, 12f, Ui.MUTED, center = true))
-        for (s in Store.staff.takeLast(5).asReversed()) {
+        // только непрослушанные: прослушал — карточка исчезает сама (свои отправленные здесь не копятся)
+        for (s in Store.staff.asReversed()) {
             val card = Ui.card(this)
-            card.addView(Ui.text(this, s.title + " · " + s.time, 13f, if (s.mine) Ui.MUTED else Ui.ORANGE, bold = !s.mine))
+            card.addView(Ui.text(this, s.title + " · " + s.time, 13f, Ui.ORANGE, bold = true))
             if (s.table.isNotEmpty()) card.addView(Ui.text(this, "Стол ${s.table}", 18f, bold = true))
             card.addView(Ui.text(this, s.text.ifEmpty { "Голосовое сообщение" }, 14f))
             if (s.audio) card.addView(Ui.button(this, "▶ Прослушать", Ui.GREEN) {
                 WaiterService.start(this, WaiterService.ACTION_STAFF_PLAY, s.id)
+            }) else card.addView(Ui.button(this, "✓ Прочитано", Ui.MUTED) {
+                WaiterService.start(this, WaiterService.ACTION_STAFF_READ, s.id)
             })
             list.addView(card)
         }
@@ -184,5 +261,9 @@ class MainActivity : Activity() {
             typed = ""
         }
         draw()
+    }
+
+    companion object {
+        private val STEMS = setOf(KeyEvent.KEYCODE_STEM_1, KeyEvent.KEYCODE_STEM_2, KeyEvent.KEYCODE_STEM_3)
     }
 }
