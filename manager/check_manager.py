@@ -189,6 +189,8 @@ def run(port):
     check(st == 401, "неверный пароль не пускает")
     st, _ = boss.call("POST", "login", {"email": "BOSS@example.com ", "password": "очень-надёжный-1"})
     check(st == 200, "вход по почте и паролю")
+    st, _ = boss.call("POST", "login", {"email": "boss@example.com", "password": " очень-надёжный-1 "})
+    check(st == 200, "пробелы по краям пароля (клавиатура телефона) не мешают входу")
 
     print("Отчёты из iiko: только чтение")
     check(reports.from_env({"IIKO_SERVER_URL": "https://x/resto"}) is None, "без логина iiko отчёты выключены")

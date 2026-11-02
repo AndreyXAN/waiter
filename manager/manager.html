@@ -67,6 +67,8 @@
   tr.flag td { background: var(--flag); }
   .note { border-left: 3px solid var(--warn); padding-left: 10px; }
   details > summary { cursor: pointer; }
+  .showpw { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--muted); cursor: pointer; user-select: none; }
+  .showpw input { width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--accent); }
   .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
   #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
            border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
@@ -108,18 +110,37 @@ function localGet(k) { try { return localStorage.getItem("mgr_" + k); } catch (e
 function localSet(k, v) { try { localStorage.setItem("mgr_" + k, v); } catch (e) {} }
 
 // ---------------------------------------------------------------- вход
+// кнопка формы неактивна, пока ждём ответа: на телефоне жмут несколько раз, и каждая неверная попытка
+// приближает блокировку входа на 15 минут
+async function once(form, fn) {
+  const b = form.querySelector("button");
+  if (b.disabled) return;
+  b.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, 6000); } finally { b.disabled = false; }
+}
+// под полем пароля — «Показать пароль»: на телефоне не видно, что клавиатура добавила пробел или заглавную букву
+function addShowToggles() {
+  document.querySelectorAll('input[type="password"]:not([data-eye])').forEach(inp => {
+    inp.dataset.eye = "1";
+    const s = document.createElement("span"), cb = document.createElement("input");
+    s.className = "showpw"; cb.type = "checkbox";
+    s.append(cb, document.createTextNode(" Показать пароль"));
+    cb.onchange = () => { inp.type = cb.checked ? "text" : "password"; };
+    s.addEventListener("click", e => { if (e.target !== cb) { e.preventDefault(); cb.checked = !cb.checked; cb.onchange(); } });
+    inp.after(s);
+  });
+}
+new MutationObserver(addShowToggles).observe(document.body, { childList: true, subtree: true });
+
 function showLogin() {
   document.getElementById("who").innerHTML = "";
   app.innerHTML = `<div class="card narrow"><h1>Вход</h1>
     <form id="lf" style="display:grid;gap:10px">
-      <label>Почта<input name="email" type="email" autocomplete="username" required></label>
-      <label>Пароль<input name="password" type="password" autocomplete="current-password" required></label>
+      <label>Почта<input name="email" type="email" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+      <label>Пароль<input name="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
       <button class="primary">Войти</button></form>
     <p class="muted">Доступ выдаёт администратор сервиса по приглашению.</p></div>`;
-  document.getElementById("lf").onsubmit = async ev => {
-    ev.preventDefault();
-    try { await api("POST", "login", fdata(ev.target)); start(); } catch (e) { toast(e.message); }
-  };
+  document.getElementById("lf").onsubmit = ev => { ev.preventDefault(); once(ev.target, () => api("POST", "login", fdata(ev.target)).then(start)); };
 }
 async function showInvite(token) {
   let inv;
@@ -128,12 +149,11 @@ async function showInvite(token) {
   app.innerHTML = `<div class="card narrow"><h1>Приглашение</h1><p>Доступ в кабинет управляющего для <b>${esc(inv.email)}</b>.</p>
     <form id="af" style="display:grid;gap:10px">
       <label>Ваше имя<input name="name" required maxlength="100" value="${esc(inv.name)}"></label>
-      <label>Придумайте пароль (не меньше 10 символов)<input name="password" type="password" autocomplete="new-password" minlength="10" required></label>
+      <label>Придумайте пароль (не меньше 10 символов)<input name="password" type="password" autocomplete="new-password" minlength="10" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
       <button class="primary">Войти в кабинет</button></form></div>`;
-  document.getElementById("af").onsubmit = async ev => {
+  document.getElementById("af").onsubmit = ev => {
     ev.preventDefault();
-    try { await api("POST", "invite/accept", { token, ...fdata(ev.target) }); history.replaceState(null, "", location.pathname); start(); }
-    catch (e) { toast(e.message); }
+    once(ev.target, () => api("POST", "invite/accept", { token, ...fdata(ev.target) }).then(() => { history.replaceState(null, "", location.pathname); start(); }));
   };
 }
 async function start() {

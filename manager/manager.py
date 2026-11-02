@@ -178,6 +178,12 @@ def need(cond, message, status=HTTPStatus.BAD_REQUEST):
         raise ApiError(status, message)
 
 
+def password_of(body):
+    """Пароль без пробелов по краям: клавиатура телефона и автозаполнение добавляют пробел в конце,
+    а под точками его не видно. Так же и при задании пароля, поэтому вход совпадает."""
+    return str(body.get("password") or "").strip()
+
+
 def rate_limited(keys):
     t = time.time()
     for k in keys:
@@ -315,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
         email = str(body.get("email") or "").strip().lower()[:200]
         keys = ["ip:" + self.client_ip(), "email:" + email]
         need(not rate_limited(keys), "Слишком много попыток. Подождите 15 минут.", HTTPStatus.TOO_MANY_REQUESTS)
-        u = db.login(email, str(body.get("password") or ""))
+        u = db.login(email, password_of(body))
         if not u:
             note_fail(keys)
             log("Вход: неверная почта или пароль", email, self.client_ip())
@@ -328,7 +334,7 @@ class Handler(BaseHTTPRequestHandler):
         body = self.json_body()
         keys = ["ip:" + self.client_ip()]
         need(not rate_limited(keys), "Слишком много попыток. Подождите 15 минут.", HTTPStatus.TOO_MANY_REQUESTS)
-        password = str(body.get("password") or "")
+        password = password_of(body)
         name = str(body.get("name") or "").strip()[:100]
         need(name, "Укажите имя.")
         need(len(password) >= 10, "Пароль: не меньше 10 символов.")
