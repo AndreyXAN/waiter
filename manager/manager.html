@@ -179,9 +179,15 @@ function periodOf(kind) {
            month: [d(y, m, 1), t], prevmonth: [d(y, m - 1, 1), d(y, m, 0)] }[kind] || [d(y, m, n - 6), t];
 }
 const PERIODS = [["today", "Сегодня"], ["yesterday", "Вчера"], ["week", "7 дней"], ["month30", "30 дней"], ["month", "Этот месяц"], ["prevmonth", "Прошлый месяц"]];
-const TABS = [["summary", "Сводка"], ["deleted", "Удаления"], ["control", "Контроль"]];
+const TABS = [["summary", "Сводка"], ["deleted", "Удаления"], ["control", "Контроль"], ["quiz", "Игра"]];
+function pickTab(k) {
+  const was = tab;
+  tab = k; localSet("tab", tab);
+  if (was === "quiz" || tab === "quiz") render(); else draw();   // у «Игры» нет периода iiko
+}
 
 async function render(refresh) {
+  if (tab === "quiz") return renderQuiz();
   const pick = PERIODS.find(([k]) => periodOf(k).map(iso).join() === period.join());
   app.innerHTML = `<div class="tabs">${TABS.map(([k, n]) => `<button data-tab="${k}" class="${k === tab ? "on" : ""}">${n}</button>`).join("")}</div>
     <div class="card"><div class="chips">${PERIODS.map(([k, n]) => `<span class="chip ${pick && pick[0] === k ? "on" : ""}" data-p="${k}">${n}</span>`).join("")}</div>
@@ -190,7 +196,7 @@ async function render(refresh) {
       <div class="row" style="align-items:center;justify-content:space-between"><span class="muted" id="upd"></span>
         <button class="primary" id="refresh">Обновить данные</button></div></div>
     <div id="pane"><p class="muted">${refresh ? "Забираю свежие данные из iiko…" : "Читаю отчёты iiko…"}</p></div>`;
-  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; localSet("tab", tab); draw(); });
+  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => pickTab(b.dataset.tab));
   app.querySelectorAll("[data-p]").forEach(c => c.onclick = () => { localSet("period", c.dataset.p); period = periodOf(c.dataset.p).map(iso); render(); });
   document.getElementById("pf").onsubmit = ev => { ev.preventDefault(); const f = fdata(ev.target); period = [f.from, f.to]; render(); };
   document.getElementById("refresh").onclick = () => render(true);
@@ -345,6 +351,46 @@ function controlView(r) {
     <div class="card"><h2>Долго после пречека (больше 3 часов)</h2>${table([["Дата"], ["№ / стол"], ["Сумма"], ["Часов"], ["Оплата", "l"], ["Официант", "l"]], c.long_open.slice(0, 50).map(o =>
         `<tr><td>${dshort(o.date)}</td><td>${esc(o.num)} / ${esc(o.table)}</td><td>${rub(o.revenue)}</td><td>${Math.round(o.minutes / 6) / 10}</td><td class="l">${esc(o.pay)}</td><td class="l">${esc(o.waiter)}</td></tr>`), "Нет.")}
       <p class="muted" style="margin:0">Всего ${c.long_open_count} из ${c.orders_total} заказов. Опасны прежде всего оплаченные наличными: гость расплатился по пречеку, а заказ ещё долго оставался открытым.</p></div>`;
+}
+
+// ---------------------------------------------------------------- игра-тренажёр официантов (база игры, только чтение)
+const MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+const monthName = m => { const [y, n] = m.split("-"); return MONTHS[+n - 1] + " " + y; };
+const when = ts => new Date(ts * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const QKIND = { composition: "Состав", weight: "Вес", price: "Цена", allergens: "Аллергены", cooking: "Приготовление",
+                story: "История", pairing: "Что предложить", allergy: "Гость с аллергией" };
+async function renderQuiz(month) {
+  app.innerHTML = `<div class="tabs">${TABS.map(([k, n]) => `<button data-tab="${k}" class="${k === tab ? "on" : ""}">${n}</button>`).join("")}</div>
+    <div id="pane"><p class="muted">Читаю результаты игры…</p></div>`;
+  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => pickTab(b.dataset.tab));
+  const pane = document.getElementById("pane");
+  let r;
+  try { r = await api("GET", "quiz" + (month ? "?month=" + month : "")); }
+  catch (e) { pane.innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; return; }
+  pane.innerHTML = `<div style="display:grid;gap:16px"><div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center"><h2>Рейтинг официантов</h2>
+        <select id="qmon" style="width:auto">${r.months.map(m => `<option value="${m}" ${m === r.month ? "selected" : ""}>${monthName(m)}</option>`).join("")}</select></div>
+      ${table([["#"], ["Официант", "l"], ["Лучший"], ["Средний"], ["Игр"], ["Последняя", "l"]], r.table.map((x, i) =>
+        `<tr><td>${i + 1}</td><td class="wide">${esc(x.name)}</td><td><b>${x.best}</b></td><td>${x.avg}</td><td>${x.games}</td><td class="l">${when(x.last)}</td></tr>`),
+        "В этом месяце ещё никто не закончил игру.")}
+      <p class="muted" style="margin:0">Игра: 10 вопросов голосом по карточкам меню, до 10 баллов за ответ (точность фактов, полнота, умение предложить, вежливость). Место — по лучшему результату месяца. Рейтинг видят и сами официанты.</p></div>
+    <div class="card"><h2>Игры месяца</h2>${table([["Когда"], ["Официант", "l"], ["Баллы"], [""]], r.games.map(g =>
+        `<tr><td>${when(g.finished)}</td><td class="wide">${esc(g.name)}</td><td><b>${g.score}</b></td><td><button data-qg="${g.id}" style="padding:4px 10px;font-size:14px">Разбор</button></td></tr>`), "Игр нет.")}
+      <div id="qgame"></div></div></div>`;
+  document.getElementById("qmon").onchange = ev => renderQuiz(ev.target.value);
+  pane.querySelectorAll("[data-qg]").forEach(b => b.onclick = async () => {
+    const box = document.getElementById("qgame");
+    try {
+      const g = await api("GET", "quiz?game=" + b.dataset.qg);
+      box.innerHTML = `<h2 style="margin-top:8px">${esc(g.name)} · ${when(g.finished)} · ${g.score} из 100</h2>` + g.answers.map(a => { const v = a.review || {}; return `
+        <div style="border-top:1px solid var(--line);padding-top:8px;display:grid;gap:4px">
+          <b>${a.n}. ${esc(QKIND[a.kind] || "")}: ${esc(a.question)} — ${a.score ?? 0}/10</b>
+          <span class="muted">Ответ: ${a.heard ? "«" + esc(a.heard) + "»" : "не знаю"}</span>
+          ${v.good ? `<span class="good">✓ ${esc(v.good)}</span>` : ""}${v.missed ? `<span class="bad">✗ ${esc(v.missed)}</span>` : ""}
+          ${v.example ? `<span>Образец: «${esc(v.example)}»</span>` : ""}</div>`; }).join("");
+      box.scrollIntoView({ behavior: "smooth", block: "start" });
+    } catch (e) { toast(e.message, 6000); }
+  });
 }
 
 const m = location.hash.match(/invite=([\w-]+)/);

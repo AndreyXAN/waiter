@@ -272,11 +272,61 @@ def run(port):
     st, r = boss.call("GET", "report?from=2026-08-01&to=2026-08-01")
     check(st == 502 and "не пустила" in r.get("error", ""), "неверный пароль iiko показывается понятным текстом")
 
+    print("Игра-тренажёр (база игры, только чтение)")
+    check_quiz(boss)
+
     print("Доступ")
     check(db.remove("boss@example.com"), "доступ убирается")
     st, _ = boss.call("GET", "me")
     check(st == 401, "убранный пользователь выходит на всех устройствах")
     manager.IIKO = None
+
+
+def check_quiz(boss):
+    """Вкладка «Игра»: таблица месяца, прошлые месяцы и разбор игры из базы игры (quiz/)."""
+    manager.QUIZ_DB = os.path.join(tempfile.gettempdir(), "нет-игры", "quiz.db")
+    st, r = boss.call("GET", "quiz")
+    check(st == 404 and "не установлена" in r.get("error", ""), "игра не установлена — понятное сообщение")
+    folder = next((f for f in (os.environ.get("QUIZ_DIR"), os.path.join(HERE, "..", "quiz"), "/opt/waiter/quiz")
+                   if f and os.path.exists(os.path.join(f, "rating.py"))), None)
+    if not folder:
+        print("  (папки игры рядом нет — остальное про игру проверяет quiz/check_quiz.py)")
+        return
+    manager.QUIZ_DIR = folder
+    sys.path.insert(0, folder)
+    import quiz
+    tmp = tempfile.mkdtemp(prefix="mgr-quiz-")
+    try:
+        q = quiz.Db(os.path.join(tmp, "quiz.db"))
+        anna, oleg = q.player_for("e-anna", "Анна"), q.player_for("e-oleg", "Олег")
+        now = datetime.datetime.now()
+        month = now.strftime("%Y-%m")
+        for pid, score, mon, status in ((anna, 70, month, "done"), (anna, 90, month, "done"), (oleg, 80, month, "done"),
+                                        (oleg, 100, "2026-01", "done"), (oleg, 0, "", "active")):
+            gid = q.run("INSERT INTO games (player_id, status, month, started, finished, score) VALUES (?, ?, ?, ?, ?, ?)",
+                        pid, status, mon, 1, 2, score).lastrowid
+            q.run("INSERT INTO answers (game_id, n, kind, dish, question, card, keys, example, heard, graded, score, review) "
+                  "VALUES (?, 1, 'price', 'Борщ', 'Сколько стоит «Борщ»?', '', '[]', '', 'Четыреста', 1, ?, ?)",
+                  gid, score // 10, json.dumps({"missed": "Цена 450 рублей.", "example": "Борщ стоит 450 рублей."}))
+        q.conn.close()
+        manager.QUIZ_DB = os.path.join(tmp, "quiz.db")
+        st, r = boss.call("GET", "quiz")
+        check(st == 200 and [(x["name"], x["best"], x["avg"], x["games"]) for x in r["table"]] == [("Анна", 90, 80, 2), ("Олег", 80, 80, 1)],
+              "таблица месяца: лучший, средний, число игр")
+        check(r["months"][0] == month and "2026-01" in r["months"] and len(r["games"]) == 3, "прошлые месяцы и игры месяца")
+        st, r = boss.call("GET", "quiz?month=2026-01")
+        check(st == 200 and [x["name"] for x in r["table"]] == ["Олег"], "прошлый месяц открывается")
+        gid = r["games"][0]["id"]
+        st, r = boss.call("GET", "quiz?game=%d" % gid)
+        check(st == 200 and r["answers"][0]["review"]["example"].startswith("Борщ"), "разбор игры открывается")
+        st, r = boss.call("GET", "quiz?game=5")
+        check(st == 404, "незаконченная игра не показывается")
+        st, _ = boss.call("GET", "quiz?month=2026-1x")
+        check(st == 400, "неверный месяц отклоняется")
+        st, _ = Client(boss.port).call("GET", "quiz")
+        check(st == 401, "результаты игры — только после входа")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
