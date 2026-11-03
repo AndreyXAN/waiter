@@ -333,6 +333,20 @@ class Handler(BaseHTTPRequestHandler):
             res = quiz_call(what.split("/")[1], {"id": iid})
             log("Игра: %s %s (%s)" % ("приглашение" if what == "quiz/invite" else "убран игрок", iid, user["email"]))
             return self.send(HTTPStatus.OK, res)
+        if what == "quiz/gold" and method == "GET":
+            return self.send(HTTPStatus.OK, quiz_call("gold"))
+        if what in ("quiz/gold/add", "quiz/gold/skip", "quiz/gold/remove") and method == "POST":
+            body = self.json_body()
+            try:
+                args = {k: int(body.get(k)) for k in (("id",) if what.endswith("remove") else ("game_id", "n"))}
+            except (TypeError, ValueError):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Не выбран ответ.")
+            if what.endswith("add"):
+                args["text"] = str(body.get("text") or "")[:2000]
+            res = quiz_call(what[len("quiz/"):], args)
+            log("Игра: образец для Кати %s %s (%s)" % (what.rsplit("/", 1)[1], args.get("id") or
+                                                       "%s/%s" % (args["game_id"], args["n"]), user["email"]))
+            return self.send(HTTPStatus.OK, res)
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_login(self):

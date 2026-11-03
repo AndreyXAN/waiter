@@ -33,8 +33,11 @@
   button.primary { background: var(--accent); color: var(--accent-text); border: 0; font-weight: 600; }
   button:disabled { opacity: .5; cursor: default; }
   label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
-  input, select { font: inherit; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); width: 100%; }
+  input, select, textarea { font: inherit; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); width: 100%; }
   .row { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  .gitem { border-top: 1px solid var(--line); padding-top: 8px; display: grid; gap: 6px; }
+  .gitem textarea { resize: vertical; }
+  .gtitle { font-size: 15px; margin: 14px 0 4px; }
   .row > label { flex: 1 1 140px; }
   .muted { color: var(--muted); font-size: 14px; }
   .bad { color: var(--bad); } .good { color: var(--good); } .warn { color: var(--warn); }
@@ -377,6 +380,9 @@ async function renderQuiz(month) {
     <div class="card"><h2>Игры месяца</h2>${table([["Когда"], ["Официант", "l"], ["Баллы"], [""]], r.games.map(g =>
         `<tr><td>${when(g.finished)}</td><td class="wide">${esc(g.name)}</td><td><b>${g.score}</b></td><td><button data-qg="${g.id}" style="padding:4px 10px;font-size:14px">Разбор</button></td></tr>`), "Игр нет.")}
       <div id="qgame"></div></div>
+    <div class="card"><h2>Образцы для Кати</h2>
+      <p class="muted" style="margin:0">Лучшие ответы официантов учат Катю говорить с гостями так же: тон, слова, умение предложить. Факты Катя всё равно берёт только из меню. Ответ попадает к Кате только после «В эталон»; текст можно поправить (убрать «э-э», оговорки). Подтверждайте только верные факты: Катя может повторить деталь из образца (например, «подаём со сметаной»). Ответы про аллергены сюда не попадают: о них Катя не говорит.</p>
+      <div id="qgold"><p class="muted">Читаю образцы…</p></div></div>
     <div class="card"><div class="row" style="justify-content:space-between;align-items:center"><h2>Пригласить в игру</h2>
         <label style="display:flex;gap:6px;align-items:center;font-size:14px"><input type="checkbox" id="qall" style="width:auto"> все сотрудники</label></div>
       <p class="muted" style="margin:0">Ссылку отправьте официанту на телефон (WhatsApp, Telegram, СМС). По ней он задаёт ПИН и играет. Ссылка одноразовая, действует 7 дней; забыл ПИН — пригласите заново.</p>
@@ -384,6 +390,7 @@ async function renderQuiz(month) {
       <div id="qlink"></div><div id="qstaff"><p class="muted">Читаю сотрудников из iiko…</p></div></div></div>`;
   document.getElementById("qmon").onchange = ev => renderQuiz(ev.target.value);
   loadStaff();
+  loadGold();
   pane.querySelectorAll("[data-qg]").forEach(b => b.onclick = async () => {
     const box = document.getElementById("qgame");
     try {
@@ -393,9 +400,60 @@ async function renderQuiz(month) {
           <b>${a.n}. ${esc(QKIND[a.kind] || "")}: ${esc(a.question)} — ${a.score ?? 0}/10</b>
           <span class="muted">Ответ: ${a.heard ? "«" + esc(a.heard) + "»" : "не знаю"}</span>
           ${v.good ? `<span class="good">✓ ${esc(v.good)}</span>` : ""}${v.missed ? `<span class="bad">✗ ${esc(v.missed)}</span>` : ""}
-          ${v.example ? `<span>Образец: «${esc(v.example)}»</span>` : ""}</div>`; }).join("");
+          ${v.example ? `<span>Образец: «${esc(v.example)}»</span>` : ""}
+          ${a.heard && GOLD_KINDS.includes(a.kind) ? `<div class="row"><button data-gfrom="${a.n}" style="padding:4px 10px;font-size:14px">В эталон для Кати</button></div>` : ""}</div>`; }).join("");
+      box.querySelectorAll("[data-gfrom]").forEach(gb => gb.onclick = () => {
+        const a = g.answers.find(x => x.n === +gb.dataset.gfrom);
+        const div = gb.closest(".row");
+        div.outerHTML = goldItem({ ...a, game_id: g.id, name: g.name });
+        wireGold(box);
+      });
       box.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) { toast(e.message, 6000); }
+  });
+}
+
+// образцы для Кати: кандидаты (балл от 8, без аллергенов) ждут решения управляющего; эталоны читает Катя
+const GOLD_KINDS = ["composition", "weight", "price", "cooking", "story", "pairing"];
+async function loadGold() {
+  const box = document.getElementById("qgold");
+  if (!box) return;
+  let r;
+  try { r = await api("GET", "quiz/gold"); }
+  catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; return; }
+  box.innerHTML = `<h3 class="gtitle">Ждут решения: ${r.candidates.length}</h3>` + (r.candidates.length ? r.candidates.map(goldItem).join("")
+      : `<p class="muted">Новых ответов от ${r.min} баллов нет. Любой ответ можно добавить и из разбора игры.</p>`) +
+    `<h3 class="gtitle">Образцы Кати: ${r.gold.length}</h3>` + (r.gold.length ? r.gold.map(x => `<div class="gitem">
+      <b>${esc(x.dish)} · ${esc(QKIND[x.kind] || "")}</b><span class="muted">${esc(x.question)}</span><span>«${esc(x.text)}»</span>
+      <div class="row"><button data-grm="${x.id}" style="padding:4px 10px;font-size:14px">Убрать</button></div></div>`).join("")
+      : `<p class="muted">Образцов пока нет.</p>`);
+  wireGold(box);
+}
+function goldItem(a) {
+  return `<div class="gitem" data-gid="${a.game_id}" data-gn="${a.n}">
+    <b>${esc(a.dish)} · ${esc(QKIND[a.kind] || "")} · ${a.score ?? 0}/10${a.name ? " · " + esc(a.name) : ""}</b>
+    <span class="muted">${esc(a.question)}</span>
+    <textarea rows="3" maxlength="600">${esc(a.heard || "")}</textarea>
+    <div class="row"><button class="primary" data-gadd style="padding:4px 10px;font-size:14px">В эталон</button>
+      <button data-gskip style="padding:4px 10px;font-size:14px">Не подходит</button></div></div>`;
+}
+function wireGold(box) {
+  box.querySelectorAll("[data-gadd],[data-gskip]").forEach(b => b.onclick = async () => {
+    const it = b.closest("[data-gid]"), add = b.hasAttribute("data-gadd");
+    if (b.disabled) return;
+    b.disabled = true;
+    try {
+      await api("POST", add ? "quiz/gold/add" : "quiz/gold/skip",
+                { game_id: +it.dataset.gid, n: +it.dataset.gn, text: it.querySelector("textarea").value });
+      toast(add ? "Готово: Катя учится на этом ответе" : "Этот ответ больше не предлагается");
+      if (box.id !== "qgold") it.outerHTML = `<span class="good">${add ? "✓ В образцах для Кати" : "Не подходит"}</span>`;
+      loadGold();
+    } catch (e) { toast(e.message, 6000); b.disabled = false; }
+  });
+  box.querySelectorAll("[data-grm]").forEach(b => b.onclick = async () => {
+    if (!confirm("Убрать этот образец? Катя перестанет на него опираться.")) return;
+    try { await api("POST", "quiz/gold/remove", { id: +b.dataset.grm }); toast("Образец убран"); loadGold(); }
+    catch (e) { toast(e.message, 6000); }
   });
 }
 

@@ -437,7 +437,54 @@ def check_internal(port):
     st, _ = internal(port, "POST", "remove", {"id": "e-olga"}, token=quiz.INTERNAL_TOKEN)
     st, r = internal(port, "GET", "staff", token=quiz.INTERNAL_TOKEN)
     check(st == 200 and {p["name"]: p["state"] for p in r["staff"]}["Ольга Петрова"] == "", "игрока можно убрать из кабинета")
+    print("Образцы для Кати")
+    check_gold(port)
     quiz.INTERNAL_TOKEN = ""
+
+
+def check_gold(port):
+    import llm                       # server/llm.py: так образцы читает Катя
+    tok = quiz.INTERNAL_TOKEN
+    path = os.path.join(quiz.DATA, "gold.json")
+    examples = llm.GoldExamples(path)
+    st, r = internal(port, "GET", "gold", token=tok)
+    cands = r.get("candidates") or []
+    check(st == 200 and cands and r["gold"] == [] and examples.load() == [], "кандидаты в образцы есть, образцов пока нет")
+    check(all(c["score"] >= quiz.GOLD_MIN and c["kind"] in quiz.GOLD_KINDS for c in cands),
+          "кандидаты: балл от 8, без вопросов про аллергены")
+    st, _ = internal(port, "GET", "gold", token=tok, fwd=True)
+    check(st == 404, "образцы не открываются снаружи")
+    c, other = cands[0], cands[1]
+    st, r = internal(port, "POST", "gold/add", {"game_id": c["game_id"], "n": c["n"], "text": "Стоит 99999 рублей"}, token=tok)
+    check(st == 400 and "карточк" in r.get("error", ""), "образец с числами не из карточки не принимается")
+    text = "Правильно, рекомендую: это блюдо у нас очень любят."
+    st, _ = internal(port, "POST", "gold/add", {"game_id": c["game_id"], "n": c["n"], "text": "  " + text + " "}, token=tok)
+    st2, _ = internal(port, "POST", "gold/skip", {"game_id": other["game_id"], "n": other["n"]}, token=tok)
+    st3, r = internal(port, "GET", "gold", token=tok)
+    left = {(x["game_id"], x["n"]) for x in r["candidates"]}
+    check(st == st2 == st3 == 200 and [g["text"] for g in r["gold"]] == [text] and
+          not left & {(c["game_id"], c["n"]), (other["game_id"], other["n"])},
+          "«В эталон» (текст поправлен) и «Не подходит»: ответ уходит из кандидатов")
+    with open(path, encoding="utf-8") as f:
+        items = json.load(f)["items"]
+    check([(i["dish"], i["kind"], i["text"]) for i in items] == [(c["dish"], c["kind"], text)], "эталон записан для Кати (gold.json)")
+    block = examples.block([c["dish"]], "")
+    check("ОБРАЗЦЫ НАШИХ ЛУЧШИХ ОФИЦИАНТОВ" in block and text in block and c["question"] in block,
+          "Катя видит образец про это блюдо")
+    check(examples.block(["Блюдо, которого нет"]) == "" and examples.stamp(["Блюдо, которого нет"]) == "",
+          "образцы про другие блюда Кате не подсказываются")
+    stamp = examples.stamp([c["dish"]])
+    a = quiz.db.one("SELECT game_id, n FROM answers a JOIN games g ON g.id = a.game_id WHERE g.status = 'done' "
+                    "AND a.n != ? ORDER BY a.game_id LIMIT 1", c["n"])
+    quiz.db.run("UPDATE answers SET kind = 'allergy' WHERE game_id = ? AND n = ?", a["game_id"], a["n"])
+    st, r = internal(port, "POST", "gold/add", {"game_id": a["game_id"], "n": a["n"], "text": text}, token=tok)
+    check(st == 400 and "аллерген" in r.get("error", ""), "ответ про аллергены в образцы не берётся")
+    gid = quiz.db.one("SELECT id FROM gold WHERE status = 'gold'")["id"]
+    st, _ = internal(port, "POST", "gold/remove", {"id": gid}, token=tok)
+    st2, _ = internal(port, "POST", "gold/remove", {"id": gid}, token=tok)
+    time.sleep(0.05)
+    check(st == 200 and st2 == 404 and examples.load() == [] and examples.stamp([c["dish"]]) != stamp,
+          "образец можно убрать — Катя его больше не видит")
 
 
 if __name__ == "__main__":
