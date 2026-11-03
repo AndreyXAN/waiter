@@ -8,6 +8,8 @@
 Приложение ставится на телефон (PWA). Официант получает ссылку-приглашение на свой телефон, задаёт ПИН,
 и дальше перед каждой игрой вводит ПИН: так понятно, кто отвечает (строгая защита не нужна).
 Список официантов — из iiko (cabinet/iiko.py, только чтение). Факты — только из карточек меню (game.py).
+Лучшие ответы официантов управляющий отбирает в образцы для Кати (вкладка «Игра» → «Образцы для Кати»):
+они пишутся в QUIZ_DATA/gold.json, Катя (server/llm.py GoldExamples) перенимает из них тон и подачу.
 
 Запуск:
     python3 quiz.py                         сервер (по умолчанию 127.0.0.1:8800)
@@ -70,6 +72,9 @@ STAFF_CACHE = {"at": 0, "list": []}
 INTERNAL_TOKEN = os.environ.get("QUIZ_INTERNAL_TOKEN", "")   # кабинет управляющего: приглашения (только с этой машины)
 DISHES = {"at": 0, "path": "", "mtime": 0, "list": []}
 work = threading.Event()      # разбудить разбор ответов
+GOLD_MIN = 8                  # ответ с баллом от 8 из 10 — кандидат в образцы для Кати
+GOLD_MAX = 600                # самый длинный образец (знаков)
+GOLD_KINDS = ("composition", "weight", "price", "cooking", "story", "pairing")   # без аллергенов
 
 
 def log(*args):
@@ -110,6 +115,11 @@ CREATE TABLE IF NOT EXISTS answers (game_id INTEGER NOT NULL, n INTEGER NOT NULL
                                     heard TEXT, voice INTEGER NOT NULL DEFAULT 0, graded INTEGER NOT NULL DEFAULT 0,
                                     score INTEGER, review TEXT, PRIMARY KEY (game_id, n));
 CREATE INDEX IF NOT EXISTS games_month ON games (status, month);
+-- образцы для Кати: ответ официанта попадает сюда только после «В эталон» управляющего (status gold);
+-- skip — управляющий решил, что ответ не подходит (больше не предлагается)
+CREATE TABLE IF NOT EXISTS gold (id INTEGER PRIMARY KEY, game_id INTEGER NOT NULL, n INTEGER NOT NULL,
+                                 kind TEXT NOT NULL, dish TEXT NOT NULL, question TEXT NOT NULL, text TEXT NOT NULL,
+                                 status TEXT NOT NULL, created INTEGER NOT NULL, UNIQUE (game_id, n));
 """
 
 
@@ -230,6 +240,61 @@ class Db:
                        models.most_common(1)[0][0], gid))
             c.commit()
         return True
+
+    # ---- образцы для Кати (эталоны)
+    def gold_candidates(self, limit=50):
+        """Хорошие ответы, которые управляющий ещё не смотрел: балл от GOLD_MIN, числа совпадают с карточкой,
+        не про аллергены (о них Катя не говорит)."""
+        rows = self.all("SELECT a.game_id, a.n, a.kind, a.dish, a.question, a.card, a.heard, a.score, p.name, "
+                        "g.finished FROM answers a JOIN games g ON g.id = a.game_id JOIN players p ON p.id = g.player_id "
+                        "LEFT JOIN gold x ON x.game_id = a.game_id AND x.n = a.n WHERE g.status = 'done' "
+                        "AND a.score >= ? AND a.heard IS NOT NULL AND a.heard != '' AND x.id IS NULL "
+                        "ORDER BY a.score DESC, g.finished DESC LIMIT ?", GOLD_MIN, limit * 3)
+        out = [r for r in rows if r["kind"] in GOLD_KINDS and game.numbers_ok(r["heard"], r["card"])]
+        for r in out:
+            del r["card"]
+        return out[:limit]
+
+    def gold_list(self):
+        return self.all("SELECT id, game_id, n, kind, dish, question, text, created FROM gold "
+                        "WHERE status = 'gold' ORDER BY dish, created DESC")
+
+    def gold_mark(self, game_id, n, status, text=""):
+        """Ответ из законченной игры — в эталоны (status gold, текст можно поправить) или «не подходит»."""
+        a = self.one("SELECT a.kind, a.dish, a.question, a.card, a.heard FROM answers a JOIN games g ON g.id = a.game_id "
+                     "WHERE a.game_id = ? AND a.n = ? AND g.status = 'done'", game_id, n)
+        if not a:
+            return "Такого ответа нет."
+        if status == "gold":
+            if a["kind"] not in GOLD_KINDS:
+                return "Ответы про аллергены Кате не подходят: об аллергенах она не говорит."
+            text = " ".join((text or a["heard"] or "").split())
+            if not 10 <= len(text) <= GOLD_MAX:
+                return "Текст образца — от 10 до %d знаков." % GOLD_MAX
+            if not game.numbers_ok(text, a["card"]):
+                return "В тексте есть числа, которых нет в карточке блюда. Исправьте цену или вес."
+        self.run("INSERT INTO gold (game_id, n, kind, dish, question, text, status, created) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+                 "ON CONFLICT (game_id, n) DO UPDATE SET text = excluded.text, status = excluded.status, "
+                 "created = excluded.created", game_id, n, a["kind"], a["dish"], a["question"],
+                 text if status == "gold" else "", status, int(time.time()))
+        write_gold()
+        return ""
+
+    def gold_remove(self, gid):
+        cur = self.run("UPDATE gold SET status = 'skip' WHERE id = ? AND status = 'gold'", gid)
+        write_gold()
+        return cur.rowcount > 0
+
+
+def write_gold():
+    """Эталоны — в файл для Кати (server/llm.py GoldExamples читает его заново, когда он меняется)."""
+    items = [{"dish": g["dish"], "kind": g["kind"], "question": g["question"], "text": g["text"], "at": g["created"]}
+             for g in db.gold_list()]
+    path = os.path.join(DATA, "gold.json")
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"updated": int(time.time()), "items": items}, f, ensure_ascii=False, indent=1)
+    os.chmod(path + ".tmp", 0o640)
+    os.replace(path + ".tmp", path)
 
 
 # ---------------------------------------------------------------- меню, ИИ, разбор
@@ -467,7 +532,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Ошибка на сервере. Попробуйте ещё раз."})
 
     def internal(self, method, what):
-        """Для кабинета управляющего: сотрудники iiko и приглашения. Только прямо с этой машины (не через Caddy)
+        """Для кабинета управляющего: сотрудники iiko, приглашения и образцы ответов для Кати. Только прямо с этой машины (не через Caddy)
         и только с общим секретом из /etc/waiter/quiz-internal.env."""
         need(INTERNAL_TOKEN and not self.headers.get("X-Forwarded-For") and self.client_address[0] == "127.0.0.1"
              and hmac.compare_digest(self.headers.get("X-Quiz-Internal", ""), INTERNAL_TOKEN),
@@ -498,6 +563,26 @@ class Handler(BaseHTTPRequestHandler):
             need(pl, "Этот сотрудник не играет.", HTTPStatus.NOT_FOUND)
             db.remove(pl["id"])
             log("Игрок убран из кабинета управляющего:", pl["name"])
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "gold" and method == "GET":
+            return self.send(HTTPStatus.OK, {"candidates": db.gold_candidates(), "gold": db.gold_list(),
+                                             "min": GOLD_MIN, "max": GOLD_MAX})
+        if what in ("gold/add", "gold/skip") and method == "POST":
+            body = self.json_body()
+            try:
+                gid, n = int(body.get("game_id")), int(body.get("n"))
+            except (TypeError, ValueError):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Не указан ответ.")
+            err = db.gold_mark(gid, n, "gold" if what == "gold/add" else "skip", str(body.get("text") or ""))
+            need(not err, err)
+            log("Образец для Кати:", "добавлен" if what == "gold/add" else "не подходит", gid, n)
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "gold/remove" and method == "POST":
+            try:
+                ok = db.gold_remove(int(self.json_body().get("id")))
+            except (TypeError, ValueError):
+                ok = False
+            need(ok, "Такого образца нет.", HTTPStatus.NOT_FOUND)
             return self.send(HTTPStatus.OK, {"ok": True})
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
@@ -663,6 +748,7 @@ def make_server(host=HOST, port=PORT, data=None, start_worker=True):
     if data:
         DATA = data
     db = Db(os.path.join(DATA, "quiz.db"))
+    write_gold()
     if start_worker:
         threading.Thread(target=worker, daemon=True).start()
     return ThreadingHTTPServer((host, port), Handler)

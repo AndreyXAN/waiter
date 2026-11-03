@@ -351,6 +351,10 @@ def check_quiz(boss):
             check(st == 404, "приглашение только сотруднику из iiko")
             st, r = boss.call("POST", "quiz/remove", {"id": "e-anna"})
             check(st == 200, "игрока можно убрать")
+            if hasattr(quiz, "GOLD_MIN"):
+                check_gold(boss, quiz)
+            else:
+                print("  (игра в %s старее образцов для Кати — их проверяет quiz/check_quiz.py)" % folder)
         finally:
             srv.shutdown()
             srv.server_close()
@@ -359,6 +363,30 @@ def check_quiz(boss):
             quiz.INTERNAL_TOKEN = manager.QUIZ_TOKEN = ""
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_gold(boss, quiz):
+    """Образцы для Кати: управляющий подтверждает хороший ответ официанта (через службу игры)."""
+    pid = quiz.db.player_for("e-anna", "Смирнова Анна")
+    gid = quiz.db.run("INSERT INTO games (player_id, status, month, started, finished, score) VALUES (?, 'done', ?, 1, 2, 90)",
+                      pid, datetime.datetime.now().strftime("%Y-%m")).lastrowid
+    quiz.db.run("INSERT INTO answers (game_id, n, kind, dish, question, card, keys, example, heard, graded, score, review) "
+                "VALUES (?, 1, 'price', 'Борщ', 'Сколько стоит «Борщ»?', 'Борщ, цена 450 рублей', '[]', '', "
+                "'ну борщ стоит 450 рублей, советую со сметаной', 1, 9, '{}')", gid)
+    st, r = boss.call("GET", "quiz/gold")
+    check(st == 200 and [(c["dish"], c["score"]) for c in r["candidates"]] == [("Борщ", 9)] and r["gold"] == [],
+          "образцы для Кати: хороший ответ ждёт решения управляющего")
+    st, _ = boss.call("POST", "quiz/gold/add", {"game_id": gid, "n": 1, "text": "Борщ стоит 450 рублей."}, csrf=False)
+    check(st == 403, "«В эталон» без заголовка X-Manager отклоняется")
+    st, r = boss.call("POST", "quiz/gold/add", {"game_id": gid, "n": 1, "text": "Борщ стоит 500 рублей."})
+    check(st == 400 and "карточк" in r.get("error", ""), "образец с неверной ценой не принимается")
+    st, _ = boss.call("POST", "quiz/gold/add", {"game_id": gid, "n": 1, "text": "Борщ стоит 450 рублей, советую со сметаной."})
+    st2, r = boss.call("GET", "quiz/gold")
+    check(st == st2 == 200 and r["candidates"] == [] and [g["text"] for g in r["gold"]] ==
+          ["Борщ стоит 450 рублей, советую со сметаной."], "«В эталон» с поправленным текстом")
+    st, _ = boss.call("POST", "quiz/gold/remove", {"id": r["gold"][0]["id"]})
+    st2, r = boss.call("GET", "quiz/gold")
+    check(st == 200 and r["gold"] == [], "образец можно убрать")
 
 
 if __name__ == "__main__":

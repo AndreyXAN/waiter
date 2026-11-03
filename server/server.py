@@ -32,6 +32,8 @@
     LLM_REPHRASE=1  дополнительно оформлять ответы естественнее (медленнее на секунду)
     LLM_WAITER=1    рассказывать о блюдах живо, как официант (по умолчанию включено; 0 = шаблоны)
     WAITER_VARIANTS сколько вариантов одного ответа запоминать, по умолчанию 3 (дальше без модели, мгновенно)
+    QUIZ_GOLD       образцы лучших официантов из игры-тренажёра, по умолчанию /var/lib/waiter/quiz/gold.json
+                    (их отбирает управляющий; Катя перенимает тон и подачу, факты по-прежнему из меню)
     DIALOG_DAYS     сколько дней хранить журнал разговоров (только текст, без звука), по умолчанию 14; 0 = не вести
     ADMIN_TOKEN     пароль страницы «Платы» https://сервер/devices: состояние и журнал плат, тесты, настройки,
                     перезагрузка. Не задан = страница только для чтения по LOGS_TOKEN (без команд)
@@ -95,7 +97,7 @@ except ImportError:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError as err:
             log("Не удалось сохранить отзыв:", err)
-from llm import YandexLLM, GigaChatLLM, spoken_limit, check_chat, trim_spoken
+from llm import YandexLLM, GigaChatLLM, GoldExamples, spoken_limit, check_chat, trim_spoken
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
     TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY, action, portions
 try:
@@ -178,6 +180,8 @@ REPHRASE_INTENTS = {"price", "weight", "recommend", "availability", "dish_info"}
 # ответы, которые официант-модель пересказывает живым языком (про аллергены и заказы: только шаблон, без фантазий)
 WAITER_INTENTS = {"story", "composition", "cooking", "recommend", "dish_info", "price", "weight", "availability"}
 WAITER_FILE = os.path.join(DATA_DIR, "waiter_phrases.json")
+# образцы лучших официантов из игры-тренажёра (quiz/): только подтверждённые управляющим; нет файла — нет образцов
+gold = GoldExamples(os.environ.get("QUIZ_GOLD", "/var/lib/waiter/quiz/gold.json"))
 # «разговорная» Катя: модели по ключу (LLM_CHAT для гостей, поле "chat" на тестовых столах)
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
                "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b", "eco51": "yandexgpt-5.1", "free51": "yandexgpt-5.1", "deepseek": "deepseek-v4.1-flash",
@@ -2172,15 +2176,16 @@ class WaiterPhrases:
         except (OSError, ValueError):
             self.data = {}
 
-    def key(self, reply):
-        return hashlib.sha1(f"{reply.intent}|{reply.text}".encode("utf-8")).hexdigest()[:16]
+    def key(self, reply, stamp=""):
+        """stamp — метка образцов официантов (GoldExamples.stamp): новые образцы — новые варианты ответа."""
+        return hashlib.sha1(f"{reply.intent}|{reply.text}".encode("utf-8")).hexdigest()[:16] + (f"-{stamp}" if stamp else "")
 
-    def pick(self, reply):
-        v = [t for t in self.data.get(self.key(reply), []) if len(t) <= spoken_limit(reply.text)]
+    def pick(self, reply, stamp=""):
+        v = [t for t in self.data.get(self.key(reply, stamp), []) if len(t) <= spoken_limit(reply.text)]
         return random.choice(v) if len(v) >= WAITER_VARIANTS else None
 
-    def add(self, reply, text):
-        v = self.data.setdefault(self.key(reply), [])
+    def add(self, reply, text, stamp=""):
+        v = self.data.setdefault(self.key(reply, stamp), [])
         v.append(text)   # повтор тоже считаем, чтобы не звать модель бесконечно
         try:
             with open(self.path + ".tmp", "w", encoding="utf-8") as f:
@@ -2197,16 +2202,19 @@ async def waiter_text(heard, reply):
     global waiter_phrases
     if waiter_phrases is None:
         waiter_phrases = WaiterPhrases(WAITER_FILE)
-    ready = waiter_phrases.pick(reply)
+    names = [bot.by_id[i].name for i in reply.dish_ids[:3] if i in bot.by_id]
+    stamp = gold.stamp(names, reply.intent)
+    ready = waiter_phrases.pick(reply, stamp)
     if ready:
         return ready
     cards = "\n".join(dish_card(bot.by_id[i]) for i in reply.dish_ids[:3] if i in bot.by_id)
     must = []
     if reply.intent == "composition" and reply.dish_ids and reply.dish_ids[0] in bot.by_id:
         must = [x.strip() for x in bot.by_id[reply.dish_ids[0]].composition.split(",") if x.strip()]
-    text = await llm.waiter(heard, reply.text, cards, [d.name for d in bot.dishes], log, must=must)
+    text = await llm.waiter(heard, reply.text, cards, [d.name for d in bot.dishes], log, must=must,
+                            examples=gold.block(names, reply.intent))
     if text:
-        waiter_phrases.add(reply, text)
+        waiter_phrases.add(reply, text, stamp)
     return text
 
 
@@ -2300,7 +2308,8 @@ async def chat_step(heard, reply, state, before, sess, model_key):
     _chat_busy[model] = one_at_a_time
     brain.last_error = ""
     try:
-        res = await brain.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log)
+        res = await brain.chat(heard, draft, reply.intent, cards, menu_list_text(), history, persona, model, log,
+                               examples=gold.block([bot.by_id[i].name for i in ids[:3]], reply.intent))
     finally:
         _chat_busy[model] = False
     if not res:
@@ -2472,7 +2481,8 @@ async def free_step(heard, reply, state, before, sess, model_key):
     if not brain:
         return None, f"chat_{model_key}_error", {"error": "модель не подключена"}
     brain.last_error = ""
-    res = await brain.free_chat(heard, reply.text, cards, free_menu_text(heard), ordered, history, persona, model, log)
+    res = await brain.free_chat(heard, reply.text, cards, free_menu_text(heard), ordered, history, persona, model, log,
+                                examples=gold.block([bot.by_id[i].name for i in ids[:3]], reply.intent))
     if not res:
         err = brain.last_error or "нет ответа"
         chat_usage_add(model_key, {}, err)

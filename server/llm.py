@@ -19,6 +19,7 @@
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -216,9 +217,10 @@ class YandexLLM:
         return None
 
 
-    async def waiter(self, question, answer, cards, dish_names, log=print, must=()):
-        """Ответ «как официант». cards: текст карточек блюд из меню. None, если проверка не прошла."""
-        user = f"Вопрос гостя: {question}\nГОТОВЫЙ ОТВЕТ: {answer}\nКАРТОЧКИ БЛЮД:\n{cards}"
+    async def waiter(self, question, answer, cards, dish_names, log=print, must=(), examples=""):
+        """Ответ «как официант». cards: текст карточек блюд из меню; examples: образцы официантов (GoldExamples.block).
+        None, если проверка не прошла."""
+        user = f"Вопрос гостя: {question}\nГОТОВЫЙ ОТВЕТ: {answer}\nКАРТОЧКИ БЛЮД:\n{cards}{examples}"
         out = await self.complete(WAITER_SYSTEM, user, 120, 0.6, log)
         if not out:
             return None
@@ -229,7 +231,8 @@ class YandexLLM:
             return None
         return out
 
-    async def chat(self, question, draft, draft_intent, cards, menu_list, history, persona, model, log=print):
+    async def chat(self, question, draft, draft_intent, cards, menu_list, history, persona, model, log=print,
+                   examples=""):
         """Ход разговора: модель решает, верен ли черновик программы, или отвечает сама.
         Возвращает словарь {"do": ...} или None (ошибка, непонятный ответ)."""
         lines = []
@@ -238,7 +241,7 @@ class YandexLLM:
             lines.append(f"{persona['name']}: {h['reply'][:200]}")
         user = (f"МЕНЮ (все блюда):\n{menu_list}\n\nКАРТОЧКИ:\n{cards or '(нет)'}\n\n"
                 f"РАЗГОВОР:\n" + ("\n".join(lines) or "(начало)") +
-                f"\n\nФРАЗА ГОСТЯ: {question}\nЧЕРНОВИК ({draft_intent}): {draft}")
+                f"\n\nФРАЗА ГОСТЯ: {question}\nЧЕРНОВИК ({draft_intent}): {draft}{examples}")
         system = CHAT_SYSTEM.format(name=persona["name"], venue=persona["venue"] or "",
                                     drinks=DRINKS_BAR if persona.get("bar") else DRINKS_WINE)
         # модели «с рассуждением» (qwen, deepseek) сначала думают: им нужен больший запас токенов
@@ -265,7 +268,8 @@ class YandexLLM:
         return res
 
 
-    async def free_chat(self, question, draft, cards, menu_list, ordered, history, persona, model, log=print):
+    async def free_chat(self, question, draft, cards, menu_list, ordered, history, persona, model, log=print,
+                        examples=""):
         """Свободный разговор: модель сама отвечает и называет, что заказать или отменить.
         Возвращает {"say", "order", "cancel", "usage"} или None."""
         lines = []
@@ -274,7 +278,7 @@ class YandexLLM:
             lines.append(f"{persona['name']}: {h['reply'][:180]}")
         user = (f"МЕНЮ:\n{menu_list}\n\nКАРТОЧКИ:\n{cards or '(нет)'}\n\nУЖЕ ЗАКАЗАНО: {ordered or 'ничего'}\n\n"
                 f"РАЗГОВОР:\n" + ("\n".join(lines) or "(начало)") +
-                f"\n\nФРАЗА ГОСТЯ: {question}\nПОДСКАЗКА ПРОГРАММЫ: {draft}")
+                f"\n\nФРАЗА ГОСТЯ: {question}\nПОДСКАЗКА ПРОГРАММЫ: {draft}{examples}")
         system = FREE_SYSTEM.format(name=persona["name"], venue=persona["venue"] or "",
                                     drinks=DRINKS_BAR if persona.get("bar") else DRINKS_WINE)
         out = await self.complete(system, user, 300, 0.4, log, model=model, timeout=8)
@@ -405,6 +409,65 @@ def check_chat(question, draft, cards, out, dish_names, card_names):
     if got and not any(w in qlow for w in PRICE_WORDS):
         return "цена или вес, которых гость не спрашивал"
     return ""
+
+
+class GoldExamples:
+    """Образцы ответов лучших официантов из игры-тренажёра (quiz/, файл QUIZ_GOLD = /var/lib/waiter/quiz/gold.json).
+    В файл попадают только ответы, которые управляющий подтвердил кнопкой «В эталон». Модель перенимает из них тон,
+    слова и подачу; факты по-прежнему только из карточек, и все проверки ответа остаются.
+    Образцы берём только про те же блюда: в образце о другом блюде его ингредиенты, они «утекут» в ответ."""
+    KIND_OF_INTENT = {"composition": "composition", "price": "price", "weight": "weight", "cooking": "cooking",
+                      "story": "story", "dish_info": "story", "recommend": "pairing"}
+    HEADER = ("\n\nОБРАЗЦЫ НАШИХ ЛУЧШИХ ОФИЦИАНТОВ (перенимай тон, слова и подачу; "
+              "факты только из карточек, длина по правилам):\n")
+
+    def __init__(self, path):
+        self.path = path
+        self.mtime = None
+        self.items = []
+
+    def load(self):
+        """Перечитать файл, если он поменялся. Нет файла — нет образцов."""
+        try:
+            mtime = os.stat(self.path).st_mtime
+        except OSError:
+            self.mtime, self.items = None, []
+            return self.items
+        if mtime != self.mtime:
+            try:
+                with open(self.path, encoding="utf-8") as f:
+                    data = json.load(f)
+                self.items = [i for i in data.get("items") or [] if isinstance(i, dict)
+                              and str(i.get("dish") or "").strip() and str(i.get("text") or "").strip()]
+            except (OSError, ValueError, AttributeError):
+                self.items = []
+            self.mtime = mtime
+        return self.items
+
+    def pick(self, dish_names, intent="", limit=2):
+        names = [_low(n) for n in dish_names if n]
+        kind = self.KIND_OF_INTENT.get(intent, "")
+        found = [i for i in self.load() if _low(i["dish"]) in names]
+        found.sort(key=lambda i: (i.get("kind") != kind, names.index(_low(i["dish"])), -(i.get("at") or 0)))
+        return found[:limit]
+
+    def block(self, dish_names, intent="", limit=2):
+        """Текст для подсказки модели или пустая строка."""
+        ex = self.pick(dish_names, intent, limit)
+        if not ex:
+            return ""
+        return self.HEADER + "\n".join(f"Вопрос: {e.get('question', '')}\nОфициант: {str(e['text'])[:600]}" for e in ex)
+
+    def stamp(self, dish_names, intent=""):
+        """Метка выбранных образцов: появились другие образцы — сохраняем новые варианты ответа."""
+        ex = self.pick(dish_names, intent)
+        if not ex:
+            return ""
+        return hashlib.sha1("|".join(str(e["text"]) for e in ex).encode("utf-8")).hexdigest()[:8]
+
+
+def _low(name):
+    return str(name).strip().lower().replace("ё", "е")
 
 
 def trim_spoken(text, limit=230):
