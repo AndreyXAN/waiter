@@ -11,6 +11,7 @@ import http.client
 import io
 import json
 import os
+import secrets
 import shutil
 import sys
 import tempfile
@@ -287,7 +288,8 @@ def check_quiz(boss):
     manager.QUIZ_DB = os.path.join(tempfile.gettempdir(), "нет-игры", "quiz.db")
     st, r = boss.call("GET", "quiz")
     check(st == 404 and "не установлена" in r.get("error", ""), "игра не установлена — понятное сообщение")
-    folder = next((f for f in (os.environ.get("QUIZ_DIR"), os.path.join(HERE, "..", "quiz"), "/opt/waiter/quiz")
+    folder = next((f for f in (os.environ.get("QUIZ_DIR"), os.path.join(HERE, "..", "quiz"),
+                                    "/var/lib/waiter-deploy/repo/quiz", "/opt/waiter/quiz")
                    if f and os.path.exists(os.path.join(f, "rating.py"))), None)
     if not folder:
         print("  (папки игры рядом нет — остальное про игру проверяет quiz/check_quiz.py)")
@@ -325,6 +327,36 @@ def check_quiz(boss):
         check(st == 400, "неверный месяц отклоняется")
         st, _ = Client(boss.port).call("GET", "quiz")
         check(st == 401, "результаты игры — только после входа")
+
+        if not hasattr(quiz, "INTERNAL_TOKEN"):
+            print("  (игра в %s старее приглашений из кабинета — их проверяет quiz/check_quiz.py)" % folder)
+            return
+        manager.QUIZ_TOKEN = ""
+        st, r = boss.call("GET", "quiz/staff")
+        check(st == 503 and "установку игры" in r.get("error", ""), "приглашения без секрета — понятное сообщение")
+        quiz.STAFF = [{"id": "e-anna", "name": "Смирнова Анна", "role": "Официант"}]
+        quiz.INTERNAL_TOKEN = manager.QUIZ_TOKEN = secrets.token_hex(16)
+        srv = quiz.make_server("127.0.0.1", 0, data=os.path.join(tmp, "game"), start_worker=False)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        manager.QUIZ_URL = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            st, r = boss.call("GET", "quiz/staff")
+            check(st == 200 and r["staff"] == [{"id": "e-anna", "name": "Смирнова Анна", "role": "Официант", "state": ""}],
+                  "сотрудники iiko для приглашения")
+            st, _ = boss.call("POST", "quiz/invite", {"id": "e-anna"}, csrf=False)
+            check(st == 403, "приглашение без заголовка X-Manager отклоняется")
+            st, r = boss.call("POST", "quiz/invite", {"id": "e-anna"})
+            check(st == 200 and "/quiz/#invite=" in r["link"], "управляющий получает ссылку-приглашение")
+            st, r = boss.call("POST", "quiz/invite", {"id": "нет"})
+            check(st == 404, "приглашение только сотруднику из iiko")
+            st, r = boss.call("POST", "quiz/remove", {"id": "e-anna"})
+            check(st == 200, "игрока можно убрать")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            quiz.db.conn.close()
+            quiz.STAFF = None
+            quiz.INTERNAL_TOKEN = manager.QUIZ_TOKEN = ""
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
