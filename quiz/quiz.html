@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Тренажёр официанта</title>
+<link rel="manifest" href="/quiz/manifest.json">
+<link rel="icon" href="/quiz/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/quiz/icon.svg">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151514" media="(prefers-color-scheme: dark)">
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
+    --accent: #7a3e9d; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e; --good: #1f6f5c; --flag: #f3ecf7; --rec: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
+      --accent: #b58bd0; --accent-text: #160b1c; --warn: #e0a24a; --bad: #f2867d; --good: #3fae94; --flag: #2a2230; --rec: #ef5350;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: max(12px, env(safe-area-inset-top)) 16px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+           border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  header b { font-size: 17px; }
+  header .who { color: var(--muted); font-size: 14px; }
+  main { padding: 16px; max-width: 760px; margin: 0 auto; display: grid; gap: 16px; }
+  h1 { font-size: 22px; margin: 0; }
+  h2 { font-size: 15px; margin: 0; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 10px; min-width: 0; }
+  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text); padding: 9px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border: 0; font-weight: 600; }
+  button.big { padding: 14px 18px; font-size: 18px; }
+  button:disabled { opacity: .5; cursor: default; }
+  label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
+  input, select { font: inherit; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); width: 100%; }
+  input.pin { font-size: 28px; letter-spacing: .4em; text-align: center; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row > input { flex: 1 1 200px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .bad { color: var(--bad); } .good { color: var(--good); } .warn { color: var(--warn); }
+  .tabs { display: flex; gap: 6px; }
+  .tabs button { flex: 1; }
+  .tabs button.on { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .center { text-align: center; }
+  .mic { width: 112px; height: 112px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-text);
+         display: grid; place-items: center; margin: 4px auto 0; box-shadow: 0 6px 18px rgba(0,0,0,.15); }
+  .mic svg { width: 46px; height: 46px; }
+  .mic.rec { background: var(--rec); animation: pulse 1.2s infinite; }
+  .mic.busy { opacity: .6; }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(198,40,40,.45); } 50% { box-shadow: 0 0 0 16px rgba(198,40,40,0); } }
+  .progress { height: 6px; background: var(--line); border-radius: 3px; overflow: hidden; }
+  .progress i { display: block; height: 100%; background: var(--accent); }
+  .question { font-size: 21px; font-weight: 600; }
+  .heard { font-size: 17px; border-left: 3px solid var(--accent); padding-left: 10px; }
+  .score { font-size: 44px; font-weight: 700; color: var(--accent); line-height: 1; }
+  .pts { font-weight: 700; white-space: nowrap; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 3px 10px; font-size: 13px; }
+  .rv p { margin: 0; }
+  .example { background: var(--flag); border-radius: 10px; padding: 10px 12px; }
+  table.rt { width: 100%; border-collapse: collapse; font-size: 15px; }
+  table.rt th { color: var(--muted); font-weight: 600; font-size: 13px; text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--line); }
+  table.rt td { padding: 8px 6px; border-bottom: 1px solid var(--line); text-align: right; font-variant-numeric: tabular-nums; }
+  table.rt th:nth-child(2), table.rt td:nth-child(2) { text-align: left; width: 100%; }
+  table.rt tr.me td { background: var(--flag); font-weight: 600; }
+  .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
+  .list button { width: 100%; display: flex; justify-content: space-between; text-align: left; }
+  #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
+           border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
+</style>
+</head>
+<body>
+<header><b>Тренажёр официанта</b><span class="who" id="who"></span></header>
+<main id="app"><p class="muted">Загрузка…</p></main>
+<div id="toast"></div>
+<script>
+"use strict";
+const API = "/quiz/api/";
+const app = document.getElementById("app");
+const player = new Audio();
+let me = null, tab = "play", G = null, cur = 0;
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function toast(msg, ms) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = "none", ms || 4000);
+}
+async function api(method, path, body, raw) {
+  const opt = { method, headers: {}, credentials: "same-origin" };
+  if (method !== "GET") opt.headers["X-Quiz"] = "1";
+  if (raw) { opt.body = raw; opt.headers["Content-Type"] = "application/octet-stream"; }
+  else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(API + path, opt);
+  let d = {};
+  try { d = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    if (r.status === 401) { me = null; showNoDevice(d.error); }
+    throw new Error(d.error || ("Ошибка " + r.status));
+  }
+  return d;
+}
+async function once(btn, fn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, 6000); } finally { btn.disabled = false; }
+}
+const when = ts => new Date(ts * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+const MONTHS = ["январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"];
+const monthName = m => { const [y, n] = m.split("-"); return MONTHS[+n - 1] + " " + y; };
+// ---------------------------------------------------------------- приглашение и вход
+function showNoDevice(msg) {
+  document.getElementById("who").textContent = "";
+  app.innerHTML = `<div class="card narrow"><h1>Тренажёр официанта</h1>
+    <p>${esc(msg || "Этот телефон не привязан к игроку.")}</p>
+    <p class="muted">Управляющий пришлёт вам личную ссылку-приглашение. Откройте её на своём телефоне.</p></div>`;
+}
+async function showInvite(token) {
+  let inv;
+  try { inv = await api("GET", "invite?token=" + encodeURIComponent(token)); }
+  catch (e) { history.replaceState(null, "", location.pathname); app.innerHTML = `<div class="card narrow"><p class="bad">${esc(e.message)}</p></div>`; return; }
+  app.innerHTML = `<div class="card narrow"><h1>Здравствуйте, ${esc(inv.name)}!</h1>
+    <p>Это игра-тренажёр по меню: 10 вопросов голосом, потом разбор ответов и баллы. Каждый месяц — новый рейтинг.</p>
+    <form id="af" style="display:grid;gap:10px">
+      <label>Придумайте ПИН — от 4 до 6 цифр. Его нужно вводить перед каждой игрой.
+        <input class="pin" name="pin" inputmode="numeric" pattern="[0-9]{4,6}" maxlength="6" autocomplete="off" required></label>
+      <button class="primary big">Готово</button></form>
+    <p class="muted">Совет: в меню браузера выберите «Добавить на главный экран» — игра откроется как приложение.</p></div>`;
+  document.getElementById("af").onsubmit = ev => {
+    ev.preventDefault();
+    once(ev.target.querySelector("button"), () => api("POST", "invite/accept", { token, pin: ev.target.pin.value.trim() })
+      .then(() => { history.replaceState(null, "", location.pathname); start(); }));
+  };
+}
+async function start() {
+  try { me = await api("GET", "me"); } catch (e) { return; }
+  document.getElementById("who").textContent = me.name;
+  render();
+}
+// ---------------------------------------------------------------- вкладки
+function render() {
+  app.innerHTML = `<div class="tabs">${[["play", "Игра"], ["rating", "Рейтинг"], ["history", "Мои игры"]]
+      .map(([k, n]) => `<button data-tab="${k}" class="${k === tab ? "on" : ""}">${n}</button>`).join("")}</div><div id="pane"></div>`;
+  app.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; render(); });
+  ({ play: playHome, rating: showRating, history: showHistory })[tab]();
+}
+const pane = () => document.getElementById("pane");
+function playHome() {
+  pane().innerHTML = `<div class="card center">
+      <h1>${me.game ? "Игра не закончена" : "Готовы?"}</h1>
+      <p class="muted">10 вопросов по меню: состав, вес, цена, аллергены, история блюд, что предложить гостю.
+        Отвечайте голосом, как гостю. После десятого вопроса — разбор каждого ответа и баллы (до 100).</p>
+      ${me.game ? `<button class="primary big" id="cont">Продолжить игру</button>` : ""}
+      <form id="sf" style="display:grid;gap:10px">
+        <label>Ваш ПИН<input class="pin" name="pin" type="password" inputmode="numeric" maxlength="6" autocomplete="off" required></label>
+        <button class="${me.game ? "" : "primary"} big">${me.game ? "Начать заново" : "Начать игру"}</button></form>
+      ${me.voice ? "" : `<p class="warn">Голос на сервере не настроен — отвечайте текстом.</p>`}</div>`;
+  if (me.game) document.getElementById("cont").onclick = ev => { unlockAudio(); once(ev.target, () => api("GET", "game?id=" + me.game).then(g => openGame(g))); };
+  document.getElementById("sf").onsubmit = ev => {
+    ev.preventDefault();
+    unlockAudio();
+    once(ev.target.querySelector("button"), async () => {
+      try { openGame(await api("POST", "game/start", { pin: ev.target.pin.value.trim() })); }
+      catch (e) { ev.target.pin.value = ""; throw e; }
+    });
+  };
+}
+// ---------------------------------------------------------------- игра
+// Телефон разрешает звук только после нажатия: первое нажатие «включает» плеер тихим звуком.
+const SILENT = "data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQAAAAA=";
+function unlockAudio() { if (!player.unlocked) { player.src = SILENT; player.play().catch(() => {}); player.unlocked = true; } }
+function say(n) {
+  if (!me.voice) return;
+  player.pause();
+  player.src = API + "game/audio?id=" + G.id + "&n=" + n;
+  player.play().catch(() => toast("Нажмите «Повторить вопрос», чтобы услышать его."));
+}
+function openGame(g) {
+  G = g; me.game = g.id; tab = "play";
+  const first = G.questions.find(q => !q.answered);
+  cur = first ? first.n : G.questions.length;
+  showQuestion(true);
+}
+const MIC = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>`;
+function showQuestion(speak) {
+  const q = G.questions[cur - 1], total = G.questions.length, last = cur === total;
+  app.innerHTML = `<div class="card">
+      <div class="row" style="justify-content:space-between"><h2>Вопрос ${cur} из ${total} · ${esc(q.kind)}</h2>
+        ${me.voice ? `<button id="again" style="padding:6px 10px;font-size:14px">🔊 Повторить</button>` : ""}</div>
+      <div class="progress"><i style="width:${(cur - 1) / total * 100}%"></i></div>
+      <div class="question">${esc(q.text)}</div></div>
+    <div class="card center" id="ans">
+      ${q.answered ? `<div class="heard" style="text-align:left">${q.heard ? esc(q.heard) : `<span class="muted">Не знаю</span>`}</div>` : ""}
+      ${me.voice ? `<button class="mic" id="mic" aria-label="Ответить голосом">${MIC}</button>
+        <div class="muted" id="micnote">${q.answered ? "Нажмите, чтобы ответить заново" : "Нажмите и отвечайте, как гостю"}</div>` : ""}
+      <form id="tf" class="row"><input name="t" placeholder="${me.voice ? "или напишите ответ" : "Ваш ответ"}" autocomplete="off" maxlength="1500"><button>Ответ</button></form>
+      <div class="row" style="justify-content:center">
+        ${q.answered ? "" : `<button id="skip">Не знаю</button>`}
+        ${q.answered ? `<button class="primary big" id="next">${last ? "Закончить и получить разбор" : "Дальше →"}</button>` : ""}</div></div>
+    <p class="muted center">Ответы разбираются после десятого вопроса.</p>`;
+  if (me.voice) document.getElementById("again").onclick = () => { unlockAudio(); say(cur); };
+  if (me.voice) document.getElementById("mic").onclick = micClick;
+  document.getElementById("tf").onsubmit = ev => { ev.preventDefault(); const t = ev.target.t.value.trim(); if (t) sendText(t); };
+  const skip = document.getElementById("skip");
+  if (skip) skip.onclick = () => sendText("");
+  const next = document.getElementById("next");
+  if (next) next.onclick = () => {
+    unlockAudio();
+    if (last) return once(next, finish);
+    cur++; showQuestion(true);
+  };
+  if (speak) say(cur);
+}
+function saved(r) {
+  const q = G.questions[r.n - 1];
+  q.answered = true; q.heard = r.heard;
+  showQuestion(false);
+}
+async function sendText(t) {
+  try { saved(await api("POST", "game/answer?id=" + G.id + "&n=" + cur, { text: t })); } catch (e) { toast(e.message, 6000); }
+}
+async function finish() {
+  await api("POST", "game/finish", { id: G.id });
+  me.game = null;
+  waitReview(G.id);
+}
+async function waitReview(id) {
+  app.innerHTML = `<div class="card center"><h1>Разбираю ответы…</h1><p class="muted" id="left">Это займёт около минуты.</p></div>`;
+  for (let i = 0; i < 150; i++) {
+    let g;
+    try { g = await api("GET", "game?id=" + id); } catch (e) { toast(e.message, 6000); }
+    if (g && g.status === "done") return showReview(g);
+    if (g && g.left !== undefined) document.getElementById("left").textContent = `Осталось разобрать: ${g.left} из 10.`;
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  app.innerHTML = `<div class="card"><p>Разбор задерживается. Он появится во вкладке «Мои игры».</p><button id="home">К игре</button></div>`;
+  document.getElementById("home").onclick = () => { tab = "history"; render(); };
+}
+// ---------------------------------------------------------------- разбор
+const CRIT = [["accuracy", "точность", 4], ["completeness", "полнота", 3], ["selling", "продажа", 2], ["politeness", "вежливость", 1]];
+function reviewHtml(g) {
+  return `<div class="card center"><h2>${esc(g.name)} · ${when(g.finished)}</h2><div class="score">${g.score}<span class="muted" style="font-size:20px"> из 100</span></div>
+      ${g.score >= 85 ? "<p>Отлично! Так держать.</p>" : g.score >= 60 ? "<p>Хорошо. Посмотрите, что упущено, — и будет отлично.</p>" : "<p>Есть над чем поработать: перечитайте разбор и примеры ответов.</p>"}</div>
+    ${g.answers.map(a => { const r = a.review || {}; return `<div class="card rv">
+      <div class="row" style="justify-content:space-between;flex-wrap:nowrap"><h2>${a.n}. ${esc(KIND[a.kind] || "")}</h2><span class="pts">${a.score ?? 0} / 10</span></div>
+      <p><b>${esc(a.question)}</b></p>
+      <p class="muted">Ваш ответ: ${a.heard ? "«" + esc(a.heard) + "»" : "не знаю"}</p>
+      <div class="chips">${CRIT.map(([k, n, top]) => `<span class="chip">${n} ${r[k] ?? 0}/${top}</span>`).join("")}</div>
+      ${r.good ? `<p class="good">✓ ${esc(r.good)}</p>` : ""}
+      ${r.missed ? `<p class="bad">✗ ${esc(r.missed)}</p>` : ""}
+      ${r.advice ? `<p>💡 ${esc(r.advice)}</p>` : ""}
+      ${r.example ? `<div class="example"><span class="muted">Как ответить:</span><br>«${esc(r.example)}»</div>` : ""}</div>`; }).join("")}`;
+}
+const KIND = { composition: "Состав", weight: "Вес", price: "Цена", allergens: "Аллергены", cooking: "Приготовление",
+               story: "История", pairing: "Что предложить", allergy: "Гость с аллергией" };
+function showReview(g) {
+  app.innerHTML = reviewHtml(g) + `<div class="row" style="justify-content:center"><button class="primary big" id="again">Сыграть ещё</button><button class="big" id="rt">Рейтинг</button></div>`;
+  document.getElementById("again").onclick = () => { tab = "play"; render(); };
+  document.getElementById("rt").onclick = () => { tab = "rating"; render(); };
+  window.scrollTo(0, 0);
+}
+// ---------------------------------------------------------------- рейтинг и мои игры
+async function showRating(month) {
+  let r;
+  try { r = await api("GET", "rating" + (month ? "?month=" + month : "")); }
+  catch (e) { pane().innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; return; }
+  pane().innerHTML = `<div class="card">
+      <div class="row" style="justify-content:space-between"><h2>Рейтинг месяца</h2>
+        <select id="mon" style="width:auto">${r.months.map(m => `<option value="${m}" ${m === r.month ? "selected" : ""}>${monthName(m)}</option>`).join("")}</select></div>
+      ${r.table.length ? `<table class="rt"><tr><th>#</th><th>Официант</th><th>Лучший</th><th>Средний</th><th>Игр</th></tr>
+        ${r.table.map((x, i) => `<tr class="${x.player_id === r.me ? "me" : ""}"><td>${i + 1}</td><td>${esc(x.name)}</td><td><b>${x.best}</b></td><td>${x.avg}</td><td>${x.games}</td></tr>`).join("")}</table>`
+        : `<p class="muted">В этом месяце ещё никто не играл. Будьте первым!</p>`}
+      <p class="muted">Место — по лучшему результату месяца. Каждый месяц рейтинг начинается заново, прошлые месяцы — в списке.</p></div>`;
+  document.getElementById("mon").onchange = ev => showRating(ev.target.value);
+}
+async function showHistory() {
+  let r;
+  try { r = await api("GET", "history"); }
+  catch (e) { pane().innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; return; }
+  pane().innerHTML = `<div class="card list"><h2>Мои игры</h2>
+      ${r.games.length ? r.games.map(g => `<button data-g="${g.id}"><span>${when(g.finished)}</span><span class="pts">${g.score} / 100</span></button>`).join("")
+        : `<p class="muted">Вы ещё не закончили ни одной игры.</p>`}
+      <button id="out" class="muted" style="justify-content:center">Отвязать этот телефон</button></div>`;
+  pane().querySelectorAll("[data-g]").forEach(b => b.onclick = () => once(b, async () => {
+    const g = await api("GET", "game?id=" + b.dataset.g);
+    pane().innerHTML = reviewHtml(g);
+    window.scrollTo(0, 0);
+  }));
+  document.getElementById("out").onclick = async () => {
+    if (!confirm("Отвязать телефон? Снова войти можно будет только по новой ссылке-приглашению.")) return;
+    await api("POST", "logout").catch(() => {});
+    showNoDevice("Телефон отвязан.");
+  };
+}
+// ---------------------------------------------------------------- голос
+// Запись в браузере: звук с микрофона -> 16 кГц, 16 бит. Нажали — пишем; запись сама останавливается,
+// когда официант замолчал (2,5 с тишины после речи), или по второму нажатию. Не больше 60 секунд.
+const REC = { on: false };
+function micNote(t) { const n = document.getElementById("micnote"); if (n) n.textContent = t; }
+async function micClick() {
+  if (REC.busy) return;
+  if (REC.on) return stopRec(true);
+  player.pause();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    toast("Нет доступа к микрофону. Разрешите его в настройках браузера или напишите ответ.", 7000);
+    return;
+  }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain();
+  mute.gain.value = 0;
+  Object.assign(REC, { on: true, stream, ctx, src, proc, mute, chunks: [], started: performance.now(), spoke: 0, quiet: 0 });
+  proc.onaudioprocess = ev => {
+    if (!REC.on) return;
+    const d = ev.inputBuffer.getChannelData(0);
+    REC.chunks.push(new Float32Array(d));
+    let s = 0; for (let i = 0; i < d.length; i++) s += d[i] * d[i];
+    const loud = Math.sqrt(s / d.length) > 0.02, now = performance.now();
+    if (loud) { REC.spoke = REC.spoke || now; REC.quiet = 0; } else if (REC.spoke && !REC.quiet) REC.quiet = now;
+    const t = (now - REC.started) / 1000;
+    micNote(REC.spoke ? "Слушаю… нажмите ещё раз, когда закончите" : "Говорите…");
+    if (REC.spoke && REC.quiet && now - REC.quiet > 2500) stopRec(true);
+    else if (!REC.spoke && t > 8) { stopRec(false); micNote("Ничего не услышал. Нажмите и ответьте."); }
+    else if (t > 58) stopRec(true);
+  };
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  document.getElementById("mic").classList.add("rec");
+  micNote("Говорите…");
+}
+function pcm16(chunks, rate) {
+  const len = chunks.reduce((s, c) => s + c.length, 0), all = new Float32Array(len);
+  let o = 0; chunks.forEach(c => { all.set(c, o); o += c.length; });
+  const step = rate / 16000, n = Math.floor(len / step), out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {                       // среднее по окну: простой фильтр перед уменьшением частоты
+    const a = Math.floor(i * step), b = Math.max(a + 1, Math.floor((i + 1) * step));
+    let s = 0; for (let j = a; j < b; j++) s += all[j];
+    const v = Math.max(-1, Math.min(1, s / (b - a)));
+    out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  return out;
+}
+async function stopRec(send) {
+  if (!REC.on) return;
+  REC.on = false;
+  const { stream, ctx, src, proc, mute, chunks } = REC;
+  try { src.disconnect(); proc.disconnect(); mute.disconnect(); } catch (e) {}
+  stream.getTracks().forEach(t => t.stop());
+  const rate = ctx.sampleRate;
+  ctx.close().catch(() => {});
+  const mic = document.getElementById("mic");
+  mic.classList.remove("rec");
+  if (!send) return;
+  REC.busy = true; mic.classList.add("busy"); micNote("Распознаю…");
+  try { saved(await api("POST", "game/answer?id=" + G.id + "&n=" + cur, undefined, pcm16(chunks, rate).buffer)); }
+  catch (e) { toast(e.message, 6000); micNote("Нажмите и ответьте ещё раз"); }
+  finally { REC.busy = false; const m = document.getElementById("mic"); if (m) m.classList.remove("busy"); }
+}
+const m = location.hash.match(/invite=([\w-]+)/);
+if (m) showInvite(m[1]); else start();
+</script>
+</body>
+</html>

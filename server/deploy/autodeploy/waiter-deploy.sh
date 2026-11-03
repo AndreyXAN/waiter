@@ -10,7 +10,7 @@
 #      Если файлы Кати (и прошивка) не менялись, Катя не перезапускается: разговоры за столами не обрываются.
 #   0. До всего этого — кабинет ресторанов (папка cabinet/, служба waiter-cabinet), если он установлен
 #      (cabinet/deploy/install.sh): своя проверка check_cabinet.py, своя копия, перезапуск только кабинета, откат.
-#      Так же — кабинет управляющего (manager/) и кабинет шефа (chef/), каждый своей службой.
+#      Так же — кабинет управляющего (manager/), кабинет шефа (chef/) и игра-тренажёр (quiz/), каждый своей службой.
 #   5. Пишет итог в /var/lib/waiter-deploy/public/deploy-status.txt (виден по https, без секретов).
 #
 # Ручной запуск:  sudo /usr/local/sbin/waiter-deploy        (обновить, если есть новое)
@@ -31,6 +31,7 @@ IIKO_CHANGED=0                # обновился cabinet/iiko.py, которы
 CAB_NOTE=""                   # итог обновления кабинета ресторанов (строка «cabinet:» в deploy-status.txt)
 MGR_NOTE=""                   # итог обновления кабинета управляющего (строка «manager:»)
 CHEF_NOTE=""                  # итог обновления кабинета шефа (строка «chef:»)
+QUIZ_NOTE=""                  # итог обновления игры-тренажёра (строка «quiz:»)
 
 [ -f "$CONF" ] || { echo "Нет $CONF. Сначала: sudo bash deploy/autodeploy/install.sh"; exit 1; }
 # shellcheck disable=SC1090
@@ -52,6 +53,7 @@ status() {   # status ИТОГ КОММИТ "пояснение" [файл с п
     [ -n "$CAB_NOTE" ] && echo "cabinet: $CAB_NOTE"
     [ -n "$MGR_NOTE" ] && echo "manager: $MGR_NOTE"
     [ -n "$CHEF_NOTE" ] && echo "chef: $CHEF_NOTE"
+    [ -n "$QUIZ_NOTE" ] && echo "quiz: $QUIZ_NOTE"
     if [ -n "${4:-}" ] && [ -f "$4" ]; then
       echo "----"
       # на всякий случай вырезаем всё похожее на пароли из адресов
@@ -231,6 +233,55 @@ deploy_chef() {
   logger -t waiter-deploy "chef $CHEF_NOTE"
 }
 deploy_chef
+
+# Отдельная служба waiter-quiz (quiz/deploy/install.sh): игра-тренажёр официантов. Своя проверка, копия, откат;
+# ни Катю, ни кабинеты не перезапускает. Проверке нужна папка сервера Кати из репозитория (меню, menu_logic.py).
+QUIZ_APP=$APP/quiz
+QUIZ_FILES="quiz.py game.py rating.py speech.py check_quiz.py quiz.html"
+quiz_changed() {
+  local f
+  for f in $QUIZ_FILES; do cmp -s "$REPO/quiz/$f" "$QUIZ_APP/$f" || return 0; done
+  return 1
+}
+quiz_healthy() {
+  local i
+  for i in $(seq 1 10); do
+    sleep 1
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:8800/quiz/health)" = "200" ] && return 0
+  done
+  return 1
+}
+deploy_quiz() {
+  [ -f /etc/systemd/system/waiter-quiz.service ] && [ -d "$REPO/quiz" ] || return 0
+  quiz_changed || return 0
+  local chk bk f
+  chk=$(mktemp -d)
+  cp -a "$REPO/quiz"/. "$chk"/
+  if ! ( cd "$chk" && "$APP/venv/bin/python" -m py_compile ./*.py &&
+         WAITER_SERVER_DIR="$REPO/server" timeout 120 "$APP/venv/bin/python" check_quiz.py ) >"$STATE/quiz-check.log" 2>&1; then
+    rm -rf "$chk"
+    QUIZ_NOTE="CHECK_FAILED $SHORT: новая версия игры-тренажёра не прошла проверку, работает прежняя"
+    logger -t waiter-deploy "quiz $QUIZ_NOTE"
+    return 0
+  fi
+  rm -rf "$chk"
+  bk="$BACKUPS/quiz-$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$bk"
+  for f in $QUIZ_FILES; do [ -f "$QUIZ_APP/$f" ] && cp -a "$QUIZ_APP/$f" "$bk/"; done
+  ls -1dt "$BACKUPS"/quiz-*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+  install -d -m 755 "$QUIZ_APP"
+  for f in $QUIZ_FILES; do install -m 644 "$REPO/quiz/$f" "$QUIZ_APP/$f"; done
+  systemctl restart waiter-quiz
+  if quiz_healthy; then
+    QUIZ_NOTE="OK $SHORT"
+  else
+    for f in $QUIZ_FILES; do [ -f "$bk/$f" ] && install -m 644 "$bk/$f" "$QUIZ_APP/$f"; done
+    systemctl restart waiter-quiz
+    QUIZ_NOTE="ROLLED_BACK $SHORT: новая версия игры-тренажёра не запустилась, вернул прежнюю"
+  fi
+  logger -t waiter-deploy "quiz $QUIZ_NOTE"
+}
+deploy_quiz
 
 # ---------------------------------------------------------------- изменилось ли что-то у Кати
 server_changed() {

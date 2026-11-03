@@ -18,3 +18,5 @@ cabinet_data/
 cabinet.db*
 chef_data/
 chef.db*
+quiz_data/
+quiz.db*
