@@ -14,7 +14,8 @@
 # Дальше игра обновляется сама вместе с автообновлением.
 # Ключи ИИ и речи (Яндекс, GigaChat) копируются из /etc/waiter/env в /etc/waiter/quiz-ai.env (root, 600):
 # службе игры не нужны остальные секреты Кати. Сменили ключ в /etc/waiter/env — запустите этот скрипт ещё раз.
-# Ключи iiko нужны только команде waiter-quiz (список сотрудников), служба игры в iiko не ходит.
+# Ключи iiko (только чтение списка сотрудников) копируются в /etc/waiter/quiz-iiko.env (root, 600).
+# Приглашать можно и из кабинета управляющего (вкладка «Игра»): общий секрет — /etc/waiter/quiz-internal.env.
 # Повторный запуск безопасен: база не трогается.
 set -euo pipefail
 
@@ -26,6 +27,8 @@ QUIZ=$APP/quiz
 DATA=/var/lib/waiter/quiz
 ENVF=/etc/waiter/quiz.env
 AIENV=/etc/waiter/quiz-ai.env
+IIKOENV=/etc/waiter/quiz-iiko.env
+TOKENV=/etc/waiter/quiz-internal.env
 UNIT=/etc/systemd/system/waiter-quiz.service
 CMD=/usr/local/sbin/waiter-quiz
 SVC=pomoshnik
@@ -66,6 +69,16 @@ chmod 644 "$ENVF"
   grep -E '^(YC_API_KEY|YC_FOLDER_ID|GIGACHAT_AUTH_KEY|GIGACHAT_SCOPE|VOICE|VOICE_ROLE|TTS_SPEED)=' /etc/waiter/env > "$AIENV.tmp" || true
   mv -f "$AIENV.tmp" "$AIENV" )
 chmod 600 "$AIENV"
+# ключи iiko (только чтение списка сотрудников): из общего env Кати и iiko.env кабинета
+( umask 077
+  grep -hE '^IIKO_(API_LOGIN|APP_ID|CLIENT_SECRET)=' /etc/waiter/env /etc/waiter/iiko.env 2>/dev/null > "$IIKOENV.tmp" || true
+  mv -f "$IIKOENV.tmp" "$IIKOENV" )
+chmod 600 "$IIKOENV"
+# общий секрет игры и кабинета управляющего (приглашения из кабинета); создаётся один раз
+if ! grep -q '^QUIZ_INTERNAL_TOKEN=' "$TOKENV" 2>/dev/null; then
+  ( umask 077; echo "QUIZ_INTERNAL_TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')" > "$TOKENV" )
+fi
+chmod 600 "$TOKENV"
 grep -q '^YC_API_KEY=' "$AIENV" || echo "Внимание: в /etc/waiter/env нет YC_API_KEY — без него нет голоса (только текст)."
 cat > "$UNIT" <<UNITF
 [Unit]
@@ -79,6 +92,8 @@ Group=$SVC
 WorkingDirectory=$QUIZ
 EnvironmentFile=$ENVF
 EnvironmentFile=-$AIENV
+EnvironmentFile=-$IIKOENV
+EnvironmentFile=-$TOKENV
 Environment=PYTHONUNBUFFERED=1
 ExecStart=$APP/venv/bin/python $QUIZ/quiz.py
 Restart=always
@@ -136,10 +151,11 @@ if [ -f /etc/systemd/system/waiter-manager.service ]; then
 [Service]
 Environment=QUIZ_DIR=$QUIZ
 Environment=QUIZ_DB=$DATA/quiz.db
+EnvironmentFile=-$TOKENV
 DROP
   systemctl daemon-reload
   systemctl restart waiter-manager
-  echo "Готово: кабинет управляющего читает базу игры (только чтение)."
+  echo "Готово: кабинет управляющего читает базу игры (только чтение) и выдаёт приглашения."
 else
   echo "Кабинет управляющего не установлен — пропускаю."
 fi
@@ -152,9 +168,7 @@ set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Запустите через sudo:  sudo waiter-quiz $*"; exit 1; }
 set -a
 . /etc/waiter/quiz.env
-# ключи iiko (только чтение списка сотрудников): из iiko.env кабинета, иначе из общего env Кати
-if [ -f /etc/waiter/iiko.env ]; then . /etc/waiter/iiko.env
-else eval "$(grep -E '^IIKO_(API_LOGIN|APP_ID|CLIENT_SECRET)=' /etc/waiter/env | sed -E "s/^([A-Z_]+)=(.*)$/\1='\2'/")"; fi
+. /etc/waiter/quiz-iiko.env
 set +a
 cd /opt/waiter/quiz
 exec sudo -E -u pomoshnik /opt/waiter/venv/bin/python quiz.py "$@"

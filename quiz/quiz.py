@@ -66,6 +66,8 @@ GRADER = None
 RECOGNIZE = speech.recognize
 SYNTHESIZE = speech.synthesize
 STAFF = None                  # сотрудники iiko; проверка подставляет свой список
+STAFF_CACHE = {"at": 0, "list": []}
+INTERNAL_TOKEN = os.environ.get("QUIZ_INTERNAL_TOKEN", "")   # кабинет управляющего: приглашения (только с этой машины)
 DISHES = {"at": 0, "path": "", "mtime": 0, "list": []}
 work = threading.Event()      # разбудить разбор ответов
 
@@ -289,17 +291,32 @@ def worker():
 
 # ---------------------------------------------------------------- iiko (только чтение)
 
-def staff():
-    """Работающие сотрудники ресторана из iiko: [{"id", "name", "role"}]."""
+class StaffError(Exception):
+    """Список сотрудников из iiko не получить; текст можно показать управляющему."""
+
+
+def staff(refresh=False):
+    """Работающие сотрудники ресторана из iiko: [{"id", "name", "role"}]. Запоминается на 10 минут."""
     if STAFF is not None:
         return STAFF
+    if refresh or time.time() - STAFF_CACHE["at"] > 600:
+        try:
+            STAFF_CACHE.update(list=iiko_staff(), at=time.time())
+        except StaffError:
+            raise
+        except Exception as e:          # iiko не ответила
+            raise StaffError("iiko не ответила: %s" % e)
+    return STAFF_CACHE["list"]
+
+
+def iiko_staff():
     folder = os.environ.get("CABINET_DIR") or os.path.join(HERE, "..", "cabinet")
     if folder not in sys.path:
         sys.path.insert(0, folder)
     import iiko
     client = iiko.from_env()
     if not client:
-        sys.exit("Нет ключей iiko (IIKO_API_LOGIN в /etc/waiter/iiko.env).")
+        raise StaffError("Нет ключей iiko (IIKO_API_LOGIN в /etc/waiter/iiko.env).")
     org = ""
     cab = os.environ.get("CABINET_DB") or "/var/lib/waiter/cabinet/cabinet.db"
     if os.path.exists(cab):
@@ -314,7 +331,7 @@ def staff():
     if not org:
         orgs = client.organizations()
         if len(orgs) != 1:
-            sys.exit("Ключ iiko видит %d ресторанов, а ресторан в кабинете не связан с iiko." % len(orgs))
+            raise StaffError("Ключ iiko видит %d ресторанов, а ресторан в кабинете не связан с iiko." % len(orgs))
         org = orgs[0]["id"]
     return client.employees(org)
 
@@ -433,6 +450,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(HTTPStatus.OK, ICON, "image/svg+xml", [("Cache-Control", "max-age=86400")])
             if method == "GET" and path == PREFIX + "/health":
                 return self.send(HTTPStatus.OK, {"ok": True})
+            if path.startswith(PREFIX + "/internal/"):
+                return self.internal(method, path[len(PREFIX + "/internal/"):].strip("/"))
             need(path.startswith(PREFIX + "/api/"), "Нет такой страницы.", HTTPStatus.NOT_FOUND)
             if method != "GET":
                 # защита от подделки запросов с чужих сайтов: такой заголовок чужая страница поставить не может
@@ -446,6 +465,41 @@ class Handler(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             return self.send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Ошибка на сервере. Попробуйте ещё раз."})
+
+    def internal(self, method, what):
+        """Для кабинета управляющего: сотрудники iiko и приглашения. Только прямо с этой машины (не через Caddy)
+        и только с общим секретом из /etc/waiter/quiz-internal.env."""
+        need(INTERNAL_TOKEN and not self.headers.get("X-Forwarded-For") and self.client_address[0] == "127.0.0.1"
+             and hmac.compare_digest(self.headers.get("X-Quiz-Internal", ""), INTERNAL_TOKEN),
+             "Нет такой страницы.", HTTPStatus.NOT_FOUND)
+        if what == "staff" and method == "GET":
+            try:
+                people = staff(refresh=(parse_qs(urlparse(self.path).query).get("refresh") or [""])[0] == "1")
+            except StaffError as e:
+                raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+            players = {p["iiko_id"]: p for p in db.all("SELECT * FROM players WHERE active = 1")}
+            out = []
+            for p in people:
+                pl = players.get(p["id"])
+                out.append({"id": p["id"], "name": p["name"], "role": p.get("role") or "",
+                            "state": "" if not pl else "playing" if pl["pin_hash"] else "invited"})
+            return self.send(HTTPStatus.OK, {"staff": out})
+        if what == "invite" and method == "POST":
+            iid = str(self.json_body().get("id") or "")
+            try:
+                p = next((x for x in staff() if x["id"] == iid), None)
+            except StaffError as e:
+                raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+            need(p, "Такого сотрудника в iiko нет.", HTTPStatus.NOT_FOUND)
+            log("Приглашение из кабинета управляющего:", p["name"])
+            return self.send(HTTPStatus.OK, {"name": p["name"], "link": invite_link(p)})
+        if what == "remove" and method == "POST":
+            pl = db.one("SELECT * FROM players WHERE iiko_id = ? AND active = 1", str(self.json_body().get("id") or ""))
+            need(pl, "Этот сотрудник не играет.", HTTPStatus.NOT_FOUND)
+            db.remove(pl["id"])
+            log("Игрок убран из кабинета управляющего:", pl["name"])
+            return self.send(HTTPStatus.OK, {"ok": True})
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def arg(self, name):
         return (self.query.get(name) or [""])[0]
@@ -594,11 +648,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(HTTPStatus.OK, {"id": g["id"]})
 
 
-ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="20" fill="#7a3e9d"/>
-<path d="M48 18l8 17 19 3-14 13 4 19-17-9-17 9 4-19-14-13 19-3z" fill="#fff"/></svg>"""
+ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+<stop offset="0" stop-color="#7c3aed"/><stop offset=".6" stop-color="#db2777"/><stop offset="1" stop-color="#f97316"/></linearGradient></defs>
+<rect width="96" height="96" rx="22" fill="url(#g)"/><path d="M48 16l9 19 21 3-15 14 4 21-19-10-19 10 4-21-15-14 21-3z" fill="#fde68a"/></svg>"""
 MANIFEST = json.dumps({"name": "Тренажёр официанта", "short_name": "Тренажёр", "start_url": PREFIX + "/",
-                       "scope": PREFIX + "/", "display": "standalone", "background_color": "#f6f5f1",
-                       "theme_color": "#7a3e9d",
+                       "scope": PREFIX + "/", "display": "standalone", "background_color": "#7c3aed",
+                       "theme_color": "#6d28d9",
                        "icons": [{"src": PREFIX + "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]},
                       ensure_ascii=False)
 
@@ -611,6 +666,12 @@ def make_server(host=HOST, port=PORT, data=None, start_worker=True):
     if start_worker:
         threading.Thread(target=worker, daemon=True).start()
     return ThreadingHTTPServer((host, port), Handler)
+
+
+def invite_link(person):
+    """Новая ссылка-приглашение сотруднику iiko (прежняя перестаёт действовать)."""
+    token = db.invite(db.player_for(person["id"], person["name"]))
+    return "%s%s/#invite=%s" % (PUBLIC_URL or "http://%s:%d" % (HOST, PORT), PREFIX, token)
 
 
 def find_people(people, args):
@@ -645,7 +706,10 @@ def main(argv):
             db.remove(hit[0]["id"])
             print("Игрок убран:", hit[0]["name"], "(результаты остаются в рейтинге прошлых месяцев).")
             return
-        people = staff()
+        try:
+            people = staff()
+        except StaffError as e:
+            sys.exit(str(e))
         if argv[0] == "staff":
             playing = {p["iiko_id"] for p in db.all("SELECT iiko_id FROM players WHERE active = 1")}
             for i, p in enumerate(people, 1):
@@ -654,12 +718,10 @@ def main(argv):
             return
         if len(argv) < 2:
             sys.exit("Укажите номер или имя:  python3 quiz.py invite 12   (номера — python3 quiz.py staff)")
-        base = PUBLIC_URL or "http://%s:%d" % (HOST, PORT)
         print("Ссылки-приглашения в игру (каждая одноразовая, действует %d дней). Отправьте каждому на телефон:"
               % INVITE_DAYS)
         for p in find_people(people, argv[1:]):
-            token = db.invite(db.player_for(p["id"], p["name"]))
-            print("%s: %s%s/#invite=%s" % (p["name"], base, PREFIX, token))
+            print("%s: %s" % (p["name"], invite_link(p)))
         return
     if argv:
         sys.exit(__doc__)

@@ -376,8 +376,14 @@ async function renderQuiz(month) {
       <p class="muted" style="margin:0">Игра: 10 вопросов голосом по карточкам меню, до 10 баллов за ответ (точность фактов, полнота, умение предложить, вежливость). Место — по лучшему результату месяца. Рейтинг видят и сами официанты.</p></div>
     <div class="card"><h2>Игры месяца</h2>${table([["Когда"], ["Официант", "l"], ["Баллы"], [""]], r.games.map(g =>
         `<tr><td>${when(g.finished)}</td><td class="wide">${esc(g.name)}</td><td><b>${g.score}</b></td><td><button data-qg="${g.id}" style="padding:4px 10px;font-size:14px">Разбор</button></td></tr>`), "Игр нет.")}
-      <div id="qgame"></div></div></div>`;
+      <div id="qgame"></div></div>
+    <div class="card"><div class="row" style="justify-content:space-between;align-items:center"><h2>Пригласить в игру</h2>
+        <label style="display:flex;gap:6px;align-items:center;font-size:14px"><input type="checkbox" id="qall" style="width:auto"> все сотрудники</label></div>
+      <p class="muted" style="margin:0">Ссылку отправьте официанту на телефон (WhatsApp, Telegram, СМС). По ней он задаёт ПИН и играет. Ссылка одноразовая, действует 7 дней; забыл ПИН — пригласите заново.</p>
+      <input id="qfind" placeholder="Найти по имени" autocomplete="off">
+      <div id="qlink"></div><div id="qstaff"><p class="muted">Читаю сотрудников из iiko…</p></div></div></div>`;
   document.getElementById("qmon").onchange = ev => renderQuiz(ev.target.value);
+  loadStaff();
   pane.querySelectorAll("[data-qg]").forEach(b => b.onclick = async () => {
     const box = document.getElementById("qgame");
     try {
@@ -391,6 +397,57 @@ async function renderQuiz(month) {
       box.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) { toast(e.message, 6000); }
   });
+}
+
+let quizStaff = null;
+const QSTATE = { playing: `<span class="good">играет</span>`, invited: `<span class="muted">приглашён</span>`, "": "" };
+async function loadStaff() {
+  const box = document.getElementById("qstaff");
+  try { quizStaff = (await api("GET", "quiz/staff")).staff; }
+  catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; return; }
+  document.getElementById("qall").onchange = drawStaff;
+  document.getElementById("qfind").oninput = drawStaff;
+  drawStaff();
+}
+function drawStaff() {
+  const box = document.getElementById("qstaff");
+  if (!box || !quizStaff) return;
+  const all = document.getElementById("qall").checked, q = document.getElementById("qfind").value.trim().toLowerCase().replace(/ё/g, "е");
+  const rows = quizStaff.filter(p => (all || /официант|бармен|хостес|администратор зала/i.test(p.role) || p.state)
+    && (!q || p.name.toLowerCase().replace(/ё/g, "е").includes(q)));
+  box.innerHTML = table([["Сотрудник", "l"], ["Должность", "l"], [""], [""]], rows.map(p =>
+    `<tr><td class="wide">${esc(p.name)}</td><td class="l">${esc(p.role)}</td><td class="l">${QSTATE[p.state] || ""}</td>
+      <td><button data-inv="${esc(p.id)}" style="padding:4px 10px;font-size:14px">${p.state ? "Новая ссылка" : "Пригласить"}</button>
+      ${p.state ? `<button data-rm="${esc(p.id)}" style="padding:4px 10px;font-size:14px">Убрать</button>` : ""}</td></tr>`),
+    all ? "Никого не нашлось." : "Официантов не нашлось — отметьте «все сотрудники».");
+  box.querySelectorAll("[data-inv]").forEach(b => b.onclick = () => invite(b));
+  box.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => {
+    const p = quizStaff.find(x => x.id === b.dataset.rm);
+    if (!confirm(`Убрать ${p.name} из игры? Результаты останутся в рейтинге.`)) return;
+    try { await api("POST", "quiz/remove", { id: p.id }); p.state = ""; drawStaff(); toast("Убран из игры: " + p.name); }
+    catch (e) { toast(e.message, 6000); }
+  });
+}
+async function invite(b) {
+  if (b.disabled) return;
+  b.disabled = true;
+  try {
+    const r = await api("POST", "quiz/invite", { id: b.dataset.inv });
+    const p = quizStaff.find(x => x.id === b.dataset.inv);
+    if (p && !p.state) p.state = "invited";
+    const text = `${r.name.split(" ").slice(-1)[0] || r.name}, это ваш личный вход в игру-тренажёр по меню «Династии»: ${r.link}`;
+    const box = document.getElementById("qlink");
+    box.innerHTML = `<div class="card" style="background:var(--flag)"><b>Ссылка для ${esc(r.name)}</b>
+        <input id="qurl" readonly value="${esc(r.link)}">
+        <div class="row">${navigator.share ? `<button class="primary" id="qshare">Отправить</button>` : ""}<button id="qcopy">Скопировать</button></div></div>`;
+    document.getElementById("qcopy").onclick = async () => {
+      try { await navigator.clipboard.writeText(text); toast("Скопировано — вставьте в сообщение официанту"); }
+      catch (e) { const i = document.getElementById("qurl"); i.select(); toast("Выделено — скопируйте вручную"); }
+    };
+    if (navigator.share) document.getElementById("qshare").onclick = () => navigator.share({ title: "Тренажёр официанта", text }).catch(() => {});
+    box.scrollIntoView({ behavior: "smooth", block: "center" });
+    drawStaff();
+  } catch (e) { toast(e.message, 6000); } finally { b.disabled = false; }
 }
 
 const m = location.hash.match(/invite=([\w-]+)/);

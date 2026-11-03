@@ -376,6 +376,9 @@ def run(port, tmp):
         con.close()
     check(months[-1] == "2026-01" and table and detail["answers"][0]["question"], "рейтинг и разбор открываются только на чтение")
 
+    print("Приглашения из кабинета управляющего")
+    check_internal(port)
+
     print("Страница и доступ")
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     c.request("GET", "/quiz/")
@@ -398,6 +401,43 @@ def run(port, tmp):
     check(st == 401, "телефон можно отвязать")
     os.environ.pop("YC_API_KEY", None)
     quiz.GRADER = quiz.STAFF = None
+
+
+def internal(port, method, what, body=None, token="секрет-проверки", fwd=False):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"X-Quiz-Internal": token, "Content-Type": "application/json"}
+    if fwd:
+        h["X-Forwarded-For"] = "203.0.113.5"
+    c.request(method, "/quiz/internal/" + what, body=json.dumps(body).encode() if body is not None else None, headers=h)
+    r = c.getresponse()
+    data = json.loads(r.read() or b"{}")
+    c.close()
+    return r.status, data
+
+
+def check_internal(port):
+    quiz.INTERNAL_TOKEN = ""
+    st, _ = internal(port, "GET", "staff", token="")
+    check(st == 404, "без общего секрета приглашений нет")
+    quiz.INTERNAL_TOKEN = "секрет-проверки".encode("utf-8").hex()
+    st, _ = internal(port, "GET", "staff", token="чужой".encode().hex())
+    check(st == 404, "чужой секрет не подходит")
+    st, _ = internal(port, "GET", "staff", token=quiz.INTERNAL_TOKEN, fwd=True)
+    check(st == 404, "приглашения не открываются снаружи (через Caddy)")
+    st, r = internal(port, "GET", "staff", token=quiz.INTERNAL_TOKEN)
+    state = {p["name"]: p["state"] for p in r.get("staff", [])}
+    check(st == 200 and state == {"Анна Смирнова": "playing", "Олег Петров": "playing", "Ольга Петрова": ""},
+          "кабинет видит сотрудников iiko и кто уже играет")
+    st, r = internal(port, "POST", "invite", {"id": "e-olga"}, token=quiz.INTERNAL_TOKEN)
+    check(st == 200 and r["name"] == "Ольга Петрова" and "/quiz/#invite=" in r["link"], "приглашение из кабинета — ссылка")
+    st, r = internal(port, "GET", "staff", token=quiz.INTERNAL_TOKEN)
+    check({p["name"]: p["state"] for p in r["staff"]}["Ольга Петрова"] == "invited", "приглашённый отмечен")
+    st, _ = internal(port, "POST", "invite", {"id": "нет"}, token=quiz.INTERNAL_TOKEN)
+    check(st == 404, "приглашение только сотруднику из iiko")
+    st, _ = internal(port, "POST", "remove", {"id": "e-olga"}, token=quiz.INTERNAL_TOKEN)
+    st, r = internal(port, "GET", "staff", token=quiz.INTERNAL_TOKEN)
+    check(st == 200 and {p["name"]: p["state"] for p in r["staff"]}["Ольга Петрова"] == "", "игрока можно убрать из кабинета")
+    quiz.INTERNAL_TOKEN = ""
 
 
 if __name__ == "__main__":
