@@ -11,6 +11,7 @@ import http.client
 import io
 import json
 import os
+import secrets
 import shutil
 import sys
 import tempfile
@@ -272,11 +273,120 @@ def run(port):
     st, r = boss.call("GET", "report?from=2026-08-01&to=2026-08-01")
     check(st == 502 and "не пустила" in r.get("error", ""), "неверный пароль iiko показывается понятным текстом")
 
+    print("Игра-тренажёр (база игры, только чтение)")
+    check_quiz(boss)
+
     print("Доступ")
     check(db.remove("boss@example.com"), "доступ убирается")
     st, _ = boss.call("GET", "me")
     check(st == 401, "убранный пользователь выходит на всех устройствах")
     manager.IIKO = None
+
+
+def check_quiz(boss):
+    """Вкладка «Игра»: таблица месяца, прошлые месяцы и разбор игры из базы игры (quiz/)."""
+    manager.QUIZ_DB = os.path.join(tempfile.gettempdir(), "нет-игры", "quiz.db")
+    st, r = boss.call("GET", "quiz")
+    check(st == 404 and "не установлена" in r.get("error", ""), "игра не установлена — понятное сообщение")
+    folder = next((f for f in (os.environ.get("QUIZ_DIR"), os.path.join(HERE, "..", "quiz"),
+                                    "/var/lib/waiter-deploy/repo/quiz", "/opt/waiter/quiz")
+                   if f and os.path.exists(os.path.join(f, "rating.py"))), None)
+    if not folder:
+        print("  (папки игры рядом нет — остальное про игру проверяет quiz/check_quiz.py)")
+        return
+    manager.QUIZ_DIR = folder
+    sys.path.insert(0, folder)
+    import quiz
+    tmp = tempfile.mkdtemp(prefix="mgr-quiz-")
+    try:
+        q = quiz.Db(os.path.join(tmp, "quiz.db"))
+        anna, oleg = q.player_for("e-anna", "Анна"), q.player_for("e-oleg", "Олег")
+        now = datetime.datetime.now()
+        month = now.strftime("%Y-%m")
+        for pid, score, mon, status in ((anna, 70, month, "done"), (anna, 90, month, "done"), (oleg, 80, month, "done"),
+                                        (oleg, 100, "2026-01", "done"), (oleg, 0, "", "active")):
+            gid = q.run("INSERT INTO games (player_id, status, month, started, finished, score) VALUES (?, ?, ?, ?, ?, ?)",
+                        pid, status, mon, 1, 2, score).lastrowid
+            q.run("INSERT INTO answers (game_id, n, kind, dish, question, card, keys, example, heard, graded, score, review) "
+                  "VALUES (?, 1, 'price', 'Борщ', 'Сколько стоит «Борщ»?', '', '[]', '', 'Четыреста', 1, ?, ?)",
+                  gid, score // 10, json.dumps({"missed": "Цена 450 рублей.", "example": "Борщ стоит 450 рублей."}))
+        q.conn.close()
+        manager.QUIZ_DB = os.path.join(tmp, "quiz.db")
+        st, r = boss.call("GET", "quiz")
+        check(st == 200 and [(x["name"], x["best"], x["avg"], x["games"]) for x in r["table"]] == [("Анна", 90, 80, 2), ("Олег", 80, 80, 1)],
+              "таблица месяца: лучший, средний, число игр")
+        check(r["months"][0] == month and "2026-01" in r["months"] and len(r["games"]) == 3, "прошлые месяцы и игры месяца")
+        st, r = boss.call("GET", "quiz?month=2026-01")
+        check(st == 200 and [x["name"] for x in r["table"]] == ["Олег"], "прошлый месяц открывается")
+        gid = r["games"][0]["id"]
+        st, r = boss.call("GET", "quiz?game=%d" % gid)
+        check(st == 200 and r["answers"][0]["review"]["example"].startswith("Борщ"), "разбор игры открывается")
+        st, r = boss.call("GET", "quiz?game=5")
+        check(st == 404, "незаконченная игра не показывается")
+        st, _ = boss.call("GET", "quiz?month=2026-1x")
+        check(st == 400, "неверный месяц отклоняется")
+        st, _ = Client(boss.port).call("GET", "quiz")
+        check(st == 401, "результаты игры — только после входа")
+
+        if not hasattr(quiz, "INTERNAL_TOKEN"):
+            print("  (игра в %s старее приглашений из кабинета — их проверяет quiz/check_quiz.py)" % folder)
+            return
+        manager.QUIZ_TOKEN = ""
+        st, r = boss.call("GET", "quiz/staff")
+        check(st == 503 and "установку игры" in r.get("error", ""), "приглашения без секрета — понятное сообщение")
+        quiz.STAFF = [{"id": "e-anna", "name": "Смирнова Анна", "role": "Официант"}]
+        quiz.INTERNAL_TOKEN = manager.QUIZ_TOKEN = secrets.token_hex(16)
+        srv = quiz.make_server("127.0.0.1", 0, data=os.path.join(tmp, "game"), start_worker=False)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        manager.QUIZ_URL = "http://127.0.0.1:%d" % srv.server_address[1]
+        try:
+            st, r = boss.call("GET", "quiz/staff")
+            check(st == 200 and r["staff"] == [{"id": "e-anna", "name": "Смирнова Анна", "role": "Официант", "state": ""}],
+                  "сотрудники iiko для приглашения")
+            st, _ = boss.call("POST", "quiz/invite", {"id": "e-anna"}, csrf=False)
+            check(st == 403, "приглашение без заголовка X-Manager отклоняется")
+            st, r = boss.call("POST", "quiz/invite", {"id": "e-anna"})
+            check(st == 200 and "/quiz/#invite=" in r["link"], "управляющий получает ссылку-приглашение")
+            st, r = boss.call("POST", "quiz/invite", {"id": "нет"})
+            check(st == 404, "приглашение только сотруднику из iiko")
+            st, r = boss.call("POST", "quiz/remove", {"id": "e-anna"})
+            check(st == 200, "игрока можно убрать")
+            if hasattr(quiz, "GOLD_MIN"):
+                check_gold(boss, quiz)
+            else:
+                print("  (игра в %s старее образцов для Кати — их проверяет quiz/check_quiz.py)" % folder)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            quiz.db.conn.close()
+            quiz.STAFF = None
+            quiz.INTERNAL_TOKEN = manager.QUIZ_TOKEN = ""
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_gold(boss, quiz):
+    """Образцы для Кати: управляющий подтверждает хороший ответ официанта (через службу игры)."""
+    pid = quiz.db.player_for("e-anna", "Смирнова Анна")
+    gid = quiz.db.run("INSERT INTO games (player_id, status, month, started, finished, score) VALUES (?, 'done', ?, 1, 2, 90)",
+                      pid, datetime.datetime.now().strftime("%Y-%m")).lastrowid
+    quiz.db.run("INSERT INTO answers (game_id, n, kind, dish, question, card, keys, example, heard, graded, score, review) "
+                "VALUES (?, 1, 'price', 'Борщ', 'Сколько стоит «Борщ»?', 'Борщ, цена 450 рублей', '[]', '', "
+                "'ну борщ стоит 450 рублей, советую со сметаной', 1, 9, '{}')", gid)
+    st, r = boss.call("GET", "quiz/gold")
+    check(st == 200 and [(c["dish"], c["score"]) for c in r["candidates"]] == [("Борщ", 9)] and r["gold"] == [],
+          "образцы для Кати: хороший ответ ждёт решения управляющего")
+    st, _ = boss.call("POST", "quiz/gold/add", {"game_id": gid, "n": 1, "text": "Борщ стоит 450 рублей."}, csrf=False)
+    check(st == 403, "«В эталон» без заголовка X-Manager отклоняется")
+    st, r = boss.call("POST", "quiz/gold/add", {"game_id": gid, "n": 1, "text": "Борщ стоит 500 рублей."})
+    check(st == 400 and "карточк" in r.get("error", ""), "образец с неверной ценой не принимается")
+    st, _ = boss.call("POST", "quiz/gold/add", {"game_id": gid, "n": 1, "text": "Борщ стоит 450 рублей, советую со сметаной."})
+    st2, r = boss.call("GET", "quiz/gold")
+    check(st == st2 == 200 and r["candidates"] == [] and [g["text"] for g in r["gold"]] ==
+          ["Борщ стоит 450 рублей, советую со сметаной."], "«В эталон» с поправленным текстом")
+    st, _ = boss.call("POST", "quiz/gold/remove", {"id": r["gold"][0]["id"]})
+    st2, r = boss.call("GET", "quiz/gold")
+    check(st == 200 and r["gold"] == [], "образец можно убрать")
 
 
 if __name__ == "__main__":

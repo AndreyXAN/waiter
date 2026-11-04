@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="robots" content="noindex">
+<title>Кабинет шефа</title>
+<link rel="manifest" href="/chef/manifest.json">
+<link rel="icon" href="/chef/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/chef/icon.svg">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#151514" media="(prefers-color-scheme: dark)">
+<style>
+  :root {
+    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
+    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e; --good: #1f6f5c; --flag: #fff4e0; --rec: #c62828;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
+      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d; --good: #3fae94; --flag: #2e2819; --rec: #ef5350;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { padding: max(12px, env(safe-area-inset-top)) 16px 12px; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+           border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  header b { font-size: 17px; }
+  header .who { color: var(--muted); font-size: 14px; display: flex; gap: 10px; align-items: center; }
+  main { padding: 16px; max-width: 760px; margin: 0 auto; display: grid; gap: 16px; }
+  h1 { font-size: 22px; margin: 0; }
+  h2 { font-size: 15px; margin: 0; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .03em; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: grid; gap: 10px; min-width: 0; }
+  button { font: inherit; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--text); padding: 9px 14px; cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-text); border: 0; font-weight: 600; }
+  button:disabled { opacity: .5; cursor: default; }
+  label { display: grid; gap: 4px; font-size: 14px; color: var(--muted); }
+  input, select { font: inherit; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--text); width: 100%; }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .row > input { flex: 1 1 200px; }
+  .muted { color: var(--muted); font-size: 14px; }
+  .bad { color: var(--bad); } .good { color: var(--good); } .warn { color: var(--warn); }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip { border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; font-size: 15px; cursor: pointer; user-select: none; background: var(--card); }
+  .chip.on { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  /* большая кнопка микрофона: нажать, сказать, кабинет сам поймёт, что вопрос закончился */
+  .mic { width: 112px; height: 112px; border-radius: 50%; border: 0; background: var(--accent); color: var(--accent-text);
+         display: grid; place-items: center; margin: 4px auto 0; box-shadow: 0 6px 18px rgba(0,0,0,.15); }
+  .mic svg { width: 46px; height: 46px; }
+  .mic.rec { background: var(--rec); animation: pulse 1.2s infinite; }
+  .mic.busy { opacity: .6; }
+  @keyframes pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(198,40,40,.45); } 50% { box-shadow: 0 0 0 16px rgba(198,40,40,0); } }
+  .center { text-align: center; }
+  .heard { font-size: 18px; }
+  table.st { width: 100%; border-collapse: collapse; font-size: 15px; }
+  table.st td { padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  table.st td.n { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  table.st td.w { width: 100%; }
+  table.st tr.minus td, table.st tr.zero td { background: var(--flag); }
+  .tag { font-size: 13px; white-space: nowrap; }
+  details > summary { cursor: pointer; padding: 6px 0; font-weight: 600; }
+  details > summary .muted { font-weight: 400; }
+  .showpw { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--muted); cursor: pointer; user-select: none; }
+  .showpw input { width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--accent); }
+  .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
+  .note { border-left: 3px solid var(--warn); padding-left: 10px; }
+  #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
+           border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
+</style>
+</head>
+<body>
+<header><b>Кабинет шефа</b><span class="who" id="who"></span></header>
+<main id="app"><p class="muted">Загрузка…</p></main>
+<div id="toast"></div>
+<script>
+"use strict";
+const API = "/chef/api/";
+const app = document.getElementById("app");
+let me = null, stockData = null, editKinds = false, filterText = "";
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function toast(msg, ms) {
+  const t = document.getElementById("toast");
+  t.textContent = msg; t.style.display = "block";
+  clearTimeout(toast.t); toast.t = setTimeout(() => t.style.display = "none", ms || 4000);
+}
+async function api(method, path, body, raw) {
+  const opt = { method, headers: {}, credentials: "same-origin" };
+  if (method !== "GET") opt.headers["X-Chef"] = "1";
+  if (raw) { opt.body = raw; opt.headers["Content-Type"] = "application/octet-stream"; }
+  else if (body !== undefined) { opt.body = JSON.stringify(body); opt.headers["Content-Type"] = "application/json"; }
+  const r = await fetch(API + path, opt);
+  let d = {};
+  try { d = await r.json(); } catch (e) {}
+  if (!r.ok) {
+    if (r.status === 401 && path !== "login") { me = null; showLogin(); }
+    throw new Error(d.error || ("Ошибка " + r.status));
+  }
+  return d;
+}
+function fdata(f) { return Object.fromEntries(new FormData(f).entries()); }
+// ---------------------------------------------------------------- вход (как в кабинете управляющего)
+async function once(form, fn) {
+  const b = form.querySelector("button");
+  if (b.disabled) return;
+  b.disabled = true;
+  try { await fn(); } catch (e) { toast(e.message, 6000); } finally { b.disabled = false; }
+}
+function addShowToggles() {
+  document.querySelectorAll('input[type="password"]:not([data-eye])').forEach(inp => {
+    inp.dataset.eye = "1";
+    const s = document.createElement("span"), cb = document.createElement("input");
+    s.className = "showpw"; cb.type = "checkbox";
+    s.append(cb, document.createTextNode(" Показать пароль"));
+    cb.onchange = () => { inp.type = cb.checked ? "text" : "password"; };
+    s.addEventListener("click", e => { if (e.target !== cb) { e.preventDefault(); cb.checked = !cb.checked; cb.onchange(); } });
+    inp.after(s);
+  });
+}
+new MutationObserver(addShowToggles).observe(document.body, { childList: true, subtree: true });
+function showLogin() {
+  document.getElementById("who").innerHTML = "";
+  app.innerHTML = `<div class="card narrow"><h1>Вход</h1>
+    <form id="lf" style="display:grid;gap:10px">
+      <label>Почта<input name="email" type="email" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+      <label>Пароль<input name="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+      <button class="primary">Войти</button></form>
+    <p class="muted">Доступ выдаёт администратор сервиса по приглашению.</p></div>`;
+  document.getElementById("lf").onsubmit = ev => { ev.preventDefault(); once(ev.target, () => api("POST", "login", fdata(ev.target)).then(start)); };
+}
+async function showInvite(token) {
+  let inv;
+  try { inv = await api("GET", "invite?token=" + encodeURIComponent(token)); }
+  catch (e) { history.replaceState(null, "", location.pathname); app.innerHTML = `<div class="card narrow"><p class="bad">${esc(e.message)}</p><a href="./">Вход</a></div>`; return; }
+  app.innerHTML = `<div class="card narrow"><h1>Приглашение</h1><p>Доступ в кабинет шефа для <b>${esc(inv.email)}</b>.</p>
+    <form id="af" style="display:grid;gap:10px">
+      <label>Ваше имя<input name="name" required maxlength="100" value="${esc(inv.name)}"></label>
+      <label>Придумайте пароль (не меньше 10 символов)<input name="password" type="password" autocomplete="new-password" minlength="10" autocapitalize="none" autocorrect="off" spellcheck="false" required></label>
+      <button class="primary">Войти в кабинет</button></form></div>`;
+  document.getElementById("af").onsubmit = ev => {
+    ev.preventDefault();
+    once(ev.target, () => api("POST", "invite/accept", { token, ...fdata(ev.target) }).then(() => { history.replaceState(null, "", location.pathname); start(); }));
+  };
+}
+async function start() {
+  try { me = await api("GET", "me"); } catch (e) { return showLogin(); }
+  document.getElementById("who").innerHTML = `${esc(me.name || me.email)} <button id="out" style="padding:6px 10px;font-size:14px">Выйти</button>`;
+  document.getElementById("out").onclick = async () => { await api("POST", "logout").catch(() => {}); showLogin(); };
+  if (!me.iiko) { app.innerHTML = `<div class="card"><p class="bad">Связь с iiko на сервере не настроена.</p></div>`; return; }
+  render();
+}
+// ---------------------------------------------------------------- экран
+const MIC = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>`;
+const EXAMPLES = ["Что по рыбе?", "Какие остатки мяса?", "Что заканчивается?", "Что в минусе?", "Сколько сливок?"];
+function render() {
+  app.innerHTML = `<div class="card center">
+      ${me.voice ? `<button class="mic" id="mic" aria-label="Спросить голосом">${MIC}</button>
+        <div class="muted" id="micnote">Нажмите и спросите: «что по рыбе?», «сколько осталось сёмги?»</div>` : `<p class="muted">Голос на сервере не настроен — спросите текстом.</p>`}
+      <form id="qf" class="row"><input name="q" placeholder="или напишите вопрос" autocomplete="off" maxlength="300"><button class="primary">Спросить</button></form>
+      <div class="chips" style="justify-content:center">${EXAMPLES.map(e => `<span class="chip" data-q="${esc(e)}">${esc(e)}</span>`).join("")}</div></div>
+    <div id="answer"></div>
+    <div class="card"><div class="row" style="justify-content:space-between"><h2>Склад кухни</h2>
+        <span class="row"><button id="edit">Поправить виды</button><button class="primary" id="refresh">Обновить</button></span></div>
+      <span class="muted" id="upd"></span>
+      <input id="find" placeholder="Найти товар" autocomplete="off">
+      <div id="stock"><p class="muted">Читаю остатки iiko…</p></div></div>`;
+  document.getElementById("qf").onsubmit = ev => { ev.preventDefault(); const q = ev.target.q.value.trim(); if (q) ask(q); };
+  app.querySelectorAll("[data-q]").forEach(c => c.onclick = () => ask(c.dataset.q));
+  if (me.voice) document.getElementById("mic").onclick = micClick;
+  document.getElementById("refresh").onclick = () => loadStock(true);
+  document.getElementById("edit").onclick = () => { editKinds = !editKinds; document.getElementById("edit").classList.toggle("primary", editKinds); drawStock(); };
+  document.getElementById("find").oninput = ev => { filterText = ev.target.value.trim().toLowerCase(); drawStock(); };
+  loadStock(false);
+}
+async function loadStock(refresh) {
+  try {
+    stockData = await api("GET", "stock" + (refresh ? "?refresh=1" : ""));
+    if (refresh) toast("Остатки обновлены из iiko");
+  } catch (e) {
+    document.getElementById("stock").innerHTML = `<p class="bad">${esc(e.message)}</p>`;
+    return;
+  }
+  drawStock();
+}
+// ---------------------------------------------------------------- числа
+const amt = n => (Math.round((n || 0) * 1000) / 1000).toLocaleString("ru-RU");
+function daysText(i) {
+  if (i.state === "minus") return `<span class="tag bad">минус в учёте</span>`;
+  if (i.state === "zero") return `<span class="tag bad">нет</span>`;
+  if (i.days == null) return `<span class="tag muted">не расходуется</span>`;
+  const d = i.days < 1 ? "меньше дня" : i.days >= 30 ? "больше месяца" : "≈ " + Math.round(i.days) + " дн.";
+  return `<span class="tag ${i.state === "low" ? "warn" : "muted"}">${i.state === "low" ? "мало · " : ""}хватит ${d}</span>`;
+}
+function rows(items) {
+  return `<table class="st">${items.map(i => `<tr class="${i.state}"><td class="w">${esc(i.name)}
+      ${editKinds ? `<select data-kind="${esc(i.id)}" style="margin-top:4px"><option value="">— вид —</option>${me.kinds.map(k => `<option ${k === i.kind ? "selected" : ""}>${esc(k)}</option>`).join("")}</select>` : ""}</td>
+    <td class="n"><b>${amt(i.amount)}</b> ${esc(i.unit)}<br>${daysText(i)}</td></tr>`).join("")}</table>`;
+}
+function updText(ts) {
+  return new Date(ts * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+function drawStock() {
+  if (!stockData) return;
+  const items = stockData.items.filter(i => !filterText || i.name.toLowerCase().replace(/ё/g, "е").includes(filterText.replace(/ё/g, "е")));
+  const by = {};
+  items.forEach(i => (by[i.kind || "без вида"] ||= []).push(i));
+  const order = [...me.kinds, "без вида"].filter(k => by[k]);
+  const bad = stockData.items.filter(i => i.state === "minus").length;
+  document.getElementById("upd").textContent = `${stockData.store}: ${stockData.items.length} товаров, остатки iiko на ${updText(stockData.updated)}.` +
+    (bad ? ` ${bad} в минусе — учёт в iiko расходится с полками.` : "");
+  const pane = document.getElementById("stock");
+  pane.innerHTML = order.length ? order.map(k => `<details ${filterText || editKinds ? "open" : ""}><summary>${esc(k)} <span class="muted">· ${by[k].length}</span></summary>${rows(by[k])}</details>`).join("")
+    : `<p class="muted">Ничего не нашлось.</p>`;
+  pane.querySelectorAll("[data-kind]").forEach(s => s.onchange = async () => {
+    if (!s.value) return;
+    try {
+      await api("POST", "kind", { id: s.dataset.kind, kind: s.value });
+      stockData.items.find(i => i.id === s.dataset.kind).kind = s.value;
+      toast("Сохранено: " + s.value);
+    } catch (e) { toast(e.message, 6000); }
+  });
+}
+// ---------------------------------------------------------------- ответ
+function drawAnswer(r) {
+  const groups = r.groups.map(g => `<div><h2 style="margin:6px 0">${esc(g.kind)} · ${g.items.length}</h2>${rows(g.items)}</div>`).join("");
+  const flt = { "мало": "Только то, что заканчивается.", "минус": "Только то, что в минусе или закончилось." }[r.filter] || "";
+  document.getElementById("answer").innerHTML = `<div class="card">
+    <div class="heard">«${esc(r.heard || r.question)}»</div>
+    ${flt ? `<div class="muted">${flt}</div>` : ""}
+    ${r.missing.length ? `<p class="warn" style="margin:0">Нет на складе кухни: ${r.missing.map(esc).join(", ")}.</p>` : ""}
+    ${r.note ? `<p class="muted" style="margin:0">${esc(r.note)}</p>` : ""}
+    ${groups}
+    <span class="muted">Количество — из iiko на ${updText(r.updated)}.</span></div>`;
+  document.getElementById("answer").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+async function ask(q) {
+  document.getElementById("answer").innerHTML = `<div class="card"><div class="heard">«${esc(q)}»</div><p class="muted">Ищу на складе…</p></div>`;
+  try { drawAnswer(await api("POST", "ask", { question: q })); }
+  catch (e) { document.getElementById("answer").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; }
+}
+// ---------------------------------------------------------------- голос
+// Запись в браузере: звук с микрофона -> 16 кГц, 16 бит. Нажали — пишем; кабинет сам останавливается,
+// когда шеф замолчал (1,3 с тишины после речи), или по второму нажатию. Не больше 15 секунд.
+const REC = { on: false };
+function micNote(t) { const n = document.getElementById("micnote"); if (n) n.textContent = t; }
+async function micClick() {
+  if (REC.busy) return;
+  if (REC.on) return stopRec(true);
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+  } catch (e) {
+    toast("Нет доступа к микрофону. Разрешите его в настройках браузера или напишите вопрос.", 7000);
+    return;
+  }
+  const ctx = new (window.AudioContext || window.webkitAudioContext)();
+  await ctx.resume();
+  const src = ctx.createMediaStreamSource(stream), proc = ctx.createScriptProcessor(4096, 1, 1), mute = ctx.createGain();
+  mute.gain.value = 0;
+  Object.assign(REC, { on: true, stream, ctx, src, proc, mute, chunks: [], started: performance.now(), spoke: 0, quiet: 0 });
+  proc.onaudioprocess = ev => {
+    if (!REC.on) return;
+    const d = ev.inputBuffer.getChannelData(0);
+    REC.chunks.push(new Float32Array(d));
+    let s = 0; for (let i = 0; i < d.length; i++) s += d[i] * d[i];
+    const loud = Math.sqrt(s / d.length) > 0.02, now = performance.now();
+    if (loud) { REC.spoke = REC.spoke || now; REC.quiet = 0; } else if (REC.spoke && !REC.quiet) REC.quiet = now;
+    const t = (now - REC.started) / 1000;
+    micNote(REC.spoke ? "Слушаю… нажмите ещё раз, когда закончите" : "Говорите…");
+    if (REC.spoke && REC.quiet && now - REC.quiet > 1300) stopRec(true);
+    else if (!REC.spoke && t > 6) { stopRec(false); micNote("Ничего не услышал. Нажмите и скажите вопрос."); }
+    else if (t > 15) stopRec(true);
+  };
+  src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+  document.getElementById("mic").classList.add("rec");
+  micNote("Говорите…");
+}
+function pcm16(chunks, rate) {
+  const len = chunks.reduce((s, c) => s + c.length, 0), all = new Float32Array(len);
+  let o = 0; chunks.forEach(c => { all.set(c, o); o += c.length; });
+  const step = rate / 16000, n = Math.floor(len / step), out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {                       // среднее по окну: простой фильтр перед уменьшением частоты
+    const a = Math.floor(i * step), b = Math.max(a + 1, Math.floor((i + 1) * step));
+    let s = 0; for (let j = a; j < b; j++) s += all[j];
+    const v = Math.max(-1, Math.min(1, s / (b - a)));
+    out[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+  }
+  return out;
+}
+async function stopRec(send) {
+  if (!REC.on) return;
+  REC.on = false;
+  const { stream, ctx, src, proc, mute, chunks } = REC;
+  try { src.disconnect(); proc.disconnect(); mute.disconnect(); } catch (e) {}
+  stream.getTracks().forEach(t => t.stop());
+  const rate = ctx.sampleRate;
+  ctx.close().catch(() => {});
+  const mic = document.getElementById("mic");
+  mic.classList.remove("rec");
+  if (!send) return;
+  REC.busy = true; mic.classList.add("busy"); micNote("Распознаю…");
+  document.getElementById("answer").innerHTML = `<div class="card"><p class="muted">Распознаю вопрос…</p></div>`;
+  try {
+    drawAnswer(await api("POST", "ask-voice", undefined, pcm16(chunks, rate).buffer));
+    micNote("Нажмите и спросите ещё");
+  } catch (e) {
+    document.getElementById("answer").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`;
+    micNote("Нажмите и спросите ещё раз");
+  } finally { REC.busy = false; mic.classList.remove("busy"); }
+}
+const m = location.hash.match(/invite=([\w-]+)/);
+if (m) showInvite(m[1]); else start();
+</script>
+</body>
+</html>

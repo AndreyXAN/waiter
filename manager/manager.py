@@ -1,5 +1,6 @@
 """
-Кабинет управляющего: отчёты ресторана из iiko — сводка, удаления, «Контроль». Только для управляющего
+Кабинет управляющего: отчёты ресторана из iiko — сводка, удаления, «Контроль»; результаты игры-тренажёра
+официантов (вкладка «Игра», база игры quiz/ — только чтение). Только для управляющего
 и владельца: отдельный сайт со своим входом, не связан ни с кабинетом ресторана, ни с приложением официанта.
 
 Это отдельная служба (waiter-manager) рядом с сервером Кати и кабинетом. Работает за тем же Caddy по адресу
@@ -16,6 +17,8 @@ https://сервер/manager/ . Данные iiko только читает (rep
     MANAGER_DATA                папка базы и сохранённых дней iiko, по умолчанию ./manager_data
     PUBLIC_URL                  внешний адрес (https://...), для ссылок-приглашений
     IIKO_SERVER_*               сервер iiko ресторана, см. reports.py
+    QUIZ_DIR, QUIZ_DB           папка и база игры-тренажёра, по умолчанию ../quiz и ../quiz/quiz_data/quiz.db
+    QUIZ_URL, QUIZ_INTERNAL_TOKEN  служба игры на этой машине и общий секрет: приглашения официантов в игру
 """
 import datetime
 import hashlib
@@ -31,6 +34,8 @@ import time
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import urllib.error
+import urllib.request
 from urllib.parse import parse_qs, urlparse
 
 import reports
@@ -48,6 +53,10 @@ MAX_JSON = 16 * 1024
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 LOGIN_FAILS = {}            # ip или почта -> [время неудачных попыток]
 LOGIN_LIMIT = (10, 900)     # не больше 10 неудачных попыток за 15 минут
+QUIZ_DIR = os.environ.get("QUIZ_DIR", os.path.join(HERE, "..", "quiz"))
+QUIZ_DB = os.environ.get("QUIZ_DB", os.path.join(QUIZ_DIR, "quiz_data", "quiz.db"))
+QUIZ_URL = os.environ.get("QUIZ_URL", "http://127.0.0.1:8800").rstrip("/")
+QUIZ_TOKEN = os.environ.get("QUIZ_INTERNAL_TOKEN", "")
 REFRESH_GAP = 60            # «Обновить данные» не чаще раза в минуту: каждый поход в iiko занимает лицензию
 
 db = None
@@ -314,6 +323,30 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, {"name": user["name"], "email": user["email"], "iiko": bool(iiko_reports())})
         if what == "report" and method == "GET":
             return self.api_report()
+        if what == "quiz" and method == "GET":
+            return self.api_quiz()
+        if what == "quiz/staff" and method == "GET":
+            return self.send(HTTPStatus.OK, quiz_call("staff" + ("?refresh=1" if (self.query.get("refresh") or [""])[0] == "1" else "")))
+        if what in ("quiz/invite", "quiz/remove") and method == "POST":
+            iid = str(self.json_body().get("id") or "")[:100]
+            need(iid, "Не выбран сотрудник.")
+            res = quiz_call(what.split("/")[1], {"id": iid})
+            log("Игра: %s %s (%s)" % ("приглашение" if what == "quiz/invite" else "убран игрок", iid, user["email"]))
+            return self.send(HTTPStatus.OK, res)
+        if what == "quiz/gold" and method == "GET":
+            return self.send(HTTPStatus.OK, quiz_call("gold"))
+        if what in ("quiz/gold/add", "quiz/gold/skip", "quiz/gold/remove") and method == "POST":
+            body = self.json_body()
+            try:
+                args = {k: int(body.get(k)) for k in (("id",) if what.endswith("remove") else ("game_id", "n"))}
+            except (TypeError, ValueError):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Не выбран ответ.")
+            if what.endswith("add"):
+                args["text"] = str(body.get("text") or "")[:2000]
+            res = quiz_call(what[len("quiz/"):], args)
+            log("Игра: образец для Кати %s %s (%s)" % (what.rsplit("/", 1)[1], args.get("id") or
+                                                       "%s/%s" % (args["game_id"], args["n"]), user["email"]))
+            return self.send(HTTPStatus.OK, res)
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_login(self):
@@ -365,6 +398,55 @@ class Handler(BaseHTTPRequestHandler):
         except reports.ReportsError as e:
             log("Отчёты iiko:", e)
             raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+
+    def api_quiz(self):
+        """Игра-тренажёр: таблица месяца и законченные игры (?month=ГГГГ-ММ) или разбор одной игры (?game=id)."""
+        if QUIZ_DIR not in sys.path:
+            sys.path.insert(0, QUIZ_DIR)
+        try:
+            import rating
+        except ImportError:
+            rating = None
+        need(rating and os.path.exists(QUIZ_DB), "Игра-тренажёр ещё не установлена или в неё ещё никто не играл.",
+             HTTPStatus.NOT_FOUND)
+        con = rating.connect_ro(QUIZ_DB)
+        try:
+            gid = (self.query.get("game") or [""])[0]
+            if gid:
+                g = rating.game(con, int(gid)) if gid.isdigit() else None
+                need(g and g["status"] == "done", "Игра не найдена.", HTTPStatus.NOT_FOUND)
+                return self.send(HTTPStatus.OK, g)
+            month = (self.query.get("month") or [""])[0] or time.strftime("%Y-%m")
+            need(re.match(r"^\d{4}-\d{2}$", month), "Неверный месяц.")
+            months = sorted(set(rating.months(con)) | {time.strftime("%Y-%m")}, reverse=True)
+            return self.send(HTTPStatus.OK, {"month": month, "months": months, "table": rating.table(con, month),
+                                             "games": rating.games(con, month)})
+        except sqlite3.Error as e:
+            log("База игры:", e)
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "База игры сейчас не читается. Повторите через минуту.")
+        finally:
+            con.close()
+
+
+def quiz_call(what, body=None):
+    """Запрос к службе игры на этой машине (приглашения): ответ или ApiError с её текстом."""
+    need(QUIZ_TOKEN, "Приглашения в игру не настроены: запустите установку игры ещё раз (quiz/deploy/install.sh).",
+         HTTPStatus.SERVICE_UNAVAILABLE)
+    req = urllib.request.Request(QUIZ_URL + "/quiz/internal/" + what, method="POST" if body is not None else "GET",
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Quiz-Internal": QUIZ_TOKEN, "X-Quiz": "1", "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read()).get("error")
+        except ValueError:
+            msg = ""
+        raise ApiError(e.code if e.code in (400, 404, 502) else HTTPStatus.BAD_GATEWAY, msg or "Игра ответила ошибкой %d." % e.code)
+    except (OSError, ValueError) as e:
+        log("Игра не отвечает:", e)
+        raise ApiError(HTTPStatus.BAD_GATEWAY, "Служба игры не отвечает. Повторите через минуту.")
 
 
 def make_server(host=HOST, port=PORT, data=None):
