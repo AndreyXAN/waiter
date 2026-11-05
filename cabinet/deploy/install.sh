@@ -33,7 +33,7 @@ say "1/5 Проверка кабинета"
 
 say "2/5 Файлы"
 install -d -m 755 "$CAB"
-for f in cabinet.py store.py menu_check.py check_cabinet.py cabinet.html menu_template.xlsx; do install -m 644 "$SRC/$f" "$CAB/$f"; done
+for f in cabinet.py store.py menu_check.py finance.py check_cabinet.py cabinet.html menu_template.xlsx; do install -m 644 "$SRC/$f" "$CAB/$f"; done
 install -d -m 750 -o "$SVC" -g "$SVC" "$DATA"
 
 say "3/5 Настройки и служба waiter-cabinet"
