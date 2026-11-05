@@ -5,6 +5,7 @@
 
 Запуск:  python3 check_chef.py
 """
+import datetime
 import hashlib
 import http.client
 import io
@@ -84,6 +85,7 @@ PRODUCTS = [  # id, название (с двойным пробелом, как
     ("p-dish", "Тирамису", "DISH", "порц"),
     ("p-bar", "Лайм", "GOODS", "кг"),
 ]
+WATER_LEFT = 30      # вода: минус 32,095 начался 3 дня назад
 BALANCE = [{"store": KITCHEN, "product": "p-salmon", "amount": 123.344, "sum": 1},
            {"store": KITCHEN, "product": "p-salmon2", "amount": 7.876, "sum": 1},
            {"store": KITCHEN, "product": "p-sudak", "amount": 2.0, "sum": 1},
@@ -98,6 +100,41 @@ MOVES = [{"Product.Id": "p-sudak", "TransactionType": "SESSION_WRITEOFF", "Amoun
          {"Product.Id": "p-salmon", "TransactionType": "SESSION_WRITEOFF", "Amount.Out": 28.0},
          {"Product.Id": "p-salmon", "TransactionType": "INVOICE", "Amount.Out": 0},
          {"Product.Id": "p-sugar", "TransactionType": "WRITEOFF", "Amount.Out": 1.0}]       # остатка нет, но расходуется
+
+
+def ago(n):
+    return (datetime.date.today() - datetime.timedelta(days=n)).isoformat() + "T00:00:00"
+
+
+def move(name, days, kind, doc="", who=None, to=None, inn=0, out=0):
+    return {"Product.Name": name, "DateTime.DateTyped": ago(days), "TransactionType": kind, "Document": doc,
+            "Counteragent.Name": who, "Contr-Product.Name": to, "Contr-Account.Name": "Расход продуктов", "Comment": None,
+            "Amount.In": inn, "Amount.Out": out}
+
+
+def product_moves():
+    """Судак (остаток 2 кг): 5 кг пришло неделю назад и 40 дней назад. Вода (минус): приходов нет, ушла в минус 3 дня назад."""
+    water = [p[1] for p in PRODUCTS if p[0] == "p-water"][0]
+    return [move("Судак", 40, "INVOICE", "11", "ООО Старый", inn=3), move("Судак", 7, "INVOICE", "12", "ИП Рыбак.", inn=5),
+            move("Судак", 3, "SESSION_WRITEOFF", "7", to="Судак на гриле", out=2),
+            move("Судак", 3, "SESSION_WRITEOFF", "7", to="Уха", out=1),
+            move("Судак", 1, "WRITEOFF", "20", to="Суп ШТАТ", out=1),
+            move(water, 3, "WRITEOFF", "30", to="Компот ШТАТ", out=3), move(water, 1, "SESSION_WRITEOFF", "31", to="Чай", out=WATER_LEFT)]
+
+
+def purchase_moves():
+    """Судак: 1 кг в день, последний поставщик ИП Рыбак. Сливки — другой поставщик. Вода — в минусе, покупают.
+    Лосось ПФ — своя заготовка, приходов нет. Рибай не расходуется, Сахар — со склада бара."""
+    def row(pid, days, kind, who=None, inn=0, out=0):
+        return {"Product.Id": pid, "DateTime.DateTyped": ago(days), "TransactionType": kind, "Counteragent.Name": who,
+                "Amount.In": inn, "Amount.Out": out}
+    return [row("p-sudak", 40, "INVOICE", "ООО Старый", inn=3), row("p-sudak", 7, "INVOICE", "ИП Рыбак", inn=5),
+            row("p-sudak", 2, "SESSION_WRITEOFF", out=7), row("p-sudak", 30, "SESSION_WRITEOFF", out=100),
+            row("p-cream", 20, "INVOICE", "ООО Молоко", inn=10), row("p-cream", 10, "INVOICE", "ООО Молоко", inn=10),
+            row("p-cream", 1, "WRITEOFF", out=70),
+            row("p-water", 15, "INVOICE", "ООО Молоко", inn=1), row("p-water", 1, "SESSION_WRITEOFF", out=7),
+            row("p-pf", 1, "SESSION_WRITEOFF", out=9),
+            row("p-ribeye", 9, "INVOICE", "ООО Мясо", inn=9), row("p-sugar", 30, "TRANSFER", inn=5), row("p-sugar", 1, "WRITEOFF", out=7)]
 
 
 class FakeIiko:
@@ -134,6 +171,16 @@ class FakeIiko:
         if path == "/v2/reports/olap":
             body = json.loads(req.data)
             assert body["reportType"] == "TRANSACTIONS" and body["filters"]["Account.Name"]["values"] == ["Склад кухня"]
+            assert not any("sum" in f.lower() for f in body["aggregateFields"]), "шефу суммы не нужны"
+            rows = body["groupByRowFields"]
+            if "Document" in rows:
+                want = body["filters"]["Product.Name"]["values"]
+                return io.BytesIO(json.dumps({"data": [r for r in product_moves() if r["Product.Name"] in want]}).encode())
+            if rows == ["DateTime.DateTyped"]:
+                assert body["filters"]["TransactionType"]["values"] == ["INVENTORY_CORRECTION"]
+                return io.BytesIO(json.dumps({"data": [{"DateTime.DateTyped": ago(40)}, {"DateTime.DateTyped": ago(70)}]}).encode())
+            if "Counteragent.Name" in rows:
+                return io.BytesIO(json.dumps({"data": purchase_moves()}).encode())
             return io.BytesIO(json.dumps({"data": MOVES}).encode())
         raise AssertionError("неизвестный адрес " + path)
 
@@ -167,7 +214,19 @@ class FakeLLM:
                "Что заканчивается?": {"фильтр": "мало"},
                "Чего мало из рыбы?": {"виды": ["рыба"], "фильтр": "мало"},
                "Какая погода?": {"непонятно": True},
-               "Сколько рибая": {"товары": ["Рибай прайм"]}}.get(q, {})
+               "Сколько рибая": {"товары": ["Рибай прайм"]},
+               "Судак: когда последний приход?": {"действие": "движение", "товары": ["Судак"], "период_дней": 7},
+               "Почему вода в минусе?": {"действие": "почему", "товары": ["Вода питьевая"]},
+               "Почему судака мало?": {"действие": "почему", "товары": ["Судак"]},
+               "Приход лосося?": {"действие": "движение", "товары": [i[1] for i in PRODUCTS if i[3] != "DISH"]},
+               "Приход неизвестно чего": {"действие": "движение"},
+               "Приход утки": {"действие": "движение", "не_найдено": ["утка"]},
+               "Давай напишем закупку": {"действие": "закупка"},
+               "Закупка на 3 дня с прошлой закупки": {"действие": "закупка", "на_дней": 3, "с_прошлой_закупки": True},
+               "Закупка на 1000 дней": {"действие": "закупка", "на_дней": 1000},
+               "Судак убери, сливок поставь 12, рибая 3": {"действие": "правка", "убрать": ["Судак"], "поставить": [
+                   {"товар": "Сливки кулинарные", "количество": 12}, {"товар": "Рибай прайм", "количество": 3},
+                   {"товар": "Выдуманный", "количество": 1}]}}.get(q, {})
         return "Вот запрос:\n```json\n" + json.dumps(ans, ensure_ascii=False) + "\n```"
 
 
@@ -374,6 +433,8 @@ def run(port):
     fake.password_ok = True
     chef.last_refresh[0] = 0
 
+    check_moves(boss, stranger, fake)
+
     print("Страница и доступ")
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     c.request("GET", "/chef/")
@@ -389,6 +450,110 @@ def run(port):
     check(st == 401, "убранный пользователь выходит на всех устройствах")
     chef.CACHE = None
     chef.BRAIN = None
+
+
+def check_moves(boss, stranger, fake):
+    print("Движения товара")
+    st, r = boss.call("POST", "ask", {"question": "Судак: когда последний приход?"})
+    x = (r.get("reports") or [{}])[0]
+    check(st == 200 and r["type"] == "moves" and x["name"] == "Судак" and x["days"] == 7, "движение: товар и срок поняты")
+    li = x.get("last_income") or {}
+    check(li.get("amount") == 5 and li.get("who") == "ИП Рыбак." and li.get("doc") == "12", "последний приход: сколько, кто, накладная")
+    tot = {t["type"]: (t["in"], t["out"]) for t in x.get("totals", [])}
+    check(tot == {"INVOICE": (5, 0), "SESSION_WRITEOFF": (0, 3), "WRITEOFF": (0, 1)}, "итоги за неделю; приход 40 дней назад не считается")
+    check([w["name"] for w in x.get("where", [])][:1] == ["Судак на гриле"], "на что ушло: блюда из проводок")
+    check([l["balance"] for l in x.get("lines", [])][:1] == [2.0] and x["lines"][-1]["balance"] == 6.0,
+          "остаток по дням считается назад от сегодняшнего")
+    sold = [l for l in x["lines"] if l["type"] == "SESSION_WRITEOFF"]
+    check(len(sold) == 1 and sold[0]["out"] == 3, "продажи за день — одной строкой")
+    check(not any("sum" in str(k).lower() for k in x), "сумм в ответе нет")
+    calls = fake.paths.count("/auth")
+    st, r = boss.call("POST", "ask", {"question": "Судак: когда последний приход?"})
+    check(st == 200 and fake.paths.count("/auth") == calls, "повторный вопрос в течение 5 минут — без похода в iiko")
+    st, r = boss.call("POST", "ask", {"question": "Приход неизвестно чего"})
+    check(st == 200 and r["type"] == "note" and "Назовите товар" in r["note"], "товар не назван — просим назвать")
+    st, r = boss.call("POST", "ask", {"question": "Приход утки"})
+    check(st == 200 and "утка" in r["note"], "товара нет на складе — так и сказано")
+    st, r = boss.call("POST", "ask", {"question": "Приход лосося?"})
+    check(st == 200 and r["type"] == "choose" and len(r["options"]) > 4, "слишком много товаров — просим выбрать")
+    st, _ = boss.call("GET", "moves?id=p-sudak&days=1000")
+    check(st == 400, "неверный срок отклонён")
+    st, _ = boss.call("GET", "moves?id=p-nope")
+    check(st == 404, "товар не со склада кухни не показывается")
+    st, r = boss.call("GET", "moves?id=p-sudak")
+    check(st == 200 and r["reports"][0]["days"] == 30 and len(r["reports"][0]["totals"]) == 3, "нажатие на товар в списке: движения за 30 дней")
+    st, _ = stranger.call("GET", "moves?id=p-sudak")
+    check(st == 401, "без входа движения не отдаются")
+
+    print("Почему минус")
+    st, r = boss.call("POST", "ask", {"question": "Почему вода в минусе?"})
+    w = (r.get("reports") or [{}])[0].get("why") or {}
+    codes = [c["code"] for c in w.get("causes", [])]
+    check(st == 200 and r["type"] == "why" and w.get("since") == ago(3)[:10], "день, когда ушло в минус")
+    check(codes[:1] == ["no_income"] and "inventory_old" in codes, "причины: нет прихода, давно нет инвентаризации")
+    check("пересчёт" in w.get("advice", ""), "честно: точно покажет только пересчёт")
+    st, r = boss.call("POST", "ask", {"question": "Почему судака мало?"})
+    check(st == 200 and "why" not in r["reports"][0], "товар не в минусе — разбора минуса нет")
+    items = [{"id": "a", "name": "Лосось филе с/м", "amount": -5, "unit": "кг"}, {"id": "b", "name": "Лосось филе ОХ", "amount": 9, "unit": "кг"},
+             {"id": "c", "name": "Лосось для роллов", "amount": 9, "unit": "кг"}, {"id": "d", "name": "Лосось филе шт", "amount": 9, "unit": "шт"},
+             {"id": "e", "name": "Лук зелёный", "amount": 9, "unit": "кг"}]
+    check([t["name"] for t in stock.similar(items[0], items)] == ["Лосось филе ОХ"], "похожие карточки: то же название, та же единица, с плюсом")
+    item = {"id": "f", "name": "Лук синий", "amount": -2, "unit": "кг", "others": {"Склад Бар": 4}, "state": "minus"}
+    rows = stock.clean([move("Лук синий", 2, "INVOICE", "1", "ИП", inn=1), move("Лук синий", 2, "SESSION_WRITEOFF", "2", to="Суп", out=3)])
+    w = stock.why(item, rows, [item], [], datetime.date.today())
+    check({"norm", "other_store", "inventory_old"} <= {c["code"] for c in w["causes"]} and w["long"] is False and w["since"] == ago(2)[:10],
+          "расход больше прихода и товар на другом складе; инвентаризаций нет")
+    item["amount"] = -5
+    w = stock.why(item, stock.clean([move("Лук синий", 2, "SESSION_WRITEOFF", "2", out=1)]), [item], [], datetime.date.today())
+    check(w["long"] is True, "минус старше истории iiko — так и сказано")
+
+    print("Закупка")
+    st, r = boss.call("POST", "ask", {"question": "Давай напишем закупку"})
+    p = r.get("purchase") or {}
+    groups = {g["supplier"]: {i["name"]: i for i in g["items"]} for g in p.get("groups", [])}
+    check(st == 200 and r["type"] == "purchase" and p["cover"] == 7 and p["window"] == 7, "закупка: на 7 дней по расходу за 7 дней")
+    check(set(groups) == {"ИП Рыбак", "ООО Молоко", stock.OTHER_STORE}, "разложено по поставщикам; нерасходуемого рибая нет")
+    s = groups.get("ИП Рыбак", {}).get("Судак", {})
+    check(s.get("qty") == 5 and s.get("per_day") == 1 and s.get("alt") == ["ООО Старый"], "судак: 7 кг расхода − 2 на складе = 5, последний поставщик и другой")
+    check(p.get("own") == 1, "заготовка без прихода в закупку не идёт")
+    w = groups.get("ООО Молоко", {}).get("Вода питьевая", {})
+    check(w.get("qty") == 7 and any("минус" in f for f in w.get("flags", [])) and any("редко" in f for f in w.get("flags", [])),
+          "минус считается как 0 и помечен; редкая покупка помечена")
+    check("Сахар - песок" in groups.get(stock.OTHER_STORE, {}), "товар с другого склада — отдельной группой")
+    check("suppliers" not in p, "служебное на экран не уходит")
+    st, r = boss.call("POST", "ask", {"question": "Закупка на 3 дня с прошлой закупки"})
+    s = {i["name"]: i for g in r["purchase"]["groups"] for i in g["items"]}.get("Судак", {})
+    check(r["purchase"]["since_last"] and r["purchase"]["cover"] == 3 and s.get("days") == 7 and s.get("qty") == 1, "срок и «с прошлой закупки» учтены")
+    st, r = boss.call("POST", "ask", {"question": "Закупка на 1000 дней"})
+    check(r["purchase"]["cover"] == 7, "невозможный срок от модели не принят")
+    st, r = boss.call("POST", "ask", {"question": "Давай напишем закупку"})
+    st, r = boss.call("POST", "ask", {"question": "Судак убери, сливок поставь 12, рибая 3"})
+    p = r.get("purchase") or {}
+    groups = {g["supplier"]: {i["name"]: i for i in g["items"]} for g in p.get("groups", [])}
+    check(st == 200 and "ИП Рыбак" not in groups, "правка голосом: убрано, пустой поставщик исчез")
+    check(groups.get("ООО Молоко", {}).get("Сливки кулинарные", {}).get("qty") == 12, "правка голосом: количество")
+    check(groups.get("ООО Мясо", {}).get("Рибай прайм", {}).get("qty") == 3, "добавленный товар — к его поставщику")
+    check("Выдуманный" not in json.dumps(p, ensure_ascii=False), "придуманный моделью товар в закупку не попал")
+    st, r = boss.call("POST", "purchase/item", {"id": "p-cream", "qty": 20})
+    check(st == 200 and {i["name"]: i["qty"] for g in r["purchase"]["groups"] for i in g["items"]}["Сливки кулинарные"] == 20, "правка руками: количество")
+    st, r = boss.call("POST", "purchase/item", {"id": "p-cream", "qty": 0})
+    check(st == 200 and "Сливки кулинарные" not in json.dumps(r["purchase"], ensure_ascii=False), "правка руками: убрать")
+    st, _ = boss.call("POST", "purchase/item", {"id": "p-cream", "qty": -1})
+    check(st == 400, "отрицательное количество отклонено")
+    st, r = boss.call("GET", "purchase")
+    check(st == 200 and r["purchase"]["groups"], "закупка сохраняется и открывается снова")
+    check(stock.order_qty(1.01, "кг") == 1.1 and stock.order_qty(1.01, "шт") == 2 and stock.order_qty(2, "кг") == 2, "округление вверх: штуки целыми, вес до десятых")
+    check(all(p in stock.READ_ONLY_PATHS for p in fake.paths), "и здесь в iiko ушли только запросы на чтение")
+    print("Без ИИ")
+    old = chef.BRAIN
+    chef.BRAIN = brain.Brain([], log=lambda *a: None)
+    st, r = boss.call("POST", "ask", {"question": "Судак когда последний приход"})
+    check(st == 200 and r["type"] == "moves" and r["reports"][0]["name"] == "Судак", "без ИИ: движение товара")
+    st, r = boss.call("POST", "ask", {"question": "почему судак"})
+    check(st == 200 and r["type"] == "why", "без ИИ: почему")
+    st, r = boss.call("POST", "ask", {"question": "давай напишем закупку на 5 дней"})
+    check(st == 200 and r["type"] == "purchase" and r["purchase"]["cover"] == 5, "без ИИ: закупка и срок")
+    chef.BRAIN = old
 
 
 if __name__ == "__main__":

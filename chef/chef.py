@@ -1,5 +1,6 @@
 """
-Кабинет шеф-повара: остатки склада кухни из iiko, вопросы голосом («что по рыбе?», «сколько сёмги?»).
+Кабинет шеф-повара: остатки склада кухни из iiko, вопросы голосом («что по рыбе?», «сколько сёмги?»),
+движения товара («когда последний приход филе?»), разбор «почему минус» и закупка по поставщикам.
 Отдельный сайт со своим входом по приглашению, не связан ни с кабинетом управляющего, ни с приложением официанта.
 
 Это отдельная служба (waiter-chef) рядом с сервером Кати. Работает за тем же Caddy по адресу https://сервер/chef/ .
@@ -19,6 +20,7 @@ iiko только читает (stock.py). ИИ лишь понимает воп
     IIKO_SERVER_*          сервер iiko ресторана, см. stock.py
     YC_*, GIGACHAT_*       ИИ и распознавание речи, см. brain.py и speech.py
 """
+import datetime
 import hashlib
 import hmac
 import json
@@ -54,6 +56,7 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 LOGIN_FAILS = {}            # ip или почта -> [время неудачных попыток]
 LOGIN_LIMIT = (10, 900)     # не больше 10 неудачных попыток за 15 минут
 REFRESH_GAP = 60            # «Обновить» не чаще раза в минуту: каждый поход в iiko занимает лицензию
+MAX_PRODUCTS = 4            # движения и разбор — не больше 4 товаров за раз, иначе просим уточнить
 
 db = None
 CACHE = None                # остатки iiko (только чтение); из окружения, проверка подставляет свой
@@ -96,6 +99,7 @@ CREATE TABLE IF NOT EXISTS kinds (product_id TEXT PRIMARY KEY, name TEXT NOT NUL
                                   by_chef INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS asks (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, user_id INTEGER, question TEXT NOT NULL,
                                  voice INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL DEFAULT '', found INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS purchases (user_id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, data TEXT NOT NULL);
 """
 
 
@@ -188,6 +192,15 @@ class Db:
                  "ON CONFLICT(product_id) DO UPDATE SET name = excluded.name, kind = excluded.kind, "
                  "by_chef = excluded.by_chef, updated = excluded.updated", pid, name, kind, int(by_chef), int(time.time()))
 
+    # ---- закупка: последняя на экране шефа, её можно править
+    def purchase(self, uid):
+        r = self.one("SELECT data FROM purchases WHERE user_id = ?", uid)
+        return json.loads(r["data"]) if r else None
+
+    def save_purchase(self, uid, data):
+        self.run("INSERT INTO purchases (user_id, ts, data) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
+                 "ts = excluded.ts, data = excluded.data", uid, int(time.time()), json.dumps(data, ensure_ascii=False))
+
 
 class ApiError(Exception):
     def __init__(self, status, message):
@@ -269,6 +282,40 @@ def stock_now(refresh=False):
         raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
     classify_new(data["items"])
     return data
+
+
+def from_iiko(fn, *args):
+    """Запрос движений в iiko: её ошибка — понятный текст шефу."""
+    try:
+        return fn(*args)
+    except stock.StockError as e:
+        log("Движения iiko:", e)
+        raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+
+
+def product_answer(picked, days, want_why, data):
+    """Движения товаров и, если просят, разбор «почему не хватает»; один поход в iiko на всех."""
+    rows, inventories = from_iiko(cache().moves, [i["raw"] for i in picked])
+    today = datetime.date.today()
+    out = []
+    for item in picked:
+        rs = stock.clean(rows, item["raw"])
+        rep = stock.report(item, rs, days, today)
+        if want_why and item["amount"] <= 0:
+            rep["why"] = stock.why(item, rs, data["items"], inventories, today)
+        out.append(rep)
+    return {"type": "why" if want_why else "moves", "reports": out, "days": days, "updated": data["updated"]}
+
+
+def new_purchase(query, data):
+    cover, window = query.get("cover") or stock.COVER, query.get("window") or stock.WINDOW
+    rows = from_iiko(cache().purchase_rows)
+    return stock.purchase(data["items"], rows, cover, window, query.get("since_last"), datetime.date.today())
+
+
+def purchase_view(p):
+    """Закупка для экрана: без служебной карты поставщиков."""
+    return {k: v for k, v in p.items() if k != "suppliers"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -396,6 +443,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_voice()
         if what == "kind" and method == "POST":
             return self.api_kind()
+        if what == "moves" and method == "GET":
+            return self.api_moves()
+        if what == "purchase" and method == "GET":
+            p = db.purchase(self.user["id"])
+            return self.send(HTTPStatus.OK, {"purchase": purchase_view(p) if p else None})
+        if what == "purchase/item" and method == "POST":
+            return self.api_purchase_item()
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_login(self):
@@ -443,13 +497,68 @@ class Handler(BaseHTTPRequestHandler):
     def ask(self, question, voice):
         data = stock_now()
         names = [i["name"] for i in data["items"]]
-        query = ai().understand(question, names)
-        res = brain.answer(question, query, data["items"], db.kinds())
-        res["updated"] = data["updated"]
+        draft = db.purchase(self.user["id"])
+        query = ai().understand(question, names, bool(draft))
+        res = self.act(question, query, data, draft)
+        res.update(question=question, model=query.get("model", ""), updated=data["updated"])
         db.run("INSERT INTO asks (ts, user_id, question, voice, model, found) VALUES (?, ?, ?, ?, ?, ?)",
                int(time.time()), self.user["id"], question, int(voice), res["model"], res["count"])
         log("Вопрос шефа: %r -> %d товаров (%s)" % (question, res["count"], res["model"] or "без ИИ"))
         return res
+
+    def act(self, question, query, data, draft):
+        """Что просит шеф: остатки (как раньше), движение товара, разбор минуса, закупка или её правка."""
+        act = query.get("action")
+        by_name = {i["name"]: i for i in data["items"]}
+        if act in ("движение", "почему"):
+            picked = [by_name[n] for n in query["names"] if n in by_name]
+            if not picked:
+                note = ("Нет на складе кухни: %s." % ", ".join(query["missing"]) if query["missing"] else
+                        "Назовите товар, например: «почему минус по филе куриному?»" if act == "почему" else
+                        "Назовите товар, например: «филе куриное, когда последний приход?»")
+                return {"type": "note", "note": note, "count": 0}
+            if len(picked) > MAX_PRODUCTS:
+                return {"type": "choose", "action": act, "options": [i["name"] for i in picked[:12]], "count": 0,
+                        "note": "Нашлось %d товаров. Какой именно?" % len(picked)}
+            res = product_answer(picked, query.get("days") or stock.MOVE_DAYS, act == "почему", data)
+            res.update(missing=query["missing"], count=len(picked))
+            return res
+        if act == "закупка":
+            p = new_purchase(query, data)
+            db.save_purchase(self.user["id"], p)
+            return {"type": "purchase", "purchase": purchase_view(p), "count": sum(len(g["items"]) for g in p["groups"])}
+        if act == "правка":
+            if not draft:
+                return {"type": "note", "note": "Закупки на экране нет. Скажите: «давай напишем закупку».", "count": 0}
+            missing = stock.purchase_edit(draft, data["items"], query["removes"], query["sets"])
+            db.save_purchase(self.user["id"], draft)
+            return {"type": "purchase", "purchase": purchase_view(draft), "missing": missing + query["missing"],
+                    "count": sum(len(g["items"]) for g in draft["groups"])}
+        return dict(brain.answer(question, query, data["items"], db.kinds()), type="stock")
+
+    def api_moves(self):
+        """Движения одного товара по нажатию в списке (без ИИ): ?id=&days=30&why=1."""
+        pid = (self.query.get("id") or [""])[0]
+        data = stock_now()
+        item = next((i for i in data["items"] if i["id"] == pid), None)
+        need(item, "Такого товара на складе нет.", HTTPStatus.NOT_FOUND)
+        days = (self.query.get("days") or [""])[0]
+        need(not days or (days.isdigit() and 1 <= int(days) <= stock.HISTORY_DAYS), "Неверный срок.")
+        res = product_answer([item], int(days) if days else stock.MOVE_DAYS, (self.query.get("why") or [""])[0] == "1", data)
+        return self.send(HTTPStatus.OK, dict(res, question=item["name"], missing=[], model=""))
+
+    def api_purchase_item(self):
+        """Шеф поправил строку закупки руками: новое количество или 0 — убрать."""
+        body = self.json_body()
+        p = db.purchase(self.user["id"])
+        need(p, "Закупки нет.", HTTPStatus.NOT_FOUND)
+        qty = body.get("qty")
+        need(isinstance(qty, (int, float)) and not isinstance(qty, bool) and 0 <= qty <= 100000, "Неверное количество.")
+        item = next((i for i in stock_now()["items"] if i["id"] == str(body.get("id") or "")), None)
+        need(item, "Такого товара на складе нет.", HTTPStatus.NOT_FOUND)
+        stock.purchase_edit(p, stock_now()["items"], (), [(item["name"], float(qty))])
+        db.save_purchase(self.user["id"], p)
+        return self.send(HTTPStatus.OK, {"purchase": purchase_view(p)})
 
     def api_voice(self):
         need(speech.enabled(), "Распознавание речи на сервере не настроено. Напишите вопрос текстом.")
