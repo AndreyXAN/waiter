@@ -61,6 +61,7 @@ MONTH_DAYS = 30.4            # средняя длина месяца: из ме
 MONTHS_SHOWN = 4             # месяцев в таблице «Заработали»
 DUPLICATE_MIN = 3000         # одинаковые платежи меньше этой суммы не сравниваем
 DUPLICATE_GAP = 3            # одинаковые платежи не дальше стольких дней друг от друга
+DUPLICATE_REGULAR = 4        # столько одинаковых платежей за период — уже регулярные, а не двойные
 MANUAL_MIN = 5000            # ручные проводки в списке: от этой суммы
 CANCEL_EXACT_MIN = 15        # чек перебит: та же сумма в течение стольких минут после отмены...
 CANCEL_NEAR_MIN = 5          # ...или похожая в течение стольких минут
@@ -456,8 +457,10 @@ def cancels_of(raw):
             pays.append({"t": t, "sum": i, "type": kind})
             paid_at.setdefault((d, order, round(i)), []).append(t)
         if o > 0:
-            m = re.search(r"кассир:\s*(.+)$", label(r.get("Comment")))
-            items.append({"t": t, "date": d, "num": order, "type": kind, "sum": money(o), "cashier": person(m.group(1)) if m else "—"})
+            # «Отмена чека заказа № 1 от 05.10.2026 20:00, кассир: Имя_1000041, авторизовал: Имя»
+            m = re.search(r"кассир:\s*(.+?)(?:,\s*авторизовал:\s*(.+))?$", label(r.get("Comment")))
+            items.append({"t": t, "date": d, "num": order, "type": kind, "sum": money(o), "cashier": person(m.group(1)) if m else "—",
+                          "auth": person(m.group(2)) if m and m.group(2) else ""})
     pays.sort(key=lambda p: p["t"])
     times, used, cashiers = [p["t"] for p in pays], set(), {}
     switched = {"CASH": [0, 0.0], "CARD": [0, 0.0]}      # вид отменённой оплаты, сменившийся на другой
@@ -473,11 +476,13 @@ def cancels_of(raw):
             if pays[i]["type"] != c["type"] and c["type"] in switched:
                 switched[c["type"]][0] += 1
                 switched[c["type"]][1] += c["sum"]
-        c["time"] = c["t"].strftime("%H:%M")
+        c["time"] = c["t"].strftime("%d.%m %H:%M")     # с датой: чек вчерашней смены могут отменить следующим утром
         del c["t"]
-        p = cashiers.setdefault(c["cashier"], {"name": c["cashier"], "count": 0, "sum": 0.0, "unpaid": 0.0, "late": 0})
+        p = cashiers.setdefault(c["cashier"], {"name": c["cashier"], "count": 0, "sum": 0.0, "unpaid": 0.0, "late": 0, "self": 0})
         p["count"] += 1
         p["sum"] += c["sum"]
+        if c["auth"] == c["cashier"]:
+            p["self"] += 1
         if c["status"] == "none":
             p["unpaid"] += c["sum"]
         if c["gap"] is not None and c["gap"] >= CANCEL_LATE_MIN:
@@ -486,6 +491,7 @@ def cancels_of(raw):
     late = [c for c in items if c["gap"] is not None and c["gap"] >= CANCEL_LATE_MIN]
     changed = [c for c in items if c["status"] == "changed"]
     return {"count": len(items), "sum": money(sum(c["sum"] for c in items)),
+            "self_count": sum(p["self"] for p in cashiers.values()),
             "unpaid_count": len(unpaid), "unpaid_sum": money(sum(c["sum"] for c in unpaid)),
             "unpaid_cash": money(sum(c["sum"] for c in unpaid if c["type"] == "CASH")),
             "unpaid_items": sorted(unpaid, key=lambda c: -c["sum"]),
@@ -689,6 +695,8 @@ def duplicates_of(rows):
         if r["kind"] in DUPLICATE_TYPES and r["sum"] >= DUPLICATE_MIN:
             groups.setdefault((r["to"], round(r["sum"])), []).append(r)
     for g in groups.values():
+        if len(g) >= DUPLICATE_REGULAR:
+            continue          # одна и та же сумма снова и снова — регулярный платёж (развоз, проценты), а не двойной
         g.sort(key=lambda r: r["date"])
         for a, b in zip(g, g[1:]):
             gap = (datetime.date.fromisoformat(b["date"]) - datetime.date.fromisoformat(a["date"])).days
@@ -715,6 +723,10 @@ def signals_of(rep, raw, rows, d_from, d_to, today):
                           "Сверьте с камерами по времени." % f"{c['unpaid_cash']:,.0f}".replace(",", " "), c["unpaid_sum"],
                           [["Дата", "date"], ["Время", "text"], ["Заказ", "text"], ["Оплата", "text"], ["Кассир", "text"], ["Сумма", "rub"]],
                           [[x["date"], x["time"], x["num"], TYPE_NAMES.get(x["type"], x["type"]), x["cashier"], x["sum"]] for x in c["unpaid_items"]]))
+    if c["self_count"]:
+        out.append(signal("warn", "Кассир сам подтверждает свои отмены", "%d из %d отмен подтвердил тот же человек, который их "
+                          "сделал. Проверки вторым человеком нет: стоит поручить подтверждение отмен другому сотруднику."
+                          % (c["self_count"], c["count"])))
     if c["late_count"]:
         out.append(signal("warn", "Чеки отменяют спустя час и позже", "Оплата прошла, а чек отменили намного позже, обычно в конце "
                           "смены. Часто так исправляют ошибочный вид оплаты перед сверкой с терминалом; но так же выглядит и "
