@@ -66,6 +66,12 @@
   .showpw input { width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--accent); }
   .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
   .note { border-left: 3px solid var(--warn); padding-left: 10px; }
+  a.prod { color: inherit; text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
+  .big { font-size: 18px; font-weight: 600; }
+  .fact { background: var(--flag); border-radius: 10px; padding: 10px 12px; display: grid; gap: 4px; }
+  .cause { border-left: 3px solid var(--warn); padding-left: 10px; display: grid; gap: 2px; }
+  input.qty { width: 84px; padding: 6px 8px; text-align: right; }
+  button.small { padding: 5px 10px; font-size: 14px; }
   #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
            border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
 </style>
@@ -154,11 +160,12 @@ async function start() {
 }
 // ---------------------------------------------------------------- экран
 const MIC = `<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-3.08A7 7 0 0 0 19 11h-2z"/></svg>`;
-const EXAMPLES = ["Что по рыбе?", "Какие остатки мяса?", "Что заканчивается?", "Что в минусе?", "Сколько сливок?"];
+const EXAMPLES = ["Что по рыбе?", "Что заканчивается?", "Что в минусе?", "Филе куриное: когда последний приход?",
+                  "Давай напишем закупку"];
 function render() {
   app.innerHTML = `<div class="card center">
       ${me.voice ? `<button class="mic" id="mic" aria-label="Спросить голосом">${MIC}</button>
-        <div class="muted" id="micnote">Нажмите и спросите: «что по рыбе?», «сколько осталось сёмги?»</div>` : `<p class="muted">Голос на сервере не настроен — спросите текстом.</p>`}
+        <div class="muted" id="micnote">Нажмите и спросите: «сколько сёмги?», «когда пришло филе?», «почему минус по луку?», «давай напишем закупку»</div>` : `<p class="muted">Голос на сервере не настроен — спросите текстом.</p>`}
       <form id="qf" class="row"><input name="q" placeholder="или напишите вопрос" autocomplete="off" maxlength="300"><button class="primary">Спросить</button></form>
       <div class="chips" style="justify-content:center">${EXAMPLES.map(e => `<span class="chip" data-q="${esc(e)}">${esc(e)}</span>`).join("")}</div></div>
     <div id="answer"></div>
@@ -174,6 +181,19 @@ function render() {
   document.getElementById("edit").onclick = () => { editKinds = !editKinds; document.getElementById("edit").classList.toggle("primary", editKinds); drawStock(); };
   document.getElementById("find").oninput = ev => { filterText = ev.target.value.trim().toLowerCase(); drawStock(); };
   loadStock(false);
+  api("GET", "purchase").then(r => { if (r.purchase && r.purchase.made === new Date().toLocaleDateString("sv")) drawPurchase(r, true); }).catch(() => {});
+}
+// нажатие на товар в любом списке: его движения; «Почему минус?», срок — там же
+app.addEventListener("click", ev => {
+  const p = ev.target.closest("[data-prod]");
+  if (!p) return;
+  ev.preventDefault();
+  showProduct(p.dataset.prod, p.dataset.days || "", p.dataset.why === "1");
+});
+async function showProduct(id, days, why) {
+  document.getElementById("answer").innerHTML = `<div class="card"><p class="muted">Читаю движения в iiko…</p></div>`;
+  try { drawAnswer(await api("GET", `moves?id=${encodeURIComponent(id)}${days ? "&days=" + days : ""}${why ? "&why=1" : ""}`)); }
+  catch (e) { document.getElementById("answer").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; }
 }
 async function loadStock(refresh) {
   try {
@@ -195,7 +215,7 @@ function daysText(i) {
   return `<span class="tag ${i.state === "low" ? "warn" : "muted"}">${i.state === "low" ? "мало · " : ""}хватит ${d}</span>`;
 }
 function rows(items) {
-  return `<table class="st">${items.map(i => `<tr class="${i.state}"><td class="w">${esc(i.name)}
+  return `<table class="st">${items.map(i => `<tr class="${i.state}"><td class="w"><a class="prod" href="#" data-prod="${esc(i.id)}">${esc(i.name)}</a>
       ${editKinds ? `<select data-kind="${esc(i.id)}" style="margin-top:4px"><option value="">— вид —</option>${me.kinds.map(k => `<option ${k === i.kind ? "selected" : ""}>${esc(k)}</option>`).join("")}</select>` : ""}</td>
     <td class="n"><b>${amt(i.amount)}</b> ${esc(i.unit)}<br>${daysText(i)}</td></tr>`).join("")}</table>`;
 }
@@ -224,7 +244,87 @@ function drawStock() {
   });
 }
 // ---------------------------------------------------------------- ответ
+const dm = d => d ? d.slice(8, 10) + "." + d.slice(5, 7) : "";
+function drawNote(r) {
+  document.getElementById("answer").innerHTML = `<div class="card"><div class="heard">«${esc(r.heard || r.question)}»</div>
+    <p class="muted" style="margin:0">${esc(r.note)}</p>
+    ${r.options ? `<div class="chips">${r.options.map(o => `<span class="chip" data-opt="${esc(o)}">${esc(o)}</span>`).join("")}</div>` : ""}</div>`;
+  document.querySelectorAll("#answer [data-opt]").forEach(c => c.onclick = () =>
+    ask(`${c.dataset.opt}: ${r.action === "почему" ? "почему минус" : "движение"}`));
+  document.getElementById("answer").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+function whyHtml(w, x) {
+  const u = x.unit;
+  const head = w.long ? `В минусе больше ${x.days > 120 ? x.days : 120} дней: начало в истории iiko не видно.`
+    : w.since ? `По учёту ушло в минус ${dm(w.since)}.` : "";
+  return `<div class="fact"><b>Почему не хватает</b>${head ? `<span>${head}</span>` : ""}
+      ${w.start ? `<span>С ${dm(w.start)}: пришло ${amt(w.income)} ${esc(u)}, ушло ${amt(w.spent)} ${esc(u)}.</span>` : ""}</div>
+    ${w.causes.map(c => `<div class="cause"><b>${esc(c.title)}</b><span class="muted">${esc(c.text)}</span></div>`).join("")}
+    <span class="muted">Это вероятные причины, по документам iiko. ${esc(w.advice)}</span>`;
+}
+function reportHtml(x, r) {
+  const li = x.last_income, u = esc(x.unit);
+  const lines = x.lines.map(l => `<tr><td style="white-space:nowrap">${dm(l.date)}</td>
+      <td class="w">${esc(l.label)}${l.who ? " · " + esc(l.who) : ""}${l.doc ? ` <span class="muted">№${esc(l.doc)}</span>` : ""}${l.comment ? `<br><span class="muted">${esc(l.comment)}</span>` : ""}</td>
+      <td class="n">${l.in ? `<span class="good">+${amt(l.in)}</span>` : ""}${l.in && l.out ? "<br>" : ""}${l.out ? `−${amt(l.out)}` : ""}</td>
+      <td class="n muted">${l.balance == null ? "" : amt(l.balance)}</td></tr>`).join("");
+  return `<div style="display:grid;gap:10px">
+    <div class="big">${esc(x.name)}</div>
+    <div>Остаток: <b class="${x.amount < 0 ? "bad" : ""}">${amt(x.amount)} ${u}</b></div>
+    <div class="fact"><span class="muted">Последний приход</span>${li
+      ? `<b>${dm(li.date)} — ${amt(li.amount)} ${u}</b><span>${esc(li.who || "поставщик не указан")}${li.doc ? ` · накладная №${esc(li.doc)}` : ""}</span>`
+      : `<b>За 4 месяца приходов нет</b>`}</div>
+    ${x.why ? whyHtml(x.why, x) : ""}
+    ${r.type === "why" && !x.why ? `<p class="good" style="margin:0">По учёту не в минусе.</p>` : ""}
+    <div class="row"><h2>За ${x.days} дн.</h2>${[7, 30, 120].filter(d => d !== x.days).map(d => `<button class="small" data-prod="${esc(x.id)}" data-days="${d}" ${r.type === "why" ? 'data-why="1"' : ""}>${d} дн.</button>`).join("")}
+      ${x.amount < 0 && !x.why ? `<button class="small primary" data-prod="${esc(x.id)}" data-why="1">Почему минус?</button>` : ""}</div>
+    ${x.totals.length ? `<table class="st">${x.totals.map(t => `<tr><td class="w">${esc(t.label)}</td><td class="n">${t.in ? `<span class="good">+${amt(t.in)}</span> ` : ""}${t.out ? `−${amt(t.out)}` : ""} ${u}</td></tr>`).join("")}</table>` : `<p class="muted" style="margin:0">Движений за этот срок нет.</p>`}
+    ${x.where.length ? `<details><summary>На что ушло</summary><table class="st">${x.where.map(w => `<tr><td class="w">${esc(w.name)}</td><td class="n">${amt(w.out)} ${u}</td></tr>`).join("")}</table></details>` : ""}
+    ${lines ? `<details><summary>Все движения</summary><table class="st"><tr class="muted"><td>Дата</td><td class="w">Что</td><td class="n">${u}</td><td class="n">Остаток</td></tr>${lines}</table></details>` : ""}
+  </div>`;
+}
+function drawMoves(r) {
+  document.getElementById("answer").innerHTML = `<div class="card"><div class="heard">«${esc(r.heard || r.question)}»</div>
+    ${r.missing.length ? `<p class="warn" style="margin:0">Нет на складе кухни: ${r.missing.map(esc).join(", ")}.</p>` : ""}
+    ${r.reports.map(x => reportHtml(x, r)).join(`<hr style="border:0;border-top:1px solid var(--line);width:100%">`)}
+    <span class="muted">Движения — из iiko. Сумм здесь нет.</span></div>`;
+  document.getElementById("answer").scrollIntoView({ behavior: "smooth", block: "start" });
+}
+const orderText = g => `Заказ:\n` + g.items.map(i => `${i.name} — ${amt(i.qty)} ${i.unit}`).join("\n");
+function drawPurchase(r, quiet) {
+  const p = r.purchase, box = document.getElementById("answer");
+  const basis = p.since_last ? "расход с прошлой закупки каждого товара" : `расход за ${p.window} дн.`;
+  box.innerHTML = `<div class="card">
+    ${r.heard || r.question ? `<div class="heard">«${esc(r.heard || r.question)}»</div>` : ""}
+    <div class="big">Закупка на ${p.cover} дн.</div>
+    <span class="muted">Считал: ${basis} × ${p.cover} дн. − что на складе. Округлено вверх. Правьте количество здесь или голосом: «филе убери», «картофеля поставь 50».</span>
+    ${r.missing && r.missing.length ? `<p class="warn" style="margin:0">Не нашёл в закупке: ${r.missing.map(esc).join(", ")}.</p>` : ""}
+    ${p.groups.map((g, n) => `<div style="display:grid;gap:6px"><div class="row" style="justify-content:space-between"><h2>${esc(g.supplier)} · ${g.items.length}</h2>
+        <span class="row"><button class="small" data-copy="${n}">Скопировать</button>${navigator.share ? `<button class="small primary" data-share="${n}">Отправить</button>` : ""}</span></div>
+      <table class="st">${g.items.map(i => `<tr><td class="w"><a class="prod" href="#" data-prod="${esc(i.id)}">${esc(i.name)}</a>
+          <br><span class="muted">${i.per_day ? `${amt(i.per_day)} ${esc(i.unit)} в день · на складе ${amt(i.stock)}` : `на складе ${amt(i.stock)}`}${i.last ? ` · приход ${dm(i.last)}` : ""}${i.alt.length ? ` · ещё: ${i.alt.map(esc).join(", ")}` : ""}</span>
+          ${i.flags.map(f => `<br><span class="warn" style="font-size:14px">${esc(f)}</span>`).join("")}</td>
+        <td class="n" style="vertical-align:middle"><input class="qty" type="number" min="0" step="any" inputmode="decimal" value="${i.qty}" data-qty="${esc(i.id)}"> ${esc(i.unit)}
+          <button class="small" data-del="${esc(i.id)}" aria-label="Убрать">✕</button></td></tr>`).join("")}</table></div>`).join("") || `<p class="muted" style="margin:0">По расчёту докупать нечего.</p>`}
+    ${p.own ? `<span class="muted">Не показано позиций: ${p.own}. Приходов по ним нет (свои заготовки).</span>` : ""}
+    <span class="muted">Минимальный заказ, фасовку и дни доставки iiko не знает: это предложение, решает шеф.</span></div>`;
+  async function setQty(id, qty) {
+    try { drawPurchase(await api("POST", "purchase/item", { id, qty }), true); }
+    catch (e) { toast(e.message, 6000); }
+  }
+  box.querySelectorAll("[data-qty]").forEach(i => i.onchange = () => { const v = parseFloat(i.value); if (v >= 0) setQty(i.dataset.qty, v); });
+  box.querySelectorAll("[data-del]").forEach(b => b.onclick = () => setQty(b.dataset.del, 0));
+  box.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
+    try { await navigator.clipboard.writeText(orderText(p.groups[+b.dataset.copy])); toast("Скопировано: вставьте в сообщение поставщику"); }
+    catch (e) { toast("Не удалось скопировать", 5000); }
+  });
+  box.querySelectorAll("[data-share]").forEach(b => b.onclick = () => navigator.share({ text: orderText(p.groups[+b.dataset.share]) }).catch(() => {}));
+  if (!quiet) box.scrollIntoView({ behavior: "smooth", block: "start" });
+}
 function drawAnswer(r) {
+  if (r.type === "moves" || r.type === "why") return drawMoves(r);
+  if (r.type === "purchase") return drawPurchase(r);
+  if (r.type === "note" || r.type === "choose") return drawNote(r);
   const groups = r.groups.map(g => `<div><h2 style="margin:6px 0">${esc(g.kind)} · ${g.items.length}</h2>${rows(g.items)}</div>`).join("");
   const flt = { "мало": "Только то, что заканчивается.", "минус": "Только то, что в минусе или закончилось." }[r.filter] || "";
   document.getElementById("answer").innerHTML = `<div class="card">
