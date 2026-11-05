@@ -387,7 +387,7 @@ function financeView(r) {
         r.advance.map(a => [a.name, a.sum, a.issued, a.returned, a.last]), "Подотчётных денег нет.")}</div>
     <div class="card"><h2>Отмены чеков</h2>
       <p class="muted" style="margin:0">Всего ${r.cancels.count} на ${rub(r.cancels.sum)}. Перебиты с изменённой суммой: ${r.cancels.changed_count} на ${rub(r.cancels.changed_sum)}. Без новой оплаты: ${r.cancels.unpaid_count} на ${rub(r.cancels.unpaid_sum)}.</p>
-      ${finTable([["Кассир", "text"], ["Отмен", "text"], ["Сумма", "rub"], ["Без новой оплаты", "rub"], ["Спустя час и позже", "text"]], r.cancels.by_cashier.map(c => [c.name, c.count, c.sum, c.unpaid, c.late]), "Отмен не было.")}
+      ${finTable([["Кассир", "text"], ["Отмен", "text"], ["Сумма", "rub"], ["Без новой оплаты", "rub"], ["Спустя час и позже", "text"], ["Подтвердил сам", "text"]], r.cancels.by_cashier.map(c => [c.name, c.count, c.sum, c.unpaid, c.late, c.self]), "Отмен не было.")}
       <p class="muted" style="margin:0">Новой оплатой считается та же сумма в течение 15 минут после отмены или похожая (±30%) в течение 5 минут.</p></div>
     <div class="card"><h2>Кассовые смены</h2>
       ${finTable([["Касса", "text"], ["Смен", "text"], ["Наличные", "rub"], ["Карты", "rub"], ["Доля наличных", "text"]],
