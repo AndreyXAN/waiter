@@ -17,7 +17,9 @@
     CABINET_DATA                папка базы и меню, по умолчанию ./cabinet_data
     PUBLIC_URL                  внешний адрес (https://...), для ссылок-приглашений
     WAITER_SERVER_DIR           папка сервера Кати (menu_logic.py), по умолчанию ../server
+    FINANCE_OWNER_EMAIL, IIKO_SERVER_*  раздел «Финансы»: только для одного человека, см. finance.py
 """
+import datetime
 import json
 import os
 import re
@@ -36,6 +38,11 @@ try:
 except ImportError:     # старый скрипт автообновления ставит только прежний список файлов кабинета, без iiko.py
     iiko = None
 
+try:
+    import finance
+except ImportError:     # старый скрипт автообновления ещё не ставит finance.py: раздел просто закрыт
+    finance = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST = os.environ.get("CABINET_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CABINET_PORT", "8770"))
@@ -53,6 +60,9 @@ LOGIN_LIMIT = (10, 900)     # не больше 10 неудачных попыт
 
 store = None
 IIKO = None             # клиент iiko (только чтение); создаётся по ключам из окружения, проверка подставляет свой
+FINANCE = None          # финансы (только чтение, цифры только в памяти); проверка подставляет свой сервер iiko
+FINANCE_REFRESH_GAP = 60     # «Обновить данные» не чаще раза в минуту: каждый поход в iiko занимает лицензию
+finance_refreshed = [0.0]
 
 
 def log(*args):
@@ -114,6 +124,19 @@ def iiko_client():
     if IIKO is None:
         IIKO = (iiko and iiko.from_env()) or False
     return IIKO or None
+
+
+def finance_open(user):
+    """Открыт ли раздел «Финансы» этому человеку. Единственная проверка доступа к финансам."""
+    return bool(finance and finance.allowed(user))
+
+
+def finance_reports():
+    global FINANCE
+    if FINANCE is None:
+        server = finance.from_env()
+        FINANCE = finance.Finance(server) if server else False
+    return FINANCE or None
 
 
 def iiko_hall(name):
@@ -314,7 +337,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, {
                 "user": {"id": user["id"], "email": user["email"], "name": user["name"], "is_super": bool(user["is_super"])},
                 "restaurants": [public_restaurant(r, r["role"] or "super") for r in store.restaurants_for(user)],
-                "voices": VOICES})
+                "voices": VOICES, "finance": finance_open(user)})
+        if head == "finance" and len(parts) == 1 and method == "GET":
+            return self.api_finance(user)
         if head == "restaurants" and len(parts) == 1:
             if method == "GET":
                 return self.send(HTTPStatus.OK, [public_restaurant(r, r["role"] or "super")
@@ -327,6 +352,31 @@ class Handler(BaseHTTPRequestHandler):
             need(role and store.restaurant(rid), "Нет доступа к этому ресторану.", HTTPStatus.FORBIDDEN)
             return self.api_restaurant(method, user, rid, role, parts[2:])
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def api_finance(self, user):
+        """Финансы: только владелец из настроек сервера. Остальным — как будто такого адреса нет."""
+        if not finance_open(user):
+            log("Финансы: отказано", user["email"], self.client_ip())
+            raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+        reports = finance_reports()
+        need(reports, "Связь с iiko для финансов на сервере не настроена.", HTTPStatus.SERVICE_UNAVAILABLE)
+        try:
+            d_from, d_to = (datetime.date.fromisoformat((self.query.get(k) or [""])[0]) for k in ("from", "to"))
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "Укажите период: from и to в виде ГГГГ-ММ-ДД.")
+        need(abs((d_to - d_from).days) < finance.MAX_DAYS, "Слишком длинный период: не больше %d дней." % finance.MAX_DAYS)
+        refresh = (self.query.get("refresh") or [""])[0] == "1"
+        if refresh:
+            wait = int(FINANCE_REFRESH_GAP - (time.time() - finance_refreshed[0]))
+            need(wait <= 0, "Данные только что обновлялись. Повторите через %d с." % max(wait, 1),
+                 HTTPStatus.TOO_MANY_REQUESTS)
+            finance_refreshed[0] = time.time()
+        log("Финансы: открыл", user["email"], d_from, d_to)      # только кто и какой период, цифры в журнал не пишем
+        try:
+            return self.send(HTTPStatus.OK, reports.report(d_from, d_to, refresh=refresh))
+        except finance.FinanceError as e:
+            log("Финансы: iiko:", e)
+            raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
 
     def api_login(self):
         body = self.json_body()

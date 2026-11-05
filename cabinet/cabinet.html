@@ -86,6 +86,33 @@
   .big { font-size: 18px; padding: 12px 16px; width: 100%; }
   .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
   @media (max-width: 480px) { .stats { grid-template-columns: 1fr 1fr 1fr; } .stat b { font-size: 20px; } }
+  /* раздел «Финансы»: только у владельца */
+  main.wide { max-width: 960px; }
+  .fin { display: grid; gap: 16px; min-width: 0; }
+  .fin .card { min-width: 0; }
+  .fin .stats { grid-template-columns: repeat(3, 1fr); }
+  .fin .stat { min-width: 0; }
+  .fin .stat b { font-size: 21px; white-space: nowrap; }
+  @media (max-width: 560px) { .fin .stats { grid-template-columns: 1fr 1fr; } .fin .stat b { font-size: 17px; } .fin .stat:nth-child(3) { grid-column: 1 / -1; } }
+  .scroll { overflow-x: auto; }
+  table.rep { width: 100%; border-collapse: collapse; font-size: 14px; }
+  table.rep th { text-align: right; color: var(--muted); font-weight: 600; padding: 4px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  table.rep td { text-align: right; padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; white-space: nowrap; }
+  table.rep th.l, table.rep td.l { text-align: left; white-space: normal; min-width: 90px; }
+  table.rep td.flag { background: var(--new); }
+  .note { border-left: 3px solid var(--warn); padding-left: 10px; margin: 0; }
+  .sig { border-top: 1px solid var(--line); padding-top: 8px; }
+  .sig:first-of-type { border-top: 0; padding-top: 0; }
+  .sig > summary, .art > summary { cursor: pointer; display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
+  .sig > summary > span:first-child, .art > summary > span:first-child { flex: 1 1 auto; min-width: 0; }
+  .sig > summary b { font-weight: 600; }
+  .sig > div { margin-top: 8px; display: grid; gap: 8px; }
+  .sum { white-space: nowrap; font-weight: 600; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
+  .dot.bad { background: var(--bad); } .dot.warn { background: var(--warn); }
+  .art { border-top: 1px solid var(--line); padding: 8px 0; }
+  .art .inner { margin-top: 8px; display: grid; gap: 8px; }
+  .art .art { margin-left: 12px; }
 </style>
 </head>
 <body>
@@ -201,8 +228,9 @@ async function showInvite(token) {
 // ---------------------------------------------------------------- список ресторанов
 async function start(openId) {
   try { me = await api("GET", "me"); } catch (e) { return showLogin(); }
-  document.getElementById("who").innerHTML = `${esc(me.user.name || me.user.email)} <button class="small" id="out">Выйти</button>`;
-  document.getElementById("out").onclick = async () => { await api("POST", "logout").catch(() => {}); me = null; showLogin(); };
+  document.getElementById("who").innerHTML = `${me.finance ? `<button class="small" id="fin">Финансы</button>` : ""}${esc(me.user.name || me.user.email)} <button class="small" id="out">Выйти</button>`;
+  if (me.finance) document.getElementById("fin").onclick = () => showFinance();
+  document.getElementById("out").onclick = async () => { await api("POST", "logout").catch(() => {}); me = null; finData = null; app.classList.remove("wide"); showLogin(); };
   const saved = Number(localGet("rid"));
   const target = openId || (me.restaurants.length === 1 && !me.user.is_super ? me.restaurants[0].id : null)
                || (me.restaurants.some(r => r.id === saved) ? saved : null);
@@ -213,7 +241,7 @@ function localGet(k) { try { return localStorage.getItem("cab_" + k); } catch (e
 function localSet(k, v) { try { localStorage.setItem("cab_" + k, v); } catch (e) {} }
 
 function showHome() {
-  cur = null; localSet("rid", "");
+  cur = null; localSet("rid", ""); app.classList.remove("wide"); finData = null;
   const rs = me.restaurants;
   app.innerHTML = `<h1>Рестораны</h1>
     <div class="card"><div class="list">${rs.length ? rs.map(r => `
@@ -240,11 +268,144 @@ function showHome() {
   };
 }
 
+// ---------------------------------------------------------------- финансы (только владелец; цифры нигде не сохраняем)
+let finData = null, finPeriod = null, finSeq = 0;
+const rub = n => Math.round(n || 0).toLocaleString("ru-RU") + " ₽";
+const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+const dmy = s => s ? new Date(s + "T12:00").toLocaleDateString("ru-RU", { day: "numeric", month: "numeric", year: "2-digit" }) : "—";
+const FIN_PERIODS = [["month", "Этот месяц"], ["prevmonth", "Прошлый месяц"], ["month30", "30 дней"], ["days90", "90 дней"], ["week", "7 дней"]];
+const monthName = m => new Date(m + "-15T12:00").toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
+// за что «заработали»: за этот месяц, за целый прошлый месяц или за выбранный период
+function earnedFor(r) {
+  const f = new Date(r.period.from + "T12:00"), t = new Date(r.period.to + "T12:00"), last = new Date(t.getFullYear(), t.getMonth() + 1, 0).getDate();
+  if (f.getDate() !== 1 || f.getMonth() !== t.getMonth() || f.getFullYear() !== t.getFullYear()) return "за период";
+  const name = f.toLocaleDateString("ru-RU", { month: "long" });
+  if (t.getDate() === last) return "за " + name;
+  return r.earned.month_open ? `за этот месяц (${f.getDate()}–${t.getDate()} ${t.toLocaleDateString("ru-RU", { month: "short" })})` : "за период";
+}
+function finRange(kind) {
+  const t = new Date(), d = (y, m, n) => new Date(y, m, n), y = t.getFullYear(), m = t.getMonth(), n = t.getDate();
+  return ({ week: [d(y, m, n - 6), t], month30: [d(y, m, n - 29), t], month: [d(y, m, 1), t], prevmonth: [d(y, m - 1, 1), d(y, m, 0)],
+            days90: [d(y, m, n - 89), t] }[kind] || [d(y, m, 1), t]).map(isoDay);
+}
+async function showFinance(refresh) {
+  if (!finPeriod) finPeriod = finRange(localGet("finp") || "month");
+  const seq = ++finSeq;
+  cur = null;
+  app.classList.add("wide");
+  const pick = FIN_PERIODS.find(([k]) => finRange(k).join() === finPeriod.join());
+  app.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h1>Финансы</h1>
+      <button class="small" id="back">К ресторанам</button></div>
+    <div class="card"><div class="chips">${FIN_PERIODS.map(([k, n]) => `<span class="chip ${pick && pick[0] === k ? "on" : ""}" data-p="${k}">${n}</span>`).join("")}</div>
+      <form id="fp" class="row"><label>С<input type="date" name="from" value="${finPeriod[0]}" required></label>
+        <label>По<input type="date" name="to" value="${finPeriod[1]}" required></label><button>Показать</button></form>
+      <div class="row" style="align-items:center;justify-content:space-between"><span class="muted" id="fupd"></span>
+        <button class="primary" id="frefresh">Обновить данные</button></div></div>
+    <div id="pane" class="fin"><p class="muted">${refresh ? "Забираю свежие данные из iiko…" : "Читаю данные iiko…"}</p></div>`;
+  document.getElementById("back").onclick = showHome;
+  document.getElementById("frefresh").onclick = () => showFinance(true);
+  app.querySelectorAll("[data-p]").forEach(c => c.onclick = () => { localSet("finp", c.dataset.p); finPeriod = finRange(c.dataset.p); showFinance(); });
+  document.getElementById("fp").onsubmit = ev => { ev.preventDefault(); const f = fdata(ev.target); localSet("finp", ""); finPeriod = [f.from, f.to]; showFinance(); };
+  let r;
+  try { r = await api("GET", `finance?from=${finPeriod[0]}&to=${finPeriod[1]}${refresh ? "&refresh=1" : ""}`); }
+  catch (e) { if (seq === finSeq) document.getElementById("pane").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; return; }
+  if (seq !== finSeq || !document.getElementById("fupd")) return;      // пока читали, выбрали другой период или ушли со страницы
+  finData = r;
+  if (refresh) toast("Данные обновлены из iiko");
+  const upd = new Date(r.updated * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  document.getElementById("fupd").textContent = `Данные iiko на ${upd}. Обновляются раз в 10 минут.`;
+  document.getElementById("pane").innerHTML = financeView(r);
+}
+function finTable(cols, rows, empty) {
+  if (!rows.length) return `<p class="muted">${empty || "Нет."}</p>`;
+  const cell = (v, c) => c[1] === "rub" ? `<td>${rub(v)}</td>` : c[1] === "date" ? `<td>${dmy(v)}</td>` : `<td class="l">${esc(v ?? "—")}</td>`;
+  return `<div class="scroll"><table class="rep"><tr>${cols.map(c => `<th class="${c[1] === "text" ? "l" : ""}">${esc(c[0])}</th>`).join("")}</tr>
+    ${rows.map(r => `<tr>${r.map((v, i) => cell(v, cols[i])).join("")}</tr>`).join("")}</table></div>`;
+}
+function finDelta(a, lessIsGood) {
+  if (a.delta === null || a.delta === undefined) return "";
+  const good = lessIsGood ? a.delta < 0 : a.delta > 0;
+  return `<span class="${!a.delta ? "muted" : good ? "good" : "bad"}">${a.delta > 0 ? "+" : ""}${a.delta}%</span>`;
+}
+function financeView(r) {
+  const stat = (v, name) => `<div class="stat"><b>${v}</b><span class="muted">${name}</span></div>`;
+  const KIND = { cash: "Касса", bank: "Счёт", acquiring: "Эквайринг" };
+  const signals = r.signals.map(s => `<details class="sig"${s.level === "bad" ? " open" : ""}>
+      <summary><span><i class="dot ${s.level}"></i><b>${esc(s.title)}</b></span>${s.sum !== null ? `<span class="sum">${rub(s.sum)}</span>` : ""}</summary>
+      <div><span class="muted">${esc(s.text)}</span>${s.rows.length ? finTable(s.cols, s.rows) : ""}
+        ${s.rows_total > s.rows.length ? `<span class="muted">Показано ${s.rows.length} из ${s.rows_total}.</span>` : ""}</div></details>`).join("");
+  const ops = a => a.ops.length ? finTable([["Дата", "date"], ["Кому", "text"], ["Комментарий", "text"], ["Вид", "text"], ["Сумма", "rub"]],
+      a.ops.map(o => [o.date, o.who, o.comment, o.type, o.sum])) + (a.ops_total > a.ops.length ? `<span class="muted">Показаны крупнейшие ${a.ops.length} из ${a.ops_total}.</span>` : "")
+    : `<span class="muted">Расход считается автоматически по продажам: отдельных операций нет.</span>`;
+  const blocks = r.blocks.map(b => `<details class="art"><summary><span><b>${esc(b.name)}</b> <span class="muted">${b.share}% выручки</span></span>
+      <span class="sum">${rub(b.sum)} ${r.compare ? finDelta(b, true) : ""}</span></summary>
+      <div class="inner">${b.articles.map(a => `<details class="art"><summary><span>${esc(a.name)}${a.grew ? ` <span class="warn">· выросла</span>` : ""} <span class="muted">${a.share}%</span></span>
+        <span class="sum">${rub(a.sum)} ${r.compare ? finDelta(a, true) : ""}</span></summary>
+        <div class="inner">${r.compare ? `<span class="muted">В среднем за ${r.period.days} дн. раньше: ${rub(a.base)}</span>` : ""}${ops(a)}</div></details>`).join("")}</div></details>`).join("");
+  const p = r.position, e = r.earned, approx = v => v ? "≈ " : "";
+  const startOf = test => r.accounts.filter(a => test(a.kind)).reduce((s, a) => s + a.start, 0);
+  const moneyLines = [["В кассах", startOf(k => k === "cash"), r.money.cash], ["На счетах и эквайринге", startOf(k => k !== "cash"), r.money.bank]];
+  const posLine = x => `<tr><td class="l">${esc(x.name)}${x.items_total ? `<details class="art"><summary><span class="muted">Кто (${x.items_total})</span></summary>
+      <div class="inner">${finTable([["Кто", "text"], ["Сумма", "rub"]], x.items.map(i => [i.name, i.sum]))}${x.items_total > x.items.length ? `<span class="muted">Показано ${x.items.length} из ${x.items_total}.</span>` : ""}</div></details>` : ""}</td>
+      <td>${x.start === null ? "" : rub(x.start)}</td><td>${x.estimate ? "≈ " : ""}${rub(x.sum)}</td></tr>`;
+  const posTable = (title, rows, total, big) => `<div class="scroll"><table class="rep"><tr><th class="l">${title}</th><th>На начало</th><th>На конец</th></tr>
+      ${rows.join("") || `<tr><td class="l muted">Нет</td><td></td><td></td></tr>`}
+      <tr><td class="l"><b>Итого</b></td><td></td><td><b>${big ? "≈ " : ""}${rub(total)}</b></td></tr></table></div>`;
+  const moneyRows = moneyLines.map(([n, s, v]) => `<tr><td class="l">${n}</td><td>${rub(s)}</td><td>${rub(v)}</td></tr>`);
+  return `<div class="stats">
+      <div class="stat"><b>${rub(p.money)}</b><span class="muted">есть денег</span></div>
+      <div class="stat"><b>${approx(p.pending_salary)}${rub(p.we_owe_total)}</b><span class="muted">мы должны</span></div>
+      <div class="stat"><b class="${e.value < 0 ? "bad" : "good"}">${approx(e.salary)}${rub(e.value)}</b><span class="muted">заработали ${esc(earnedFor(r))}</span></div></div>
+    ${e.salary ? `<p class="note muted">По учёту iiko вышло ${rub(e.book)}. Оклады за эти дни iiko ещё не начислила, поэтому вычтена оценка ${rub(e.salary)} по прошлым месяцам: заработок здесь примерный.</p>` : ""}
+    ${e.month_open ? `<p class="note muted">Период ещё идёт: аренду и налоги часто вносят позже, поэтому цифра к концу месяца обычно снижается. Для сравнения смотрите законченные месяцы ниже.</p>` : ""}
+    ${r.reconciled ? "" : `<p class="note bad">Обороты и остатки iiko за этот период не сходятся до рубля. Цифрам пока не доверяйте: проверьте в iikoOffice.</p>`}
+    <div class="card"><h2>Есть и должны на ${dmy(r.period.to)}</h2>
+      ${posTable("Есть денег", moneyRows, p.money)}
+      ${posTable("Нам должны", p.to_us.map(posLine), p.to_us_total)}
+      ${posTable("Мы должны", p.we_owe.map(posLine), p.we_owe_total, p.pending_salary)}
+      <p style="margin:0"><b>Если все рассчитаются, останется: ${approx(p.pending_salary)}<span class="${p.net < 0 ? "bad" : "good"}">${rub(p.net)}</span></b></p>
+      <p class="muted" style="margin:0">Это по учёту iiko. Не видны налоги: iiko записывает их при оплате. Не видны и счета, которые ещё не внесли. Товар на складах сюда не входит.</p></div>
+    <div class="card"><h2>Заработали по месяцам</h2>
+      ${finTable([["Месяц", "text"], ["Выручка", "rub"], ["Расходы", "rub"], ["Оклады ещё не начислены (примерно)", "rub"], ["Заработали", "rub"]],
+        r.months.map(m => [monthName(m.month) + (m.open ? " (идёт)" : ""), m.revenue, m.expenses, m.salary, m.earned]), "Нет данных.")}
+      <p class="muted" style="margin:0">Заработали = выручка − все расходы (продукты, зарплата, аренда, налоги…) − оценка окладов. Деньги, которые забрали собственники, сюда не входят: они уже заработаны. Покупка оборудования как актива тоже: это не расход месяца.</p></div>
+    <div class="card"><h2>Что проверить</h2>
+      <p class="note muted">Это не доказательства, а повод посмотреть: у каждого пункта бывает честное объяснение.</p>
+      ${signals || `<p class="muted">Всё спокойно: сигналов нет.</p>`}</div>
+    <div class="card"><h2>Деньги: кассы и счета</h2>
+      ${finTable([["Счёт", "text"], ["Вид", "text"], ["На начало", "rub"], ["Приход", "rub"], ["Расход", "rub"], ["На конец", "rub"], ["Последняя операция", "date"]],
+        r.accounts.map(a => [a.name, KIND[a.kind], a.start, a.in, a.out, a.end, a.last]), "Денег на счетах нет.")}
+      <p class="muted" style="margin:0">Это остатки по учёту iiko, а не из банка: они верны, пока выписки загружены вовремя и наличные пересчитаны.</p></div>
+    <div class="card"><h2>Откуда пришли и куда ушли деньги</h2>
+      ${finTable([["Что", "text"], ["Пришло", "rub"], ["Ушло", "rub"], ["Итог", "rub"]], r.flows.map(f => [f.name, f.in, f.out, f.net]), "Движения нет.")}
+      <p class="muted" style="margin:0">Итого за период: ${rub(r.money.change)}. Перемещения между своими кассами и счетами (${rub(r.internal)}) не показаны: денег от них не прибавляется.</p></div>
+    <div class="card"><h2>Расходы по статьям</h2>
+      ${blocks || `<p class="muted">Расходов нет.</p>`}
+      <p class="muted" style="margin:0">${r.compare ? "Проценты справа — сравнение со средним за 3 прошлых таких же периода." : "Для сравнения статей выберите период от 28 дней: в коротком аренда и налоги то попадают, то нет."} Зарплата начисляется в конце месяца: если конца месяца нет в периоде, расход по ней неполный.</p></div>
+    <div class="card"><h2>Подотчёт: у кого сейчас деньги</h2>
+      ${finTable([["Кто", "text"], ["Держит", "rub"], ["Выдано за период", "rub"], ["Вернул или отчитался", "rub"], ["Последнее движение", "date"]],
+        r.advance.map(a => [a.name, a.sum, a.issued, a.returned, a.last]), "Подотчётных денег нет.")}</div>
+    <div class="card"><h2>Отмены чеков</h2>
+      <p class="muted" style="margin:0">Всего ${r.cancels.count} на ${rub(r.cancels.sum)}. Перебиты с изменённой суммой: ${r.cancels.changed_count} на ${rub(r.cancels.changed_sum)}. Без новой оплаты: ${r.cancels.unpaid_count} на ${rub(r.cancels.unpaid_sum)}.</p>
+      ${finTable([["Кассир", "text"], ["Отмен", "text"], ["Сумма", "rub"], ["Без новой оплаты", "rub"], ["Спустя час и позже", "text"]], r.cancels.by_cashier.map(c => [c.name, c.count, c.sum, c.unpaid, c.late]), "Отмен не было.")}
+      <p class="muted" style="margin:0">Новой оплатой считается та же сумма в течение 15 минут после отмены или похожая (±30%) в течение 5 минут.</p></div>
+    <div class="card"><h2>Кассовые смены</h2>
+      ${finTable([["Касса", "text"], ["Смен", "text"], ["Наличные", "rub"], ["Карты", "rub"], ["Доля наличных", "text"]],
+        r.shifts.registers.map(x => [x.name, x.shifts, x.cash, x.card, x.cash_share + "%"]), "Смен нет.")}
+      <p class="muted" style="margin:0">Заказы, закрытые без оплаты: ${rub(r.shifts.writeoff)}.</p></div>
+    <div class="card"><h2>Самые крупные платежи</h2>
+      ${finTable([["Дата", "date"], ["Со счёта", "text"], ["Кому", "text"], ["Статья", "text"], ["Комментарий", "text"], ["Сумма", "rub"]],
+        r.top_payments.map(p => [p.date, p.from, p.has_who ? p.to : "", p.article, p.comment, p.sum]), "Платежей нет.")}</div>
+    ${r.owners.ops.length ? `<div class="card"><h2>Собственникам и капитал</h2><p class="muted" style="margin:0">Итого: ${rub(r.owners.sum)}. Это не расход ресторана, поэтому в статьи не входит.</p>
+      ${finTable([["Дата", "date"], ["Комментарий", "text"], ["Вид", "text"], ["Сумма", "rub"]], r.owners.ops.map(o => [o.date, o.comment, o.type, o.sum]))}</div>` : ""}`;
+}
+
 // ---------------------------------------------------------------- ресторан
 const TABS = [["overview", "Обзор"], ["tables", "Столы"], ["waiters", "Официанты"], ["menu", "Меню"], ["iiko", "iiko"], ["settings", "Настройки"], ["people", "Доступ"]];
 
 async function openRestaurant(rid, toTab) {
   try { cur = await api("GET", "r/" + rid); } catch (e) { fail(e); return showHome(); }
+  app.classList.remove("wide"); finData = null;
   localSet("rid", rid);
   if (toTab) tab = toTab;
   const many = me.restaurants.length > 1 || me.user.is_super;
