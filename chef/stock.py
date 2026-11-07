@@ -34,6 +34,7 @@ DAYS = 14                    # за сколько дней считаем ср�
 LOW_DAYS = 3                 # «мало» — хватит меньше чем на 3 дня
 HISTORY_DAYS = 120           # движения товара: последний приход ищем за 4 месяца
 INVENTORY_LOOK = 180         # инвентаризации склада ищем за полгода
+IDLE_DAYS = 60               # без движения дольше этого товар нигде не показываем (просьба шефа); вернётся сам с первым приходом или расходом
 PURCHASE_LOOK = 90           # закупка: у кого покупали и сколько расходовали
 GOODS = ("GOODS", "PREPARED")  # товары и заготовки; блюда меню (DISH) на складе — учётные остатки, шефу не нужны
 # Расход склада: продажи (списание по кассовой смене), акты списания, перемещения на другие склады
@@ -163,20 +164,8 @@ class Server:
                                            {"key": key, "timestamp": now.strftime("%Y-%m-%dT%H:%M:%S")}))
         except ValueError:
             raise StockError("iiko вернула непонятные остатки.")
-        today = now.date()
-        olap = self.call("POST", "/v2/reports/olap", {"key": key}, {
-            "reportType": "TRANSACTIONS", "buildSummary": "false",
-            "groupByRowFields": ["Product.Id", "TransactionType"], "groupByColFields": [],
-            "aggregateFields": ["Amount.Out"],
-            "filters": {"DateTime.DateTyped": {"filterType": "DateRange", "periodType": "CUSTOM",
-                                               "from": (today - datetime.timedelta(days=DAYS)).isoformat(),
-                                               "to": today.isoformat(), "includeLow": True, "includeHigh": False},
-                        "Account.Name": {"filterType": "IncludeValues", "values": [stores[store]]}}})
-        try:
-            moves = json.loads(olap)["data"]
-        except (ValueError, KeyError, TypeError):
-            raise StockError("iiko вернула непонятный отчёт о расходе: %s" % olap[:200])
-        return build(products, balance, moves, store, stores[store], stores)
+        moves = self.olap(key, ["Product.Id", "TransactionType", "DateTime.DateTyped"], IDLE_DAYS)
+        return build(products, balance, moves, store, stores[store], stores, now.date())
 
 
 def num(v):
@@ -186,27 +175,29 @@ def num(v):
         return 0.0
 
 
-def build(products, balance, moves, store_id, store_name, stores=None):
+def build(products, balance, moves, store_id, store_name, stores=None, today=None):
     """Товары склада: остаток, единица, расход в день и на сколько дней хватит; others — остаток на других складах."""
-    amount, out, moved, others = {}, {}, set(), {}
+    today = today or datetime.date.today()
+    since, amount, out, used, seen, others = (today - datetime.timedelta(days=DAYS)).isoformat(), {}, {}, set(), set(), {}
     for r in balance:
         if r.get("store") == store_id:
             amount[r.get("product")] = amount.get(r.get("product"), 0.0) + num(r.get("amount"))
         elif (stores or {}).get(r.get("store")) and num(r.get("amount")):
             others.setdefault(r.get("product"), {})[stores[r["store"]]] = round(num(r.get("amount")), 3)
     for r in moves:
-        pid = r.get("Product.Id")
-        moved.add(pid)
-        if r.get("TransactionType") in OUT_TYPES:
+        pid, when = r.get("Product.Id"), day(r.get("DateTime.DateTyped"))
+        seen.add(pid)
+        # движение — приход или расход с количеством; пересчёт на инвентаризации и нулевые строки iiko не считаются
+        if r.get("TransactionType") != "INVENTORY_CORRECTION" and (num(r.get("Amount.In")) or num(r.get("Amount.Out"))):
+            used.add(pid)
+        if r.get("TransactionType") in OUT_TYPES and since <= when < today.isoformat():
             out[pid] = out.get(pid, 0.0) + num(r.get("Amount.Out"))
     items = []
-    for pid in set(amount) | moved:
+    for pid in used:
         p = products.get(pid)
         if not p or p.get("productType") not in GOODS:
             continue
         a = round(amount.get(pid, 0.0), 3)
-        if not a and pid not in moved:
-            continue
         per_day = out.get(pid, 0.0) / DAYS
         days = round(a / per_day, 1) if per_day > 0 and a > 0 else None
         items.append({"id": pid, "name": re.sub(r"\s+", " ", p.get("name") or "").strip(), "raw": p.get("name") or "",
@@ -215,7 +206,9 @@ def build(products, balance, moves, store_id, store_name, stores=None):
                       "state": "minus" if a < 0 else "zero" if a == 0 else
                                "low" if days is not None and days < LOW_DAYS else "ok"})
     items.sort(key=lambda i: norm(i["name"]))
-    return {"store": store_name, "updated": int(time.time()), "items": items}
+    idle = sum(1 for pid in ({k for k, v in amount.items() if round(v, 3)} | seen) - used
+               if products.get(pid, {}).get("productType") in GOODS)
+    return {"store": store_name, "updated": int(time.time()), "items": items, "idle": idle}
 
 
 class Cache:
@@ -267,6 +260,7 @@ MIN_DAYS = 3                 # расход «с прошлой закупки»
 PIECES = {"шт", "порц", "уп", "упак", "пач", "бут", "бан"}   # такие единицы закупаем целыми
 OTHER_STORE = "С другого склада"
 UNKNOWN = "Поставщик неизвестен"
+MANUAL = "добавлено шефом"
 # слова, которые не отличают один продукт от другого: «Филе кур охл» и «Филе куриное с/м» — похожи
 WEAK = {"охл", "охлажденное", "охлажденный", "охлажденная", "замороженное", "замороженный", "с/м", "см", "п/ф", "пф",
         "кг", "шт", "уп", "для", "без", "свежий", "свежее", "свежая", "вес", "штат", "ассор"}
@@ -520,7 +514,7 @@ def purchase(items, rows, cover, window, since_last, today):
             "per_day": round(per_day, 3), "days": span, "last": last_day, "flags": flags,
             "alt": [w for w in dict.fromkeys(reversed(who)) if w and w != supplier][:3]})
     tail = (OTHER_STORE, UNKNOWN)
-    res = [{"supplier": s, "items": sorted(v, key=lambda i: norm(i["name"]))}
+    res = [{"supplier": s, "cover": cover, "items": sorted(v, key=lambda i: norm(i["name"]))}
            for s, v in sorted(groups.items(), key=lambda kv: (kv[0] in tail, norm(kv[0])))]
     return {"cover": cover, "window": window, "since_last": bool(since_last), "made": today.isoformat(),
             "groups": res, "suppliers": suppliers, "own": own}
@@ -558,7 +552,62 @@ def purchase_edit(p, items, removes=(), sets=()):
                 g = {"supplier": supplier, "items": []}
                 p["groups"].append(g)
             g["items"].append({"id": it["id"], "name": it["name"], "unit": it["unit"], "qty": qty, "stock": it["amount"],
-                               "per_day": 0, "days": 0, "last": "", "flags": ["добавлено шефом"], "alt": []})
+                               "per_day": 0, "days": 0, "last": "", "flags": [MANUAL], "alt": []})
             g["items"].sort(key=lambda i: norm(i["name"]))
     p["groups"] = [g for g in p["groups"] if g["items"]]
     return missing
+
+
+def purchase_set(p, pid, qty):
+    """Шеф поправил строку на экране: новое количество или 0 — убрать. False, если такой строки нет."""
+    for g in p["groups"]:
+        for x in g["items"]:
+            if x["id"] == pid:
+                if qty > 0:
+                    x["qty"] = qty
+                else:
+                    g["items"].remove(x)
+                    p["groups"] = [g for g in p["groups"] if g["items"]]
+                return True
+    return False
+
+
+def purchase_put(p, supplier, row):
+    """Кладёт строку к поставщику; если товар уже был у другого поставщика, переносит."""
+    for g in p["groups"]:
+        g["items"] = [x for x in g["items"] if x["id"] != row["id"]]
+    g = next((g for g in p["groups"] if g["supplier"] == supplier), None)
+    if not g:
+        g = {"supplier": supplier, "cover": p.get("cover"), "items": []}
+        p["groups"].append(g)
+    g["items"].append(row)
+    g["items"].sort(key=lambda i: norm(i["name"]))
+    p["groups"] = [g for g in p["groups"] if g["items"]]
+
+
+def purchase_add(p, items, supplier, name, qty, unit):
+    """Шеф сам добавил позицию к поставщику: товар со склада или любое название (например, то, что давно не покупали)."""
+    name = re.sub(r"\s+", " ", name).strip()
+    it = next((i for i in items if norm(i["name"]) == norm(name)), None)
+    pid = it["id"] if it else "x:" + hashlib.sha1(norm(name).encode()).hexdigest()[:16]
+    purchase_put(p, supplier, {"id": pid, "name": it["name"] if it else name, "unit": it["unit"] if it else unit, "qty": qty,
+                               "stock": it["amount"] if it else None, "per_day": 0, "days": 0, "last": "", "flags": [MANUAL], "alt": []})
+
+
+def purchase_merge(old, new, supplier=None):
+    """Новый расчёт поверх черновика того же дня. С поставщиком — меняется только его список. Что шеф добавил сам, остаётся."""
+    mine = [(g["supplier"], x) for g in old["groups"] for x in g["items"] if MANUAL in x["flags"]]
+    res = new
+    if supplier:
+        res = dict(old, suppliers=new["suppliers"], own=new["own"], groups=[g for g in old["groups"] if g["supplier"] != supplier])
+        res["groups"] += [g for g in new["groups"] if g["supplier"] == supplier]
+        res["groups"].sort(key=lambda g: (g["supplier"] in (OTHER_STORE, UNKNOWN), norm(g["supplier"])))
+    for s, x in mine:
+        purchase_put(res, s, x)
+    return res
+
+
+def vendors(p):
+    """Поставщики, к которым можно составить закупку: все, у кого покупали, и все, кто уже есть в черновике."""
+    names = {v for v in p.get("suppliers", {}).values() if v not in (OTHER_STORE, UNKNOWN)} | {g["supplier"] for g in p["groups"]}
+    return sorted(names, key=lambda s: (s in (OTHER_STORE, UNKNOWN), norm(s)))

@@ -307,15 +307,24 @@ def product_answer(picked, days, want_why, data):
     return {"type": "why" if want_why else "moves", "reports": out, "days": days, "updated": data["updated"]}
 
 
-def new_purchase(query, data):
+def new_purchase(query, data, draft=None, supplier=None):
     cover, window = query.get("cover") or stock.COVER, query.get("window") or stock.WINDOW
     rows = from_iiko(cache().purchase_rows)
-    return stock.purchase(data["items"], rows, cover, window, query.get("since_last"), datetime.date.today())
+    today = datetime.date.today()
+    p = stock.purchase(data["items"], rows, cover, window, query.get("since_last"), today)
+    return stock.purchase_merge(draft, p, supplier) if draft and draft.get("made") == today.isoformat() else p
 
 
 def purchase_view(p):
     """Закупка для экрана: без служебной карты поставщиков."""
-    return {k: v for k, v in p.items() if k != "suppliers"}
+    return dict({k: v for k, v in p.items() if k != "suppliers"}, vendors=stock.vendors(p),
+                fresh=p.get("made") == datetime.date.today().isoformat())
+
+
+def order_amount(body):
+    qty = body.get("qty")
+    need(isinstance(qty, (int, float)) and not isinstance(qty, bool) and 0 <= qty <= 100000, "Неверное количество.")
+    return float(qty)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -450,6 +459,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, {"purchase": purchase_view(p) if p else None})
         if what == "purchase/item" and method == "POST":
             return self.api_purchase_item()
+        if what == "purchase/add" and method == "POST":
+            return self.api_purchase_add()
+        if what == "purchase/new" and method == "POST":
+            return self.api_purchase_new()
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_login(self):
@@ -492,6 +505,7 @@ class Handler(BaseHTTPRequestHandler):
         data = stock_now(refresh)
         kinds = db.kinds()
         return self.send(HTTPStatus.OK, {"store": data["store"], "updated": data["updated"],
+                                         "idle": data.get("idle", 0), "idle_days": stock.IDLE_DAYS,
                                          "items": [dict(i, kind=kinds.get(i["id"], "")) for i in data["items"]]})
 
     def ask(self, question, voice):
@@ -524,7 +538,7 @@ class Handler(BaseHTTPRequestHandler):
             res.update(missing=query["missing"], count=len(picked))
             return res
         if act == "закупка":
-            p = new_purchase(query, data)
+            p = new_purchase(query, data, draft)
             db.save_purchase(self.user["id"], p)
             return {"type": "purchase", "purchase": purchase_view(p), "count": sum(len(g["items"]) for g in p["groups"])}
         if act == "правка":
@@ -552,11 +566,31 @@ class Handler(BaseHTTPRequestHandler):
         body = self.json_body()
         p = db.purchase(self.user["id"])
         need(p, "Закупки нет.", HTTPStatus.NOT_FOUND)
-        qty = body.get("qty")
-        need(isinstance(qty, (int, float)) and not isinstance(qty, bool) and 0 <= qty <= 100000, "Неверное количество.")
-        item = next((i for i in stock_now()["items"] if i["id"] == str(body.get("id") or "")), None)
-        need(item, "Такого товара на складе нет.", HTTPStatus.NOT_FOUND)
-        stock.purchase_edit(p, stock_now()["items"], (), [(item["name"], float(qty))])
+        need(stock.purchase_set(p, str(body.get("id") or ""), order_amount(body)), "Такой строки в закупке нет.", HTTPStatus.NOT_FOUND)
+        db.save_purchase(self.user["id"], p)
+        return self.send(HTTPStatus.OK, {"purchase": purchase_view(p)})
+
+    def api_purchase_add(self):
+        """Шеф сам добавил позицию к выбранному поставщику."""
+        body = self.json_body()
+        p = db.purchase(self.user["id"])
+        need(p, "Закупки нет.", HTTPStatus.NOT_FOUND)
+        supplier, name = str(body.get("supplier") or ""), str(body.get("name") or "").strip()[:100]
+        need(supplier in stock.vendors(p), "Такого поставщика нет.")
+        need(name, "Напишите, что добавить.")
+        qty = order_amount(body)
+        need(qty > 0, "Укажите количество.")
+        stock.purchase_add(p, stock_now()["items"], supplier, name, qty, str(body.get("unit") or "").strip()[:10] or "кг")
+        db.save_purchase(self.user["id"], p)
+        return self.send(HTTPStatus.OK, {"purchase": purchase_view(p)})
+
+    def api_purchase_new(self):
+        """Экран «Закупка»: посчитать заново, всё или только одного поставщика, на сколько дней скажет шеф."""
+        body = self.json_body()
+        draft = db.purchase(self.user["id"])
+        supplier = str(body.get("supplier") or "")
+        need(not supplier or (draft and supplier in stock.vendors(draft)), "Такого поставщика нет.")
+        p = new_purchase({"cover": brain.days_value(body.get("cover"), 60)}, stock_now(), draft, supplier or None)
         db.save_purchase(self.user["id"], p)
         return self.send(HTTPStatus.OK, {"purchase": purchase_view(p)})
 
