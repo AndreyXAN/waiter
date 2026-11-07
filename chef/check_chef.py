@@ -82,6 +82,8 @@ PRODUCTS = [  # id, название (с двойным пробелом, как
     ("p-water", "Вода питьевая", "GOODS", "л"),
     ("p-sugar", "Сахар - песок", "GOODS", "кг"),
     ("p-pf", "Лосось для роллов ПФ", "PREPARED", "кг"),
+    ("p-old", "Киноа давняя", "GOODS", "кг"),
+    ("p-ghost", "Цукини ПФ", "PREPARED", "кг"),
     ("p-dish", "Тирамису", "DISH", "порц"),
     ("p-bar", "Лайм", "GOODS", "кг"),
 ]
@@ -94,16 +96,30 @@ BALANCE = [{"store": KITCHEN, "product": "p-salmon", "amount": 123.344, "sum": 1
            {"store": KITCHEN, "product": "p-cream", "amount": 78.769, "sum": 1},
            {"store": KITCHEN, "product": "p-water", "amount": -32.095, "sum": 1},
            {"store": KITCHEN, "product": "p-pf", "amount": 8.94, "sum": 1},
+           {"store": KITCHEN, "product": "p-old", "amount": 7.2, "sum": 1},
            {"store": KITCHEN, "product": "p-dish", "amount": -3, "sum": 1},
            {"store": BAR, "product": "p-bar", "amount": 7.792, "sum": 1}]
-MOVES = [{"Product.Id": "p-sudak", "TransactionType": "SESSION_WRITEOFF", "Amount.Out": 14.0},   # 1 кг в день: 2 дня
-         {"Product.Id": "p-salmon", "TransactionType": "SESSION_WRITEOFF", "Amount.Out": 28.0},
-         {"Product.Id": "p-salmon", "TransactionType": "INVOICE", "Amount.Out": 0},
-         {"Product.Id": "p-sugar", "TransactionType": "WRITEOFF", "Amount.Out": 1.0}]       # остатка нет, но расходуется
 
 
 def ago(n):
     return (datetime.date.today() - datetime.timedelta(days=n)).isoformat() + "T00:00:00"
+
+
+def olap_row(pid, days, kind, inn=0, out=0):
+    return {"Product.Id": pid, "DateTime.DateTyped": ago(days), "TransactionType": kind, "Amount.In": inn, "Amount.Out": out}
+
+
+MOVES = [olap_row("p-sudak", 3, "SESSION_WRITEOFF", out=14.0),   # 1 кг в день: 2 дня
+         olap_row("p-sudak", 30, "SESSION_WRITEOFF", out=100.0),  # старше 14 дней: в «хватит на» не идёт
+         olap_row("p-sudak", 0, "SESSION_WRITEOFF", out=50.0),    # сегодняшний день неполный: тоже не идёт
+         olap_row("p-salmon", 3, "SESSION_WRITEOFF", out=28.0),
+         olap_row("p-salmon", 3, "INVOICE", inn=5),
+         olap_row("p-sugar", 3, "WRITEOFF", out=1.0),             # остатка нет, но расходуется
+         olap_row("p-salmon2", 40, "INVOICE", inn=8), olap_row("p-ribeye", 59, "INVOICE", inn=16),
+         olap_row("p-wing", 40, "INVOICE", inn=15), olap_row("p-cream", 40, "INVOICE", inn=80),
+         olap_row("p-water", 40, "WRITEOFF", out=3), olap_row("p-pf", 40, "WRITEOFF", out=1),
+         olap_row("p-old", 40, "INVENTORY_CORRECTION", inn=7.2),   # только пересчёт: не движение
+         olap_row("p-ghost", 3, "WRITEOFF")]                       # нулевая строка iiko: не движение
 
 
 def move(name, days, kind, doc="", who=None, to=None, inn=0, out=0):
@@ -308,6 +324,9 @@ def run(port):
     check(st == 200 and r["store"] == "Склад кухня", "остатки отдаются по складу кухни")
     check("Лайм" not in items, "товары бара в кабинет шефа не попадают")
     check("Тирамису" not in items, "блюда меню (учётные остатки) не показываются")
+    check("Киноа давняя" not in items, "только пересчёт за 60 дней — товар скрыт, хотя остаток есть")
+    check("Цукини ПФ" not in items, "нулевые строки iiko — не движение, товар скрыт")
+    check(r.get("idle") == 2 and r.get("idle_days") == 60, "кабинет говорит, сколько товаров скрыто")
     check("Лосось филе ОХ 1,8-2,5 кг" in items, "двойные пробелы в названиях iiko убраны")
     check("Лосось для роллов ПФ" in items, "заготовки (ПФ) показываются")
     check(items.get("Сахар - песок", {}).get("state") == "zero", "товар без остатка, но с расходом виден как «нет»")
@@ -542,6 +561,45 @@ def check_moves(boss, stranger, fake):
     check(st == 400, "отрицательное количество отклонено")
     st, r = boss.call("GET", "purchase")
     check(st == 200 and r["purchase"]["groups"], "закупка сохраняется и открывается снова")
+    check(r["purchase"]["fresh"] and {"ИП Рыбак", "ООО Молоко"} <= set(r["purchase"]["vendors"]), "экран знает всех поставщиков, даже без строк")
+    check("Киноа давняя" not in json.dumps(r["purchase"], ensure_ascii=False), "скрытый товар в закупку не идёт")
+
+    print("Экран закупки")
+    rows_of = lambda r, s: {i["name"]: i for g in r["purchase"]["groups"] if g["supplier"] == s for i in g["items"]}
+    st, r = boss.call("POST", "purchase/new", {})
+    check(st == 200 and rows_of(r, "ИП Рыбак")["Судак"]["qty"] == 5, "закупка считается кнопкой")
+    st, r = boss.call("POST", "purchase/add", {"supplier": "ИП Рыбак", "name": "рибай  прайм", "qty": 4})
+    check(st == 200 and rows_of(r, "ИП Рыбак")["Рибай прайм"]["unit"] == "кг", "шеф добавил товар со склада к выбранному поставщику, единица его")
+    st, r = boss.call("POST", "purchase/add", {"supplier": "ИП Рыбак", "name": "Киноа новая", "qty": 2.5, "unit": "уп"})
+    x = rows_of(r, "ИП Рыбак").get("Киноа новая", {})
+    check(st == 200 and x.get("stock") is None and x.get("unit") == "уп" and x["id"].startswith("x:"), "позиция, которой нет на складе, добавляется")
+    st, r = boss.call("POST", "purchase/item", {"id": x["id"], "qty": 3})
+    check(st == 200 and rows_of(r, "ИП Рыбак")["Киноа новая"]["qty"] == 3, "количество своей позиции правится")
+    for body, why in (({"supplier": "Чужой", "name": "Соль", "qty": 1}, "незнакомый поставщик"),
+                      ({"supplier": "ИП Рыбак", "name": " ", "qty": 1}, "пустое название"),
+                      ({"supplier": "ИП Рыбак", "name": "Соль", "qty": 0}, "нулевое количество")):
+        st, _ = boss.call("POST", "purchase/add", body)
+        check(st == 400, "добавление отклонено: " + why)
+    st, _ = boss.call("POST", "purchase/item", {"id": "нет-такой", "qty": 1})
+    check(st == 404, "правка несуществующей строки отклонена")
+    st, r = boss.call("POST", "purchase/item", {"id": "p-water", "qty": 33})
+    st, r = boss.call("POST", "purchase/new", {"supplier": "ИП Рыбак", "cover": 3})
+    rb = rows_of(r, "ИП Рыбак")
+    check(st == 200 and rb["Судак"]["qty"] == 1 and "Киноа новая" in rb, "пересчёт поставщика на 3 дня: своя позиция шефа осталась")
+    check([g["cover"] for g in r["purchase"]["groups"] if g["supplier"] == "ИП Рыбак"] == [3], "у поставщика свой срок")
+    check(rows_of(r, "ООО Молоко")["Вода питьевая"]["qty"] == 33, "другого поставщика пересчёт не тронул")
+    st, r = boss.call("POST", "purchase/new", {"supplier": "Чужой"})
+    check(st == 400, "пересчёт незнакомого поставщика отклонён")
+    st, r = boss.call("POST", "purchase/new", {})
+    check("Киноа новая" in rows_of(r, "ИП Рыбак") and rows_of(r, "ООО Молоко")["Вода питьевая"]["qty"] != 33, "полный пересчёт: своя позиция на месте, остальное заново")
+    st, r2 = boss.call("POST", "purchase/add", {"supplier": "ООО Молоко", "name": "Киноа новая", "qty": 1})
+    check("Киноа новая" not in rows_of(r2, "ИП Рыбак") and "Киноа новая" in rows_of(r2, "ООО Молоко"), "позиция у другого поставщика переносится, а не двоится")
+    old = chef.db.purchase(1)
+    chef.db.save_purchase(1, dict(old, made="2000-01-01"))
+    st, r = boss.call("GET", "purchase")
+    check(st == 200 and r["purchase"]["fresh"] is False, "вчерашняя закупка помечена как устаревшая")
+    st, r = boss.call("POST", "purchase/new", {})
+    check("Киноа новая" not in json.dumps(r, ensure_ascii=False), "новый день: своя позиция вчерашней закупки не переносится")
     check(stock.order_qty(1.01, "кг") == 1.1 and stock.order_qty(1.01, "шт") == 2 and stock.order_qty(2, "кг") == 2, "округление вверх: штуки целыми, вес до десятых")
     check(all(p in stock.READ_ONLY_PATHS for p in fake.paths), "и здесь в iiko ушли только запросы на чтение")
     print("Без ИИ")
