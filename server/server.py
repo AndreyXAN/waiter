@@ -3669,6 +3669,7 @@ DEVICES_PAGE = r'''<!doctype html>
         <button data-cmd="/noise">Шум зала</button>
         <button data-cmd="/mic 20">Тест микрофонов 20 с</button>
         <button data-cmd="/touch">Тест сенсора</button>
+        <button data-cmd="/touchcal">Перекалибровать сенсор</button>
         <button data-cmd="/say">Сказать фразу</button>
         <button data-cmd="/stop">Стоп</button>
         <button data-cmd="/ota">Проверить обновление</button>
@@ -3683,6 +3684,15 @@ DEVICES_PAGE = r'''<!doctype html>
         <button data-set="sens">Сохранить</button>
         <label>MIC_SHIFT <input id="s_mic" class="num" type="number" min="10" max="20"></label>
         <button data-set="micshift">Сохранить</button>
+      </div>
+      <div class="row">
+        <b>Светодиоды</b>
+        <label>GPIO10 <input id="s_led1" type="range" min="0" max="100" step="5"> <span id="v_led1"></span></label>
+        <label>GPIO11 <input id="s_led2" type="range" min="0" max="100" step="5"> <span id="v_led2"></span></label>
+        <button data-cmd="/led 0">Выкл</button>
+        <button data-cmd="/led 25">25%</button>
+        <button data-cmd="/led 50">50%</button>
+        <button data-cmd="/led 100">100%</button>
       </div>
       <div class="row">
         <input id="cmd" placeholder="Команда (/vol 70) или вопрос помощнику" style="flex:1;min-width:200px">
@@ -3731,7 +3741,8 @@ const NAMES = [
   ["noise", "Шум зала", (v, s) => v + " дБ (тихо " + s.noise_q + ", шумно " + s.noise_l + ")"],
   ["selftest", "Самопроверка", (v) => /НЕТ|не дали/.test(v) ? '<span class="bad">' + esc(v) + "</span>" : esc(v)],
   ["vol", "Громкость", (v, s) => v + "%" + (s.vol_now !== undefined ? " в шумном зале" : "")],
-  ["mic_shift", "MIC_SHIFT", (v, s) => v + ", микрофонов " + s.mics],
+  ["mic_shift", "MIC_SHIFT", (v, s) => v + ", микрофонов " + s.mics + (s.mic_sd !== undefined ? ", SD на GPIO" + s.mic_sd : "")],
+  ["led1", "Светодиоды", (v, s) => "GPIO10 " + v + "%, GPIO11 " + s.led2 + "%"],
   ["sens", "Сенсор", (v, s) => "×" + v + (s.touch_base !== undefined ? ", ноль " + s.touch_base + ", сейчас " + s.touch_now : "")],
 ];
 function dur(s) { s = +s; const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return (d ? d + " д " : "") + (d || h ? h + " ч " : "") + m + " мин"; }
@@ -3764,6 +3775,12 @@ function renderStatus() {
     '<div class="muted">обновлено ' + ago(d.status_at) + "</div>";
   for (const [id, k] of [["s_vol", "vol"], ["s_volmin", "vol_min"], ["s_sens", "sens"], ["s_mic", "mic_shift"]])
     if (document.activeElement !== $(id) && s[k] !== undefined) $(id).value = s[k];
+  for (const n of ["1", "2"]) {
+    const el = $("s_led" + n), v = s["led" + n];
+    el.disabled = !canCmd || !d.online || v === undefined;
+    if (v !== undefined && document.activeElement !== el) { el.value = v; $("v_led" + n).textContent = v + "%"; }
+    if (v === undefined) $("v_led" + n).textContent = "нет в прошивке";
+  }
   for (const b of document.querySelectorAll("#detail button")) b.disabled = !canCmd || !d.online;
   $("ro").style.display = canCmd ? "none" : "block";
 }
@@ -3790,6 +3807,10 @@ for (const b of document.querySelectorAll("[data-set]")) b.onclick = () => {
   const id = { vol: "s_vol", volmin: "s_volmin", sens: "s_sens", micshift: "s_mic" }[b.dataset.set];
   sendCmd("/" + b.dataset.set + " " + $(id).value);
 };
+for (const n of ["1", "2"]) {
+  $("s_led" + n).oninput = () => { $("v_led" + n).textContent = $("s_led" + n).value + "%"; };
+  $("s_led" + n).onchange = () => sendCmd("/led " + $("s_led1").value + " " + $("s_led2").value);
+}
 $("cmdsend").onclick = () => { sendCmd($("cmd").value); $("cmd").value = ""; };
 $("cmd").addEventListener("keydown", (e) => { if (e.key === "Enter") $("cmdsend").onclick(); });
 $("keyshow").onchange = () => { $("keyinput").type = $("keyshow").checked ? "text" : "password"; };
