@@ -42,6 +42,8 @@
   ПОДКЛЮЧЕНИЕ (два микрофона на одних проводах):
     INMP441 №1: VDD->3V3, GND->GND, SCK->GPIO4, WS->GPIO5, SD->GPIO6, L/R->GND   (левый канал)
     INMP441 №2: VDD->3V3, GND->GND, SCK->GPIO4, WS->GPIO5, SD->GPIO6, L/R->3V3   (правый канал)
+    SD на другой ножке (плата «тест 3» с микрофонами снизу: GPIO18): один раз команда /micsd 18, плата перезагрузится.
+    Светодиоды: ШИМ на GPIO10 и GPIO11, яркость командой /led или ползунками на странице платы.
     Микрофоны лучше разнести на 4-7 см друг от друга, отверстиями в одну сторону.
     Усилитель MAX98357A и кнопка — как раньше (BCLK 15, LRC 16, DIN 17, кнопка GPIO7 на GND).
 
@@ -147,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 6
+#define FW_VERSION 7
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -186,9 +188,17 @@ float TOUCH_SENS          = 1.15;    // только для типа 2: во с�
 // =====================================================================
 
 // ---------- Пины ----------
-const int MIC_SCK = 4, MIC_WS = 5, MIC_SD = 6;        // оба INMP441
+const int MIC_SCK = 4, MIC_WS = 5;                   // оба INMP441
+int MIC_SD = 18;                                      // данные микрофонов (на плате «тест 3» GPIO18). Хранится в памяти платы: команда /micsd 18 и перезагрузка.
+                                                     // Плата «тест 3» с микрофонами снизу: SD проводом на GPIO18, а дорожка GPIO6
+                                                     // там стала землёй микрофонов. Одна прошивка подходит всем платам: сервер
+                                                     // раздаёт её всем столам, а ножку каждая плата помнит сама.
 const int SPK_BCLK = 15, SPK_LRC = 16, SPK_DIN = 17;  // MAX98357A
 const int BTN_PIN = 7;                                // GPIO7 = сенсорный канал T7 у ESP32-S3
+const int LED_PINS[2] = {10, 11};                     // управление светодиодами (плата «тест 3»: H2-5 = GPIO10, H2-6 = GPIO11)
+const bool LED_INVERT = false;                        // true, если светодиод горит при 0 на выводе (0% и 100% поменяются местами)
+const uint32_t LED_FREQ = 20000;                      // ШИМ 20 кГц: не слышно и не мерцает на камеру
+int ledPct[2] = {50, 50};                             // яркость, %. 50 = половина мощности. Команда /led, кнопки на странице
 
 // ---------- Звук ----------
 const uint32_t SAMPLE_RATE = 16000;
@@ -300,11 +310,35 @@ void btnSetup() {
     // запоминаем показание без касания (в этот момент кнопку не трогать)
     // первые замеры после включения врут (в логе было 150-800 тысяч при настоящих ~20 тысячах): пропускаем их
     for (int i = 0; i < 40; i++) { touchRead(BTN_PIN); delay(10); }
-    uint64_t sum = 0;
-    for (int i = 0; i < 32; i++) { sum += touchRead(BTN_PIN); delay(5); }
-    touchBase = sum / 32;
-    Log.printf("Сенсор: показание без касания %u, порог %u\n", (unsigned)touchBase, (unsigned)(touchBase * TOUCH_SENS));
+    touchCalibrate();
   }
+}
+
+// Замер «без касания». Повторяется командой /touchcal и после смены яркости светодиодов:
+// ШИМ светодиодов рядом с проводом сенсора меняет его показания
+void touchCalibrate() {
+  if (BUTTON_TYPE != 2) return;
+  uint64_t sum = 0;
+  for (int i = 0; i < 32; i++) { sum += touchRead(BTN_PIN); delay(5); }
+  touchBase = sum / 32;
+  Log.printf("Сенсор: показание без касания %u, порог %u\n", (unsigned)touchBase, (unsigned)(touchBase * TOUCH_SENS));
+}
+
+// ---------- Светодиоды (ШИМ на GPIO10 и GPIO11) ----------
+void ledApply(int i) {
+  int pct = constrain(ledPct[i], 0, 100);
+  uint32_t duty = (uint32_t)pct * 1023 / 100;
+  if (LED_INVERT) duty = 1023 - duty;
+  ledcWrite(LED_PINS[i], duty);
+}
+
+void ledSetup() {
+  for (int i = 0; i < 2; i++) {
+    ledPct[i] = constrain(prefs.getInt(i ? "led2" : "led1", ledPct[i]), 0, 100);
+    if (!ledcAttach(LED_PINS[i], LED_FREQ, 10)) Log.printf("Светодиоды: GPIO%d не запустился\n", LED_PINS[i]);
+    ledApply(i);
+  }
+  Log.printf("Светодиоды: GPIO%d %d%%, GPIO%d %d%%\n", LED_PINS[0], ledPct[0], LED_PINS[1], ledPct[1]);
 }
 
 bool btnDown() {
@@ -1130,7 +1164,9 @@ void micMeter(int seconds) {
 //   /selftest — тон 1 кГц: слышат ли его микрофоны (то же делается при включении)
 //   /tone     — тестовый сигнал (проверить громкость и хрип динамика)
 //   /mic      — минуту показывать уровни обоих микрофонов рядом (/mic 120 — две минуты)
-//   /touch    — показания сенсорной кнопки (подобрать TOUCH_SENS)
+//   /touch    — показания сенсорной кнопки (подобрать TOUCH_SENS);  /touchcal — заново замерить «без касания»
+//   /led 50   — яркость светодиодов GPIO10 и GPIO11, %;  /led 30 70 — каждой линии отдельно
+//   /micsd 18 — ножка данных микрофонов (6 или 18), запоминается, плата перезагружается
 //   /say      — сервер озвучит длинную фразу (приветствие гостей) — проверка громкости речи
 //   /fw       — версия прошивки и состояние обновления
 //   /status   — состояние платы (связь, память, сенсор, настройки)
@@ -1175,6 +1211,23 @@ bool handleCommand(String line) {
     printNoise();
     return true;
   }
+  if (line.startsWith("/led")) {
+    // /led 50 — обе линии; /led 30 70 — по отдельности (GPIO10, GPIO11); /led — показать
+    int a = -1, b = -1;
+    int n = sscanf(line.c_str() + 4, "%d %d", &a, &b);
+    if (n >= 1) {
+      if (n == 1) b = a;
+      if (a < 0 || a > 100 || b < 0 || b > 100) { Log.println("Светодиоды: /led 0...100 или /led A B"); return true; }
+      ledPct[0] = a;
+      ledPct[1] = b;
+      for (int i = 0; i < 2; i++) ledApply(i);
+      prefs.putInt("led1", a);
+      prefs.putInt("led2", b);
+      if (state == IDLE) { delay(100); touchCalibrate(); }
+    }
+    Log.printf("Светодиоды: GPIO%d %d%%, GPIO%d %d%%\n", LED_PINS[0], ledPct[0], LED_PINS[1], ledPct[1]);
+    return true;
+  }
   if (line.startsWith("/stop")) { gStopReq = true; return true; }
   if (line.startsWith("/reboot")) {
     Log.println("Перезагрузка по команде");
@@ -1213,6 +1266,19 @@ bool handleCommand(String line) {
   } else if (line.startsWith("/mic")) {
     int sec = line.substring(4).toInt();     // «/mic 120» — две минуты; просто «/mic» — минута
     micMeter(sec > 0 ? sec : 60);
+  } else if (line.startsWith("/micsd")) {
+    // ножка данных микрофонов: 6 (обычная разводка) или 18 (плата «тест 3» с микрофонами снизу)
+    int v = line.substring(6).toInt();
+    if (v != 6 && v != 18) { Log.printf("Ножка SD микрофонов сейчас GPIO%d. Сменить: /micsd 6 или /micsd 18\n", MIC_SD); return true; }
+    prefs.putInt("micsd", v);
+    Log.printf("Ножка SD микрофонов: GPIO%d. Перезагружаюсь\n", v);
+    uint32_t t = millis();
+    while (millis() - t < 800) { ws.loop(); logPump(); delay(10); }
+    ESP.restart();
+  } else if (line.startsWith("/touchcal")) {
+    Log.println("Перекалибровка сенсора: не касайтесь его");
+    delay(300);
+    touchCalibrate();
   } else if (line.startsWith("/touch")) {
     touchMeter();
   } else if (line.startsWith("/say")) {
@@ -1240,7 +1306,7 @@ bool handleCommand(String line) {
     }
   } else {
     Log.println("Команды: /status, /vol N, /volmin N, /autovol on|off, /noise, /noiseq Т Ш, /selftest, /tone, /mic [с], "
-                "/touch, /sens X, /micshift N, /say, /fw, /ota, /lamp, /unpair, /stop, /reboot");
+                "/touch, /touchcal, /sens X, /micshift N, /led N [N2], /micsd 6|18, /say, /fw, /ota, /lamp, /unpair, /stop, /reboot");
   }
   return true;
 }
@@ -1571,13 +1637,14 @@ String statusJson() {
   j += ",\"heap\":" + String(ESP.getFreeHeap()) + ",\"heap_min\":" + String(ESP.getMinFreeHeap());
   j += ",\"psram\":" + String(ESP.getFreePsram());
   j += ",\"temp\":" + String(temperatureRead(), 1);
-  j += ",\"vol\":" + String(playVolume) + ",\"mic_shift\":" + String(MIC_SHIFT) + ",\"mics\":" + String(MIC_COUNT);
+  j += ",\"vol\":" + String(playVolume) + ",\"mic_shift\":" + String(MIC_SHIFT) + ",\"mics\":" + String(MIC_COUNT) + ",\"mic_sd\":" + String(MIC_SD);
   j += ",\"vol_now\":" + String(volumeNow()) + ",\"vol_min\":" + String(volQuiet) + ",\"autovol\":" + (autoVol ? "true" : "false");
   if (!isnan(noiseDb)) j += ",\"noise\":" + String(noiseDb, 1);
   j += ",\"noise_q\":" + String(noiseQuietDb, 0) + ",\"noise_l\":" + String(noiseLoudDb, 0);
   if (selfTestText.length()) { j += ",\"selftest\":"; jsonStr(j, selfTestText.c_str()); }
   j += ",\"button\":" + String(BUTTON_TYPE) + ",\"sens\":" + String(TOUCH_SENS, 2);
   if (BUTTON_TYPE == 2) j += ",\"touch_base\":" + String(touchBase) + ",\"touch_now\":" + String(touchRead(BTN_PIN));
+  j += ",\"led1\":" + String(ledPct[0]) + ",\"led2\":" + String(ledPct[1]);
   j += ",\"ota_lan\":" + String(otaLanOn ? "true" : "false") + ",\"web\":" + String(webOn ? "true" : "false");
   if (otaOfferVer > FW_VERSION) j += ",\"ota_offer\":" + String(otaOfferVer);
   j += "}";
@@ -1651,7 +1718,13 @@ button,input{font:inherit;padding:8px 10px;border-radius:8px;border:1px solid #c
 <div class="c" id="st">…</div>
 <div class="c"><button onclick="c('/status')">Состояние</button><button onclick="c('/tone')">Тест динамика</button>
 <button onclick="c('/mic 20')">Тест микрофонов 20 с</button><button onclick="c('/touch')">Тест сенсора</button>
-<button onclick="c('/stop')">Стоп</button><button onclick="if(confirm('Перезагрузить плату?'))c('/reboot')">Перезагрузить</button><br>
+<button onclick="c('/touchcal')">Перекалибровать сенсор</button>
+<button onclick="c('/stop')">Стоп</button><button onclick="if(confirm('Перезагрузить плату?'))c('/reboot')">Перезагрузить</button></div>
+<div class="c"><b>Светодиоды</b><br>
+<label>GPIO10 <input id="l1" type="range" min="0" max="100" step="5" oninput="l1v.textContent=this.value+'%'" onchange="led()"> <span id="l1v"></span></label><br>
+<label>GPIO11 <input id="l2" type="range" min="0" max="100" step="5" oninput="l2v.textContent=this.value+'%'" onchange="led()"> <span id="l2v"></span></label><br>
+<button onclick="ledAll(0)">Выкл</button><button onclick="ledAll(25)">25%</button><button onclick="ledAll(50)">50%</button><button onclick="ledAll(100)">100%</button></div>
+<div class="c">
 <input id="cmd" placeholder="/vol 70, /sens 1.2, /micshift 15 или вопрос" size="34"><button onclick="c(cmd.value)">Отправить</button></div>
 <pre id="log"></pre>
 <script>
@@ -1659,9 +1732,13 @@ let from=0;const L=document.getElementById('log');
 const names={fw:'прошивка',up:'работает, с',reset:'запуск',state:'сейчас',rssi:'Wi-Fi, дБм',server:'сервер',heap:'память',
 heap_min:'память мин.',psram:'PSRAM',temp:'°C',vol:'громкость',mic_shift:'MIC_SHIFT',sens:'сенсор x',touch_base:'сенсор ноль',touch_now:'сенсор сейчас'};
 async function c(x){if(!x)return;await fetch('/api/cmd?c='+encodeURIComponent(x));}
+const l1=document.getElementById('l1'),l2=document.getElementById('l2'),l1v=document.getElementById('l1v'),l2v=document.getElementById('l2v');
+function led(){c('/led '+l1.value+' '+l2.value);}
+function ledAll(v){l1.value=l2.value=v;l1v.textContent=l2v.textContent=v+'%';led();}
 async function tick(){try{
  const s=await (await fetch('/api/status')).json();let h='';
  for(const k in names)if(k in s)h+='<div><b>'+names[k]+':</b> '+s[k]+'</div>';document.getElementById('st').innerHTML=h;
+ if('led1' in s&&document.activeElement!==l1&&document.activeElement!==l2){l1.value=s.led1;l2.value=s.led2;l1v.textContent=s.led1+'%';l2v.textContent=s.led2+'%';}
  const r=await (await fetch('/api/log?from='+from)).json();
  if(r.lines.length){const end=L.scrollTop+L.clientHeight>=L.scrollHeight-20;L.textContent+=r.lines.join('\n')+'\n';from=r.next;if(end)L.scrollTop=L.scrollHeight;}
 }catch(e){}setTimeout(tick,1500);}
@@ -1805,6 +1882,9 @@ void setup() {
   prefs.begin("waiter", false);
   otaBootCheck();
   loadSettings();
+  MIC_SD = prefs.getInt("micsd", MIC_SD);
+  Log.printf("Микрофоны: SCK GPIO%d, WS GPIO%d, SD GPIO%d\n", MIC_SCK, MIC_WS, MIC_SD);
+  ledSetup();
   btnSetup();
   playVolume = prefs.getInt("vol", playVolume);
   TOUCH_SENS = prefs.getFloat("sens", TOUCH_SENS);     // меняются с панели: /sens, /micshift
