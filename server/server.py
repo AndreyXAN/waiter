@@ -361,6 +361,7 @@ GOODBYE_FILLER = {"не", "надо", "нужно", "больше", "пожал�
                   "да", "вроде", "наверное", "пожалуй", "думаю", "пока", "что", "сейчас", "ничего", "до"}
 YES_ONLY = {"да", "ага", "угу", "можете", "можешь", "можно", "давайте", "давай", "конечно", "есть", "хочу", "хотим"}
 NOT_HEARD = "Простите, не расслышала. Повторите, пожалуйста."
+STOP_REPLY = "Хорошо, замолкаю. Если понадоблюсь, коснитесь светильника."
 NOT_HEARD_MIN_BYTES = 16000   # 0,5 с речи (16 кГц, 16 бит): гость точно что-то сказал
 SHORT_NOISE_BYTES = int(float(os.environ.get("SHORT_NOISE_S", "2")) * 32000)   # короче и без слов: скорее шум,
                                                                              # молча слушаем дальше
@@ -376,6 +377,16 @@ def words(text):
 def is_goodbye(text):
     w = words(text)
     return bool(w) and any(x in GOODBYE_WORDS for x in w) and all(x in GOODBYE_WORDS | GOODBYE_FILLER for x in w)
+
+
+STOP_STEMS = ("стоп", "хватит", "замолч", "помолч", "отстан", "задолбал", "надоел", "заткн", "уймись")
+
+
+def is_stop(text):
+    """«Стоп», «хватит», «задолбала ты»: гость (или тот, кто настраивает светильник) просит замолчать."""
+    w = words(text)
+    return bool(w) and len(w) <= 6 and any(x == "стоп" or x.startswith(STOP_STEMS[1:]) for x in w) and \
+        not any(x.startswith(WAITER_HINTS) for x in w) and "ли" not in w and "?" not in text
 
 
 def is_repeat(text):
@@ -3064,6 +3075,13 @@ async def handle(ws, path=None):
         # «нет» на «подсказать, как оплатить?» и «всё отлично, спасибо» на вопрос об отзыве — не прощание
         has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help") or \
             bool(st_now.get("cart"))
+        if is_stop(heard) and not has_pending_order:
+            # «твою ж мать, стоп» (журнал 09.11): не «Чем могу помочь с меню?», а замолчать до касания
+            log(f"Гость (стол {table}): {heard!r} -> просит замолчать, засыпаю")
+            sessions.add(table, heard, type("R", (), {"intent": "goodbye", "text": STOP_REPLY})())
+            dialog_log(table, "reply", guest=heard, intent="goodbye", reply=STOP_REPLY)
+            await say_and_end(STOP_REPLY, "sleep")
+            return
         if convo["turns"] > 0 and is_goodbye(heard) and not has_pending_order:
             log(f"Гость (стол {table}): {heard!r} -> прощание, засыпаю")
             sessions.add(table, heard, type("R", (), {"intent": "goodbye", "text": FAREWELL})())
