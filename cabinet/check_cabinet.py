@@ -6,16 +6,19 @@
 Запуск:  python3 check_cabinet.py
 """
 import http.client
+import io
 import json
 import os
 import shutil
 import sys
 import tempfile
 import threading
+from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import cabinet          # noqa: E402
+import finance          # noqa: E402
 import iiko             # noqa: E402
 import menu_check       # noqa: E402
 
@@ -256,6 +259,9 @@ def run(port):
     check_iiko(andrey, owner, rid)
     check_iiko_order()
 
+    print("Финансы: только владелец, только чтение")
+    check_finance(port, andrey, owner, admin, stranger)
+
     print("Доступ")
     st, mem = owner.call("GET", "r/%d" % rid)
     owner_id = next(m["id"] for m in mem["members"] if m["role"] == "owner")
@@ -343,6 +349,361 @@ class FakeIiko:
             assert json.loads(req.data) == {"externalMenuId": "55409", "organizationIds": [self.ORG],
                                             "priceCategoryId": "pc1"}, "неверный запрос внешнего меню"
         return io.BytesIO(json.dumps(res).encode())
+
+
+class FakeFinanceIiko:
+    """Подставной сервер iiko (resto API) для финансов. Все имена и суммы выдуманные; записывает все запросы."""
+    MARK = "Секретный-поставщик-для-проверки"
+    CANCEL = "Отмена чека заказа № %d от 05.10.2026 20:00, кассир: Тестовый Кассир_1000041, авторизовал: Тестовый Кассир"
+    CANCEL_OTHER = "Отмена чека заказа № %d от 07.10.2026 12:00, кассир: Тестовый Кассир_1000041, авторизовал: Старший Смены"
+
+    def __init__(self):
+        self.calls = []
+        acc = [("a-bank", "Банк Тест ", "CASH"), ("a-cash", "Касса резерва", "CASH"), ("a-acq", "Денежные средства, эквайринг", "CASH"),
+               ("a-neg", "Касса остатков", "CASH"), ("a-empty", "Денежные средства, наличные", "CASH"),
+               ("a-debt", "Деньги, выданные под отчет", "DEBTS_OF_EMPLOYEES"), ("a-rent", "Арендная плата", "EXPENSES"),
+               ("a-pay", "Задолженность перед поставщиками", "ACCOUNTS_PAYABLE"), ("a-adv", "Авансы поставщиков", "ACCOUNTS_PAYABLE"),
+               ("a-emp", "Текущие расчеты с сотрудниками", "EMPLOYEES_LIABILITY"), ("a-guest", "Депозиты гостей", "CLIENTS_LIABILITY"),
+               ("a-pre", "Предоплата за заказы", "OTHER_CURRENT_LIABILITY"), ("a-loan", "Полученные кредиты", "LONG_TERM_LIABILITY"),
+               ("a-vat", "НДС", "OTHER_CURRENT_LIABILITY"), ("a-transit", "Нераспределенная выручка", "OTHER_CURRENT_LIABILITY")]
+        self.accounts = [{"id": i, "name": n, "type": t} for i, n, t in acc]
+        self.start = [{"account": "a-bank", "sum": 100000}, {"account": "a-cash", "sum": 50000}, {"account": "a-acq", "sum": 10000},
+                      {"account": "a-neg", "sum": -500}, {"account": "a-rent", "sum": 999999},
+                      {"account": "a-pay", "counteragent": "s1", "sum": -7000}, {"account": "a-emp", "counteragent": "e1", "sum": -1000}]
+        self.end = [{"account": "a-bank", "sum": 200000}, {"account": "a-cash", "sum": 95000}, {"account": "a-acq", "sum": 20000},
+                    {"account": "a-neg", "sum": -500}, {"account": "a-debt", "counteragent": "c1", "sum": 10000},
+                    {"account": "a-debt", "counteragent": "c2", "sum": 700}, {"account": "a-rent", "sum": 999999},
+                    {"account": "a-pay", "counteragent": "s1", "sum": -40000}, {"account": "a-adv", "counteragent": "s2", "sum": 15000},
+                    {"account": "a-pay", "counteragent": "s3", "sum": -1000}, {"account": "a-adv", "counteragent": "s3", "sum": 400},
+                    {"account": "a-emp", "counteragent": "e1", "sum": -8000}, {"account": "a-emp", "counteragent": "e2", "sum": 3000},
+                    {"account": "a-guest", "sum": -2000}, {"account": "a-pre", "sum": -300}, {"account": "a-loan", "sum": -50000},
+                    {"account": "a-vat", "sum": -700}, {"account": "a-transit", "sum": -123456}]
+        self.shifts = [
+            {"openDate": "2026-10-05T10:00:00", "sessionStatus": "ACCEPTED", "cashRegNumber": 1, "sessionNumber": 11, "sessionStartCash": 0,
+             "salesCash": 1000, "salesCard": 3000, "payIn": 100, "payOut": 100, "payIncome": -1000, "cashDiff": -1000, "cashRemain": 0,
+             "sumWriteoffOrders": 40},
+            {"openDate": "2026-10-06T10:00:00", "sessionStatus": "ACCEPTED", "cashRegNumber": 2, "sessionNumber": 12, "sessionStartCash": 0,
+             "salesCash": 3000, "salesCard": 1000, "payIn": 0, "payOut": 0, "payIncome": -2500, "cashDiff": -2500, "cashRemain": 0,
+             "sumWriteoffOrders": 0},
+            {"openDate": "2026-10-07T10:00:00", "sessionStatus": "OPEN", "cashRegNumber": 2, "sessionNumber": 13, "cashRemain": None}]
+        bank_days = ["2026-09-%02d" % d for d in range(20, 31)] + ["2026-10-%02d" % d for d in range(1, 11)]
+        self.olap = {
+            "cash_daily": [{"DateTime.DateTyped": d, "Account.Name": "Банк Тест ", "Sum.Incoming": 0, "Sum.Outgoing": 1} for d in bank_days[:11]]
+            + [{"DateTime.DateTyped": "2026-10-01T00:00:00", "Account.Name": "Банк Тест ", "Sum.Incoming": 290000, "Sum.Outgoing": 190000},
+               {"DateTime.DateTyped": "2026-10-10T00:00:00", "Account.Name": "Банк Тест ", "Sum.Incoming": 0, "Sum.Outgoing": 0.0},
+               {"DateTime.DateTyped": "2026-10-20T00:00:00", "Account.Name": "Касса резерва", "Sum.Incoming": 121000, "Sum.Outgoing": 76000},
+               {"DateTime.DateTyped": "2026-10-29T00:00:00", "Account.Name": "Денежные средства, эквайринг", "Sum.Incoming": 300000, "Sum.Outgoing": 290000}],
+            "articles_daily": self.articles(),
+            "accruals": [{"DateTime.DateTyped": d + "T00:00:00", "Sum.Outgoing": v} for d, v in
+                         (("2026-07-31", 300000), ("2026-08-31", 330000), ("2026-09-30", 360000), ("2026-10-02", 3500))],
+            "flows": [self.flow("Касса резерва", "OTHER_CURRENT_LIABILITY", "CASH", 120000, 5000),
+                      self.flow("Денежные средства, эквайринг", "OTHER_CURRENT_LIABILITY", "CARD", 300000, 0),
+                      self.flow("Денежные средства, эквайринг", "CASH", "IMPORTED_BANK_STATEMENT", 0, 290000),
+                      self.flow("Банк Тест ", "CASH", "IMPORTED_BANK_STATEMENT", 290000, 0),
+                      self.flow("Банк Тест ", "ACCOUNTS_PAYABLE", "INVOICE_PAYMENT", 0, 100000),
+                      self.flow("Банк Тест ", "OTHER_EXPENSES", "IMPORTED_BANK_STATEMENT", 0, 40000),
+                      self.flow("Банк Тест ", "EQUITY", "IMPORTED_BANK_STATEMENT", 0, 50000),
+                      self.flow("Касса резерва", "EMPLOYEES_LIABILITY", "PAYOUT", 0, 60000),
+                      self.flow("Касса резерва", "DEBTS_OF_EMPLOYEES", "PAYOUT", 1000, 11000)],
+            "receipts": [
+                self.pay("2026-10-05", "19:00", 1, "CASH", 3000, 0, ""),
+                self.pay("2026-10-05", "20:30", 1, "CASH", 0, 3000, self.CANCEL % 1),     # спустя полтора часа...
+                self.pay("2026-10-05", "20:31", 2, "CARD", 3000, 0, ""),                  # ...и перебит на карту той же суммой
+                self.pay("2026-10-06", "20:00", 3, "CASH", 2000, 0, ""),
+                self.pay("2026-10-06", "20:10", 3, "CASH", 0, 2000, self.CANCEL % 3),     # новой оплаты нет
+                self.pay("2026-10-07", "12:00", 4, "CASH", 1000, 0, ""),
+                self.pay("2026-10-07", "12:05", 4, "CASH", 0, 1000, self.CANCEL_OTHER % 4),
+                self.pay("2026-10-07", "12:08", 5, "CASH", 1100, 0, ""),                  # перебит: добавили блюдо
+                self.pay("2026-10-08", "12:30", 6, "CASH", 5000, 0, ""),
+                self.pay("2026-10-08", "13:00", 6, "CASH", 0, 5000, self.CANCEL % 6),
+                self.pay("2026-10-08", "13:40", 7, "CASH", 5000, 0, "")],                 # слишком поздно: другой гость
+            "money_ops": [
+                self.op("2026-10-10", "Банк Тест ", "ACCOUNTS_PAYABLE", "Поставщики", self.MARK, "оплата", "1", "IMPORTED_BANK_STATEMENT", 30000),
+                self.op("2026-10-12", "Банк Тест ", "ACCOUNTS_PAYABLE", "Поставщики", self.MARK, "оплата", "2", "IMPORTED_BANK_STATEMENT", 30000),
+                self.op("2026-10-25", "Банк Тест ", "ACCOUNTS_PAYABLE", "Поставщики", self.MARK, "оплата", "3", "IMPORTED_BANK_STATEMENT", 30000),
+                self.op("2026-10-11", "Банк Тест ", "ACCOUNTS_PAYABLE", "Поставщики", "ООО Вторая", "часть", "9", "INVOICE_PAYMENT", 5000),
+                self.op("2026-10-11", "Банк Тест ", "ACCOUNTS_PAYABLE", "Поставщики", "ООО Вторая", "часть", "9", "INVOICE_PAYMENT", 5000),
+                *[self.op("2026-10-%02d" % d, "Банк Тест ", "OTHER_EXPENSES", "Развоз персонала", "ООО Такси", "развоз", str(d), "INCOMING_SERVICE_PAYMENT", 5400)
+                  for d in (20, 21, 22, 23)],     # одна сумма снова и снова — регулярный платёж, а не двойной
+                self.op("2026-10-15", "Касса резерва", "EXPENSES", "Прочее", None, None, None, "CUSTOM", 7000),
+                self.op("2026-10-16", "Касса резерва", "EXPENSES", "Прочее", None, "мелочь", None, "CUSTOM", 800),
+                self.op("2026-10-17", "Касса резерва", "DEBTS_OF_EMPLOYEES", "Выручка", "Кассир", "выемка", None, "PAY_COLLECTION", 90000),
+                self.op("2026-10-18", "Банк Тест ", "CASH", "Касса резерва", None, "между счетами", None, "CUSTOM", 11111),
+                self.op("2026-10-19", "Касса резерва", "OTHER_CURRENT_LIABILITY", "Нераспределенная выручка", None, "отмена", None, "CASH", 5000)],
+            "article_ops": [{"DateTime.DateTyped": "2026-10-20T00:00:00", "Account.Name": "Арендная плата", "Counteragent.Name": "ООО Аренда",
+                             "Comment": "за октябрь", "Document": "5", "TransactionType": "INCOMING_SERVICE", "Sum.Incoming": 60000, "Sum.Outgoing": 0}],
+            "owner_ops": [{"DateTime.DateTyped": "2026-10-21T00:00:00", "Account.Name": "Изъятия капитала", "Counteragent.Name": None,
+                           "Comment": "владельцу", "Document": "6", "TransactionType": "IMPORTED_BANK_STATEMENT", "Sum.Incoming": 50000, "Sum.Outgoing": 0}],
+            "advance": [{"Counteragent.Id": "c1", "Counteragent.Name": "Петров Пётр_1000040", "DateTime.DateTyped": "2026-10-02T00:00:00",
+                         "Sum.Incoming": 10000, "Sum.Outgoing": 0}],
+            "names": [{"Counteragent.Id": i, "Counteragent.Name": n} for i, n in
+                      (("s1", "ООО Долг"), ("s2", "ООО Аванс"), ("s3", "ООО Смешанный"), ("e1", "Иванов Иван_1000042"))],
+        }
+
+    @staticmethod
+    def flow(account, contr, kind, i, o):
+        return {"Account.Name": account, "Contr-Account.Type": contr, "TransactionType": kind, "Sum.Incoming": i, "Sum.Outgoing": o}
+
+    @staticmethod
+    def pay(date, time, num, kind, i, o, comment):
+        return {"DateTime.DateTyped": date + "T00:00:00", "DateSecondary.DateTimeTyped": "%sT%s:00.123" % (date, time), "OrderNum": num,
+                "TransactionType": kind, "Comment": comment, "Sum.Incoming": i, "Sum.Outgoing": o}
+
+    @staticmethod
+    def op(date, account, ctype, cname, who, comment, doc, kind, out):
+        return {"DateTime.DateTyped": date + "T00:00:00", "Account.Name": account, "Contr-Account.Type": ctype, "Contr-Account.Name": cname,
+                "Counteragent.Name": who, "Comment": comment, "Document": doc, "TransactionType": kind, "Sum.Incoming": 0, "Sum.Outgoing": out}
+
+    @staticmethod
+    def articles():
+        """Период 01.10–30.10 и три прошлых периода по 30 дней: 01.09, 02.08, 03.07."""
+        rows = []
+
+        def add(date, name, kind, i, o=0):
+            rows.append({"DateTime.DateTyped": date + "T00:00:00", "Account.Name": name, "Account.Type": kind, "Sum.Incoming": i, "Sum.Outgoing": o})
+        for start, chem, rent in (("2026-10-05", 50000, 60000), ("2026-09-05", 20000, 60000), ("2026-08-05", 20000, 60000), ("2026-07-05", 20000, 60000)):
+            add(start, "Торговая выручка", "INCOME", 0, 400000)
+            add(start, "Арендная плата", "EXPENSES", rent)
+            add(start, "Расходы на бытовую химию", "EXPENSES", chem)
+            add(start, "Расход продуктов", "COST_OF_GOODS_SOLD", 100000)
+            add(start, "Иван Петрович", "OTHER_EXPENSES", 1000)
+            add(start, "Зарплата", "EXPENSES", 500 if start.startswith("2026-10") else 300000)
+        add("2026-10-06", "Новая статья", "OTHER_EXPENSES", 25000)
+        add("2026-10-07", "Предоставленные скидки", "INCOME", 10000)
+        add("2026-09-15", "Недостача инвентаризации", "COST_OF_GOODS_SOLD", 4000)
+        return rows
+
+    def __call__(self, req, timeout=None):
+        u = urlparse(req.full_url)
+        path = u.path.split("/resto/api", 1)[1]
+        q = parse_qs(u.query)
+        self.calls.append((req.get_method(), path))
+
+        def ok(data):
+            return io.BytesIO(json.dumps(data).encode() if not isinstance(data, bytes) else data)
+        if path == "/auth":
+            return ok(b"fin-key")
+        assert q.get("key") == ["fin-key"], "запрос без ключа сессии"
+        if path == "/logout":
+            return ok(b"")
+        if path == "/v2/entities/list":
+            return ok(self.accounts)
+        if path == "/v2/reports/balance/counteragents":
+            return ok(self.end if q["timestamp"][0].endswith("T23:59:59") else self.start)
+        if path == "/v2/cashshifts/list":
+            return ok(self.shifts)
+        body = json.loads(req.data)
+        section = next(s for s, (fields, aggs, flt, _) in finance.QUERIES.items()
+                       if fields == body["groupByRowFields"] and all(body["filters"].get(k) == v for k, v in flt.items()))
+        rng = body["filters"]["DateTime.DateTyped"]
+        return ok({"data": [r for r in self.olap[section]
+                            if "DateTime.DateTyped" not in r or rng["from"] <= r["DateTime.DateTyped"][:10] < rng["to"]]})
+
+
+def check_finance(port, andrey, owner, admin, stranger):
+    """Финансы видит только один человек; цифры считаются верно, в iiko только чтение, на диск ничего не попадает."""
+    import datetime as dt
+    store = cabinet.store
+    other_super = Client(port)
+    tok = store.create_invite("second@example.com", "super")
+    st, _ = other_super.call("POST", "invite/accept", {"token": tok, "name": "Второй", "password": "пароль-второго-1"})
+    check(st == 200, "второй суперадминистратор вошёл")
+
+    fake = FakeFinanceIiko()
+    server = finance.from_env({"IIKO_SERVER_URL": "https://iiko.test/resto/", "IIKO_SERVER_LOGIN": "api_reports",
+                               "IIKO_SERVER_PASSWORD": "пароль", "FINANCE_PERSONAL_ACCOUNTS": "Иван Петрович; "})
+    check(server and server.personal == ["Иван Петрович"], "настройки финансов читаются из окружения")
+    server.opener = fake
+    cabinet.FINANCE = finance.Finance(server)
+    url = "finance?from=2026-10-01&to=2026-10-30"
+    was = os.environ.pop("FINANCE_OWNER_EMAIL", None)
+    try:
+        st, _ = andrey.call("GET", url)
+        check(st == 404, "почта владельца не настроена: финансы закрыты даже суперадминистратору")
+        check(fake.calls == [], "закрытый раздел не ходит в iiko")
+        st, me = andrey.call("GET", "me")
+        check(st == 200 and me["finance"] is False, "без настройки кнопки «Финансы» нет")
+
+        os.environ["FINANCE_OWNER_EMAIL"] = " Andrey@Example.com "
+        st, me = andrey.call("GET", "me")
+        check(st == 200 and me["finance"] is True, "владельцу кнопка «Финансы» показывается")
+        for who, client in (("второму суперадминистратору", other_super), ("владельцу ресторана", owner), ("администратору", admin)):
+            st, body = client.call("GET", url)
+            check(st == 404 and "error" in body and "money" not in body, "%s финансы не открываются" % who)
+            st, me = client.call("GET", "me")
+            check(st == 200 and me["finance"] is False, "%s кнопка не показывается" % who)
+        st, _ = stranger.call("GET", url)
+        check(st in (401, 404), "чужому финансы не открываются")
+        anon = Client(port)
+        st, _ = anon.call("GET", url)
+        check(st == 401, "без входа финансы закрыты")
+        check(fake.calls == [], "чужие запросы не дошли до iiko")
+        fake_user = {"email": "andrey@example.com", "is_super": 0}
+        check(not finance.allowed(fake_user, {"FINANCE_OWNER_EMAIL": "andrey@example.com"}), "почта без роли суперадминистратора не подходит")
+        check(not finance.allowed({"email": "", "is_super": 1}, {"FINANCE_OWNER_EMAIL": ""}), "пустая почта не открывает раздел")
+
+        st, r = andrey.call("GET", url)
+        check(st == 200 and r["period"]["days"] == 30, "владелец открыл финансы")
+        if st != 200:
+            return
+        check(r["reconciled"], "начало + приход − расход = конец, а движения сходятся с остатками")
+        check(r["money"] == {"total": 314500, "cash": 94500, "bank": 220000, "change": 155000},
+              "деньги: всего, в кассах, на счетах и эквайринге; статьи и пустые счета не считаются")
+        names = {a["name"]: a for a in r["accounts"]}
+        check("Денежные средства, наличные" not in names and "Арендная плата" not in names and "Банк Тест" in names,
+              "пустые счета скрыты, расходные счета в деньги не попадают, пробелы в названии убраны")
+        check(names["Банк Тест"]["kind"] == "bank" and names["Касса резерва"]["kind"] == "cash"
+              and names["Денежные средства, эквайринг"]["kind"] == "acquiring", "счета разделены на кассы, банк и эквайринг")
+        f = {x["name"]: x for x in r["flows"]}
+        check(r["internal"] == 290000 and f["Собственникам и капитал"]["net"] == -50000 and f["Выручка (за вычетом отмен чеков)"]["net"] == 415000
+              and f["Подотчёт (выдано минус возвращено)"]["net"] == -10000, "движение денег: перемещения между счетами отдельно")
+        check(r["revenue"] == 390000 and r["revenue_base"] == 400000, "выручка за вычетом скидок и средняя за прошлые периоды")
+        b = {x["name"]: x for x in r["blocks"]}
+        check(set(b) == {"Продукты и склад", "Помещение", "Статьи на людей и собственников", "Зарплата и персонал", "Оборудование и хозяйство", "Прочее"},
+              "статьи разбиты по блокам, имена — из настройки")
+        a = {x["name"]: x for bl in r["blocks"] for x in bl["articles"]}
+        check(a["Расходы на бытовую химию"]["grew"] and a["Расходы на бытовую химию"]["delta"] == 150, "рост статьи к среднему за прошлые периоды")
+        check(a["Новая статья"]["grew"] and a["Новая статья"]["delta"] is None and not a["Арендная плата"]["grew"], "новая статья заметна, ровная нет")
+        check(a["Арендная плата"]["ops"][0]["who"] == "ООО Аренда" and a["Арендная плата"]["share"] == 15.4, "у статьи видны операции и доля выручки")
+        check("Недостача инвентаризации" in a and r["expenses"] == 236500 and r["result"] == 153500, "расходы и результат")
+        c = r["cancels"]
+        check(c["count"] == 4 and c["sum"] == 11000 and c["unpaid_count"] == 2 and c["unpaid_cash"] == 7000
+              and [x["num"] for x in c["unpaid_items"]] == [6, 3], "перебитый чек не считается утечкой; без новой оплаты — считается, и поздняя оплата другого гостя не спасает")
+        check(c["changed_count"] == 1 and c["changed_sum"] == 1000, "чек, перебитый с изменённой суммой, виден отдельно")
+        check(c["late_count"] == 1 and c["late_sum"] == 3000 and c["late_items"][0]["gap"] == 90 and c["late_items"][0]["time"] == "05.10 20:30",
+              "отмена спустя час и позже: видно дату, время и сколько минут прошло")
+        check(c["self_count"] == 3 and c["late_items"][0]["auth"] == "Тестовый Кассир", "кассир и подтвердивший разделены, видно, кто подтвердил сам себе")
+        next_day = dict(fake.pay("2026-10-09", "10:18", 9, "CASH", 0, 700, fake.CANCEL % 9), **{"DateSecondary.DateTimeTyped": "2026-10-10T10:18:00"})
+        moved = finance.cancels_of({"receipts": [fake.pay("2026-10-09", "21:00", 9, "CASH", 700, 0, ""), next_day]})
+        check(moved["unpaid_items"][0]["time"] == "10.10 10:18" and moved["unpaid_items"][0]["gap"] == 798,
+              "чек вчерашней смены, отменённый утром: видна настоящая дата отмены")
+        check(c["cash_to_card"] == {"count": 1, "sum": 3000} and c["card_to_cash"] == {"count": 0, "sum": 0}, "смена наличных на карту")
+        check(c["by_cashier"] == [{"name": "Тестовый Кассир", "count": 4, "sum": 11000, "unpaid": 7000, "late": 1, "self": 3}], "отмены по кассирам, имя без номера карты и без «авторизовал»")
+        s = r["shifts"]
+        check(s["closed"] == 2 and [x["sum"] for x in s["diffs"]] == [500] and s["writeoff"] == 40, "cashDiff не принят за недостачу, настоящее расхождение найдено")
+        check([x["cash_share"] for x in s["registers"]] == [25, 75], "наличные и карты по кассам")
+        check([x["num"] for x in s["stuck"]] == [13], "незакрытая старая смена заметна")
+        adv = {x["name"]: x for x in r["advance"]}
+        check(adv["Петров Пётр"]["sum"] == 10000 and adv["Петров Пётр"]["issued"] == 10000 and "Без имени" in adv, "подотчёт: кто сколько держит")
+        sig = {x["title"]: x for x in r["signals"]}
+        check(r["signals"][0]["level"] == "bad" and "Все смены сошлись до рубля" not in sig, "сначала важные сигналы")
+        for title in ("Отмены чеков без новой оплаты", "Кассир сам подтверждает свои отмены", "Чеки отменяют спустя час и позже", "Наличные перебиты на карту", "Расхождения по кассовым сменам", "Смены не приняты", "Минус на счёте",
+                      "Выписка банка давно не загружалась", "Подотчётные деньги без отчёта", "Статьи выросли", "Давно не было инвентаризации",
+                      "Возможные двойные платежи", "Деньги ушли без получателя и комментария", "Ручные проводки"):
+            check(title in sig, "сигнал: " + title)
+        check(sig["Минус на счёте"]["sum"] == -500 and len(sig["Минус на счёте"]["rows"]) == 1, "минус только у счёта, где он и был")
+        dup = sig["Возможные двойные платежи"]["rows"]
+        check(len(dup) == 1 and dup[0][0] == FakeFinanceIiko.MARK and dup[0][2:4] == ["2026-10-10", "2026-10-12"],
+              "двойной платёж: рядом по датам, разные документы; один документ и далёкая дата не считаются")
+        check(sig["Деньги ушли без получателя и комментария"]["sum"] == 7000, "без получателя и комментария")
+        check(sig["Ручные проводки"]["sum"] == 7800 and len(sig["Ручные проводки"]["rows"]) == 1, "ручные проводки: перемещения между счетами не считаются")
+        tops = [p["sum"] for p in r["top_payments"]]
+        check(90000 not in tops and 11111 not in tops and max(tops) == 30000, "в крупных платежах нет выемок и перемещений")
+        check(r["owners"]["sum"] == 50000 and r["salary"] is None, "собственникам отдельно; за сентябрь оклады начислены")
+
+        print("  Есть денег, мы должны, заработали")
+        p = r["position"]
+        owe = {x["name"]: x for x in p["we_owe"]}
+        check(owe["Поставщикам и за услуги"]["sum"] == 40600 and owe["Поставщикам и за услуги"]["start"] == 7000
+              and [i["name"] for i in owe["Поставщикам и за услуги"]["items"]] == ["ООО Долг", "ООО Смешанный"],
+              "поставщикам: минус — мы должны; аванс и долг одного поставщика гасят друг друга; видно на начало и кому")
+        check(owe["Сотрудникам: начислено, но не выдано"]["sum"] == 5000, "сотрудникам: минус по всем вместе, пока оклады не начислены")
+        check(owe["Гостям: депозиты и предоплаты"]["sum"] == 2300 and owe["Кредиты"]["sum"] == 50000 and owe["Налоги и прочие обязательства"]["sum"] == 700,
+              "гости, кредиты, налоги; выручка в пути (нераспределённая) не считается долгом")
+        est = owe["Оклады, которые iiko ещё не начислила (примерно)"]
+        check(est["estimate"] and abs(est["sum"] - 325657.89) < 0.01 and p["pending_salary"] == est["sum"],
+              "оценка окладов: дни после последнего начисления × среднее начисление за день")
+        us = {x["name"]: x for x in p["to_us"]}
+        check(us["Авансы поставщикам"]["sum"] == 15000 and us["Авансы поставщикам"]["items"] == [{"name": "ООО Аванс", "sum": 15000}]
+              and us["Под отчётом у сотрудников"]["sum"] == 10700 and p["to_us_total"] == 25700, "нам должны: авансы и подотчёт")
+        check(p["money"] == 314500 and abs(p["we_owe_total"] - 424257.89) < 0.01 and abs(p["net"] + 84057.89) < 0.01,
+              "есть денег, мы должны и что останется, если все рассчитаются")
+        e = r["earned"]
+        check(e["book"] == 153500 and e["salary"] == est["sum"] and abs(e["value"] + 172157.89) < 0.01 and not e["month_open"],
+              "заработали: видно и по учёту iiko, и с оценкой окладов")
+        m = {x["month"]: x for x in r["months"]}
+        check(list(m) == ["2026-10", "2026-09", "2026-08", "2026-07"] and m["2026-10"]["open"] and not m["2026-09"]["open"], "заработали по месяцам: месяц периода и три прошлых")
+        check(m["2026-09"] == {"month": "2026-09", "revenue": 400000, "expenses": 485000, "salary": 0, "earned": -85000, "open": False},
+              "месяц с начисленным окладом считается без оценки")
+
+        print("  Только чтение и один вход в iiko")
+        check(fake.calls.count(("GET", "/auth")) == 1 and fake.calls.count(("GET", "/logout")) == 1 and fake.calls[-1] == ("GET", "/logout"),
+              "один вход в iiko на отчёт и выход после него")
+        check(all(finance.ALLOWED.get(p) == m for m, p in fake.calls), "в iiko ушли только разрешённые адреса и методы")
+        for method, path in (("POST", "/v2/entities/products/update"), ("POST", "/v2/cashshifts/list"), ("GET", "/employees/save"),
+                             ("POST", "/documents/import/incomingInvoice"), ("PUT", "/v2/reports/olap")):
+            try:
+                server.call(method, path, {"key": "x"})
+                refused = False
+            except finance.WriteRefused:
+                refused = True
+            check(refused, "запрос %s %s в iiko не отправляется" % (method, path))
+        write_words = ("import", "update", "save", "create", "delete", "remove", "edit", "add", "set", "close", "change")
+        check(not [p for p in finance.ALLOWED if any(w in p.lower() for w in write_words)], "в списке адресов iiko только чтение")
+
+        print("  Цифры нигде не сохраняются")
+        leaked = []
+        for folder, _, files in os.walk(cabinet.DATA):
+            for name in files:
+                with open(os.path.join(folder, name), "rb") as fh:
+                    if FakeFinanceIiko.MARK.encode() in fh.read():
+                        leaked.append(name)
+        check(leaked == [], "данные финансов не попали в папку кабинета")
+        n = len(fake.calls)
+        st, _ = andrey.call("GET", url)
+        check(st == 200 and len(fake.calls) == n, "повторный просмотр берётся из памяти, в iiko не ходит")
+        st, _ = andrey.call("GET", url + "&refresh=1")
+        check(st == 200 and len(fake.calls) > n, "«Обновить данные» забирает из iiko заново")
+        st, body = andrey.call("GET", url + "&refresh=1")
+        check(st == 429 and "Повторите" in body.get("error", ""), "обновлять можно не чаще раза в минуту")
+        cabinet.finance_refreshed[0] = 0
+        st, _ = andrey.call("GET", "finance?from=yesterday&to=2026-10-30")
+        check(st == 400, "неверная дата отклоняется")
+        st, _ = andrey.call("GET", "finance?from=2025-01-01&to=2026-10-30")
+        check(st == 400, "слишком длинный период отклоняется")
+
+        print("  Особые случаи")
+        d1, d2 = dt.date(2026, 10, 1), dt.date(2026, 10, 31)
+        raw = server.session(lambda k: finance.fetch_raw(server, k, d1, d2))
+        rep = finance.build(raw, d1, d2, dt.date(2026, 11, 5))
+        check(rep["salary"] == {"month_end": "2026-10-31", "last": "2026-09-30", "estimate": 330000},
+              "оклад за закончившийся месяц не начислен: видно и примерно на сколько занижены расходы")
+        check("Оклады за прошлый месяц ещё не начислены" in {x["title"] for x in rep["signals"]}, "об этом есть сигнал")
+        oct_full = {x["month"]: x for x in rep["months"]}["2026-10"]
+        check(not oct_full["open"] and abs(oct_full["salary"] - 336513.16) < 0.01 and abs(oct_full["earned"] + 183013.16) < 0.01,
+              "законченный месяц без начисления: оклад вычтен по оценке за все его дни")
+        now = finance.build(raw, dt.date(2026, 10, 1), dt.date(2026, 10, 5), dt.date(2026, 10, 5))
+        check(now["earned"]["month_open"] and abs(now["earned"]["salary"] - 54276.32) < 0.01, "идущий месяц: оклад только за прошедшие дни, и видно, что период ещё идёт")
+        none = dict(raw, accruals=[])
+        none_rep = finance.build(none, d1, d2, dt.date(2026, 11, 5))
+        check(none_rep["earned"]["salary"] == 0 and none_rep["position"]["pending_salary"] == 0 and none_rep["salary"] is None,
+              "нет месячных начислений — и оценки нет")
+        short_hist = finance.months_of(raw, [], dt.date(2026, 10, 1), dt.date(2026, 10, 31))
+        check(short_hist and all(x["month"] >= "2026-06" for x in short_hist), "месяцы только те, что целиком есть в истории")
+        check(finance.build(raw, d1, d2, dt.date(2026, 10, 31))["salary"] is None, "в последний день месяца ещё рано ждать начисление")
+        week = finance.build(raw, dt.date(2026, 10, 1), dt.date(2026, 10, 7), dt.date(2026, 11, 5))
+        check(not week["compare"] and not [a for b in week["blocks"] for a in b["articles"] if a["grew"]],
+              "в коротком периоде статьи не сравниваются: аренда и налоги то попадают, то нет")
+        same = dict(raw)
+        same["flows"] = raw["flows"] + [fake.flow("Касса резерва", "ACCOUNTS_PAYABLE", "CUSTOM", 0, 100)]
+        check(not finance.build(same, d1, d2, dt.date(2026, 11, 5))["reconciled"], "если обороты не сходятся с остатками, об этом сказано")
+        acq = dict(raw)
+        acq["balance_end"] = [dict(x, sum=70000) if x["account"] == "a-acq" else x for x in raw["balance_end"]]
+        check("Деньги с карт не дошли до счёта" in {x["title"] for x in finance.build(acq, d1, d2, dt.date(2026, 11, 5))["signals"]},
+              "эквайринг: денег больше, чем за 3 дня продаж по картам")
+        clean = {**raw, "shifts": [raw["shifts"][0]]}
+        check("Все смены сошлись до рубля" in {x["title"] for x in finance.build(clean, d1, d2, dt.date(2026, 11, 5))["signals"]},
+              "если смены сходятся до рубля, сказано, что пересчёт в iiko не виден")
+
+        cabinet.FINANCE = False
+        st, body = andrey.call("GET", url)
+        check(st == 503 and "не настроена" in body.get("error", ""), "нет ключей iiko — понятное сообщение")
+    finally:
+        os.environ.pop("FINANCE_OWNER_EMAIL", None)
+        if was is not None:
+            os.environ["FINANCE_OWNER_EMAIL"] = was
+        cabinet.FINANCE = None
+        cabinet.finance_refreshed[0] = 0
 
 
 def check_iiko_order():

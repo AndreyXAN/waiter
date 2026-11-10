@@ -1,0 +1,899 @@
+"""
+Финансы ресторана для кабинета владельца: деньги в кассах и на счетах, расходы по статьям, движение денег и то,
+что стоит проверить (возможные утечки). Раздел видит только один человек: см. allowed() и FINANCE_OWNER_EMAIL.
+
+Данные берутся с сервера iiko ресторана (resto API, учётка только на просмотр). Только чтение: ALLOWED перечисляет
+каждый адрес и его метод, любой другой запрос отклоняется ещё до отправки.
+
+    GET  /v2/entities/list?rootType=Account       план счетов (какие счета — деньги, какие — статьи)
+    GET  /v2/reports/balance/counteragents        настоящие остатки на нужный момент
+    POST /v2/reports/olap (TRANSACTIONS)          обороты и операции
+    GET  /v2/cashshifts/list                      кассовые смены
+
+Цифры не сохраняются: ни на диск, ни в базу, ни в журнал. Результат живёт только в памяти службы 10 минут
+(каждый поход в iiko занимает лицензию) и уходит только владельцу.
+
+Что важно про данные iiko (проверено на настоящем сервере 05.11.2026):
+  - StartBalance.Money и FinalBalance.Money в OLAP считаются от нуля за выбранный период, это не остатки. Настоящие
+    остатки даёт balance/counteragents; остаток на начало + приход − расход сходится с ним до рубля (reconciled).
+  - cashDiff смены — не недостача, а сумма, изъятая из кассы при закрытии (равна payIncome). Настоящее расхождение:
+    на начало + наличные + внесения − изъятия + payIncome − остаток в кассе.
+  - Оклады iiko начисляет одной суммой в последний день месяца. Пока её нет, расходы месяца занижены (salary_gap),
+    поэтому «заработали» и «мы должны» учитывают оценку ещё не начисленных окладов (unaccrued) и показывают её отдельно.
+  - В отчёте об остатках минус — мы должны, плюс — должны нам (касса в плюсе, обязательства и выручка в минусе).
+  - Налоги iiko записывает при оплате из выписки: неоплаченный налог в долгах не виден.
+
+Настройки (переменные окружения, файлы /etc/waiter/iiko-server.env и /etc/waiter/finance.env):
+    IIKO_SERVER_URL, IIKO_SERVER_LOGIN, IIKO_SERVER_PASSWORD   сервер iiko и учётка только на просмотр
+    FINANCE_OWNER_EMAIL         почта единственного человека, которому открыт раздел; пусто — раздел закрыт для всех
+    FINANCE_PERSONAL_ACCOUNTS   статьи на людей и собственников, через «;» (имена только на сервере, не в репозитории)
+    REPORTS_TZ                  часовой пояс ресторана, по умолчанию Europe/Moscow
+"""
+import bisect
+import datetime
+import hashlib
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from zoneinfo import ZoneInfo
+
+TIMEOUT = 120
+MAX_DAYS = 92                # самый длинный период отчёта
+CACHE_TTL = 10 * 60          # сколько держим отчёт в памяти
+CACHE_SIZE = 8               # разных периодов в памяти
+HISTORY_DAYS = 120           # минимум истории для зарплаты, инвентаризации и выписок
+COMPARE_PERIODS = 3          # статью сравниваем со средним за столько прошлых таких же периодов
+COMPARE_MIN_DAYS = 28        # короче месяца аренда и налоги то попадают в период, то нет: сравнение врёт
+GROWTH = 1.3                 # статья выросла на 30%...
+GROWTH_MIN = 20000           # ...и хотя бы на такую сумму
+ACQUIRING_DAYS = 3           # на эквайринге денег больше, чем за столько дней продаж по картам
+BANK_STALE_DAYS = 5          # по живому счёту столько дней нет операций: похоже, выписку не загрузили
+BANK_ACTIVE_DAYS = 10        # «живой» счёт: столько дней с операциями за 30 дней до последней
+ADVANCE_STALE_DAYS = 14      # подотчётные деньги без движения
+INVENTORY_DAYS = 35          # инвентаризации не было дольше месяца
+SALARY_LUMP = 100000         # начисление от этой суммы — месячное, а не разовое
+MONTH_DAYS = 30.4            # средняя длина месяца: из месячного оклада — оклад за день
+MONTHS_SHOWN = 4             # месяцев в таблице «Заработали»
+DUPLICATE_MIN = 3000         # одинаковые платежи меньше этой суммы не сравниваем
+DUPLICATE_GAP = 3            # одинаковые платежи не дальше стольких дней друг от друга
+DUPLICATE_REGULAR = 4        # столько одинаковых платежей за период — уже регулярные, а не двойные
+MANUAL_MIN = 5000            # ручные проводки в списке: от этой суммы
+CANCEL_EXACT_MIN = 15        # чек перебит: та же сумма в течение стольких минут после отмены...
+CANCEL_NEAR_MIN = 5          # ...или похожая в течение стольких минут
+CANCEL_NEAR = 0.3            # похожая: ±30% (в случайный момент такая находится заметно реже, проверено на данных)
+CANCEL_LATE_MIN = 60         # чек отменили позже чем через столько минут после оплаты
+OPS_LIMIT = 100              # операций на статью в ответе
+LIST_LIMIT = 50              # строк в списке сигнала
+
+# Каждый адрес iiko и его метод. Только чтение; отчёт строится запросом POST, но ничего в iiko не меняет.
+ALLOWED = {
+    "/auth": "GET",
+    "/logout": "GET",
+    "/v2/entities/list": "GET",
+    "/v2/reports/balance/counteragents": "GET",
+    "/v2/reports/olap": "POST",
+    "/v2/cashshifts/list": "GET",
+}
+
+IO = ["Sum.Incoming", "Sum.Outgoing"]
+OPS = ["DateTime.DateTyped", "Account.Name", "Counteragent.Name", "Comment", "Document", "TransactionType"]
+LUMP_ACCOUNTS = {"зарплата"}                 # начисляется раз в месяц: рост по такой статье ничего не значит
+OWNER_WORDS = ("собственник", "учредител")   # статьи собственников узнаём и без настройки
+NOT_SPENDING = {"CASH", "OTHER_CURRENT_LIABILITY"}   # перемещения между своими счетами и выручка: не траты
+DUPLICATE_TYPES = {"IMPORTED_BANK_STATEMENT", "CUSTOM", "INCOMING_SERVICE_PAYMENT", "INVOICE_PAYMENT"}
+BLOCKS = (
+    ("Зарплата и персонал", ("зарплат", "премия", "бесплатная еда", "развоз персонала", "содержание штата",
+                             "спецодежда", "под зп")),
+    ("Помещение", ("аренд", "коммунальн", "содержание помещения", "реконструкц", "утилизац")),
+    ("Налоги и банк", ("налог", "комисси")),
+    ("Реклама и маркетинг", ("реклам", "маркетинг")),
+    ("Оборудование и хозяйство", ("оборудовани", "инвентар", "посуд", "хими", "програм", "связи", "канцеляр",
+                                  "хозяйствен", "фритюр", "операционн", "административн")),
+)
+BLOCK_GOODS = "Продукты и склад"
+BLOCK_PERSONAL = "Статьи на людей и собственников"
+BLOCK_OTHER = "Прочее"
+FLOW_NAMES = {
+    "OTHER_CURRENT_LIABILITY": "Выручка (за вычетом отмен чеков)",
+    "ACCOUNTS_PAYABLE": "Поставщики и услуги",
+    "EMPLOYEES_LIABILITY": "Зарплата сотрудникам",
+    "DEBTS_OF_EMPLOYEES": "Подотчёт (выдано минус возвращено)",
+    "EXPENSES": "Прямые расходы (налоги, комиссии, ручные)",
+    "OTHER_EXPENSES": "Прямые расходы (налоги, комиссии, ручные)",
+    "COST_OF_GOODS_SOLD": "Прямые расходы (налоги, комиссии, ручные)",
+    "EQUITY": "Собственникам и капитал",
+    "INCOME": "Прочие доходы",
+    "OTHER_INCOME": "Прочие доходы",
+}
+TYPE_NAMES = {
+    "IMPORTED_BANK_STATEMENT": "Выписка банка", "CUSTOM": "Ручная проводка", "INCOMING_SERVICE": "Акт услуг",
+    "INCOMING_SERVICE_PAYMENT": "Оплата услуг", "INCOMING_SERVICE_PAYMENT_AUTO": "Оплата услуг",
+    "INVOICE": "Накладная", "INVOICE_PAYMENT": "Оплата накладной", "INVOICE_PAYMENT_AUTO": "Оплата накладной",
+    "PAYOUT": "Выплата", "ADVANCE": "Аванс", "WRITEOFF": "Списание", "BONUS": "Премия", "EMPLOYEE_PAYMENT": "Оклад",
+    "TARIFF_HOUR": "Часы", "INCENTIVE_PAYMENT": "Мотивация", "PENALTY": "Штраф", "PAYIN": "Внесение",
+    "PAY_COLLECTION": "Выемка", "SESSION_ACCEPTANCE": "Приём смены", "CASH": "Наличные", "CARD": "Карта",
+}
+
+
+class FinanceError(Exception):
+    """Ошибка связи с iiko; текст можно показать владельцу."""
+
+
+class WriteRefused(FinanceError):
+    """Попытка вызвать адрес или метод не из списка чтения."""
+
+
+def inc(*v):
+    return {"filterType": "IncludeValues", "values": list(v)}
+
+
+def num(v):
+    try:
+        return float(v or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def money(v):
+    return round(v, 2) + 0.0     # + 0.0: без «-0.0» в ответе
+
+
+def day(v):
+    return str(v or "")[:10]
+
+
+def label(v):
+    return (v or "").strip()
+
+
+def person(v, empty="—"):
+    """Имя из iiko без хвоста «_1000041747» (так iiko помечает сотрудников с картой)."""
+    v = label(v)
+    if "_" in v and v.rsplit("_", 1)[1].isdigit():
+        v = v.rsplit("_", 1)[0]
+    return v or empty
+
+
+def owner_email(env=None):
+    env = os.environ if env is None else env
+    return (env.get("FINANCE_OWNER_EMAIL") or "").strip().lower()
+
+
+def allowed(user, env=None):
+    """Открыто только суперадминистратору с почтой из настроек сервера. Нет настройки — закрыто для всех."""
+    owner = owner_email(env)
+    return bool(owner and user and user["is_super"] and (user["email"] or "").strip().lower() == owner)
+
+
+def from_env(env=None):
+    """Сервер iiko по ключам из окружения или None, если они не настроены."""
+    env = os.environ if env is None else env
+    url = (env.get("IIKO_SERVER_URL") or "").strip().rstrip("/")
+    login = (env.get("IIKO_SERVER_LOGIN") or "").strip()
+    if not (url and login):
+        return None
+    personal = [p.strip() for p in (env.get("FINANCE_PERSONAL_ACCOUNTS") or "").split(";") if p.strip()]
+    return Server(url, login, env.get("IIKO_SERVER_PASSWORD") or "",
+                  tz=(env.get("REPORTS_TZ") or "").strip() or "Europe/Moscow", personal=personal)
+
+
+class Server:
+    """Сервер iiko ресторана: только чтение (ALLOWED)."""
+
+    def __init__(self, url, login, password, tz="Europe/Moscow", personal=(), opener=None):
+        self.url = url.rstrip("/") + "/api"
+        self.login = login
+        self.pass_hash = hashlib.sha1(password.encode()).hexdigest()     # resto API принимает пароль как SHA1
+        try:
+            self.tz = ZoneInfo(tz)
+        except Exception:         # нет базы часовых поясов (Windows без tzdata): московское время
+            self.tz = datetime.timezone(datetime.timedelta(hours=3))
+        self.personal = list(personal)
+        self.opener = opener or urllib.request.urlopen
+        self.lock = threading.Lock()      # одна сессия iiko за раз: каждая занимает лицензию
+
+    def call(self, method, path, params, body=None):
+        if ALLOWED.get(path) != method:
+            raise WriteRefused("Запрос %s %s в iiko не разрешён: финансы только читают." % (method, path))
+        url = self.url + path + "?" + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with self.opener(req, timeout=TIMEOUT) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace").strip()[:300]
+            if path == "/auth" and e.code in (401, 403):
+                raise FinanceError("iiko не пустила учётку отчётов (%d): %s." % (e.code, text or "нет ответа"))
+            raise FinanceError("iiko ответила ошибкой %d: %s" % (e.code, text or "нет ответа"))
+        except (urllib.error.URLError, OSError) as e:
+            raise FinanceError("Нет связи с сервером iiko: %s" % getattr(e, "reason", e))
+
+    def json(self, path, params):
+        text = self.call("GET", path, params)
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise FinanceError("iiko вернула непонятный ответ на %s." % path)
+
+    def session(self, fn):
+        """Один вход в iiko на всю работу и выход после неё: лицензия освобождается."""
+        with self.lock:
+            key = self.call("GET", "/auth", {"login": self.login, "pass": self.pass_hash}).strip()
+            try:
+                return fn(key)
+            finally:
+                try:
+                    self.call("GET", "/logout", {"key": key})
+                except FinanceError:
+                    pass      # не вышли — iiko сама закроет сессию по времени
+
+
+def windows(d_from, d_to):
+    """Диапазоны дат запросов: период, история для сравнения и год для подотчёта."""
+    length = (d_to - d_from).days + 1
+    return {"period": d_from,
+            "history": d_from - datetime.timedelta(days=max(length * COMPARE_PERIODS, HISTORY_DAYS)),
+            "year": d_to - datetime.timedelta(days=365)}
+
+
+# раздел: (поля группировки, суммы, фильтр, с какого дня)
+QUERIES = {
+    "cash_daily": (["DateTime.DateTyped", "Account.Name"], IO, {"Account.Type": inc("CASH")}, "history"),
+    "articles_daily": (["DateTime.DateTyped", "Account.Name", "Account.Type"], IO,
+                       {"Account.Type": inc("EXPENSES", "OTHER_EXPENSES", "COST_OF_GOODS_SOLD", "INCOME")}, "history"),
+    "accruals": (["DateTime.DateTyped"], ["Sum.Outgoing"],
+                 {"Account.Type": inc("EMPLOYEES_LIABILITY"), "TransactionType": inc("EMPLOYEE_PAYMENT")}, "history"),
+    "flows": (["Account.Name", "Contr-Account.Type", "TransactionType"], IO, {"Account.Type": inc("CASH")}, "period"),
+    "receipts": (["DateSecondary.DateTimeTyped", "DateTime.DateTyped", "OrderNum", "TransactionType", "Comment"], IO,
+                 {"Account.Type": inc("CASH"), "TransactionType": inc("CASH", "CARD")}, "period"),
+    "money_ops": (OPS + ["Contr-Account.Type", "Contr-Account.Name"], IO, {"Account.Type": inc("CASH")}, "period"),
+    "article_ops": (OPS, IO, {"Account.Type": inc("EXPENSES", "OTHER_EXPENSES")}, "period"),
+    "owner_ops": (OPS, IO, {"Account.Type": inc("EQUITY")}, "period"),
+    "advance": (["Counteragent.Id", "Counteragent.Name", "DateTime.DateTyped"], IO,
+                {"Account.Type": inc("DEBTS_OF_EMPLOYEES")}, "year"),
+    "names": (["Counteragent.Id", "Counteragent.Name"], ["Sum.Incoming"],     # в отчёте об остатках только номера
+              {"Account.Type": inc("ACCOUNTS_PAYABLE", "EMPLOYEES_LIABILITY", "DEBTS_OF_EMPLOYEES")}, "year"),
+}
+
+
+def fetch_raw(server, key, d_from, d_to):
+    """Всё нужное из iiko одним входом: как есть, без расчётов."""
+    since = windows(d_from, d_to)
+    end = d_to + datetime.timedelta(days=1)
+    raw = {"accounts": server.json("/v2/entities/list", {"key": key, "rootType": "Account"}),
+           "balance_start": server.json("/v2/reports/balance/counteragents",
+                                        {"key": key, "timestamp": d_from.isoformat() + "T00:00:00"}),
+           "balance_end": server.json("/v2/reports/balance/counteragents",
+                                      {"key": key, "timestamp": d_to.isoformat() + "T23:59:59"}),
+           "shifts": server.json("/v2/cashshifts/list", {"key": key, "openDateFrom": d_from.isoformat(),
+                                                         "openDateTo": d_to.isoformat(), "status": "ANY"})}
+    for section, (fields, aggs, flt, start) in QUERIES.items():
+        filters = {"DateTime.DateTyped": {"filterType": "DateRange", "periodType": "CUSTOM",
+                                          "from": since[start].isoformat(), "to": end.isoformat(),
+                                          "includeLow": True, "includeHigh": False}}
+        filters.update(flt)
+        res = server.call("POST", "/v2/reports/olap", {"key": key},
+                          {"reportType": "TRANSACTIONS", "buildSummary": "false", "groupByRowFields": fields,
+                           "groupByColFields": [], "aggregateFields": aggs, "filters": filters})
+        try:
+            raw[section] = json.loads(res)["data"]
+        except (ValueError, KeyError, TypeError):
+            raise FinanceError("iiko вернула непонятный отчёт (%s)." % section)
+    return raw
+
+
+def cash_kind(name):
+    n = name.lower()
+    if "эквайринг" in n:
+        return "acquiring"
+    return "bank" if re.search(r"банк|сбер|псб|втб|альфа|безнал|расч[её]тн", n) else "cash"
+
+
+def balances_of(rows, types):
+    """{id счёта: сумма} по счетам нужных типов из отчёта об остатках."""
+    out = {}
+    for r in rows:
+        acc = r.get("account")
+        if acc in types:
+            out[acc] = out.get(acc, 0.0) + num(r.get("sum"))
+    return out
+
+
+def money_accounts(raw, d_from, d_to, today):
+    """Деньги: на начало, приход, расход, на конец, последняя операция. Сверка: начало + приход − расход = конец."""
+    names = {a["id"]: label(a.get("name")) for a in raw["accounts"] if a.get("type") == "CASH"}
+    start, end = balances_of(raw["balance_start"], names), balances_of(raw["balance_end"], names)
+    moves, last, active = {}, {}, {}
+    for r in raw["cash_daily"]:
+        n, d = label(r.get("Account.Name")), day(r.get("DateTime.DateTyped"))
+        i, o = num(r.get("Sum.Incoming")), num(r.get("Sum.Outgoing"))
+        if not (i or o):
+            continue
+        last[n] = max(last.get(n, ""), d)
+        active.setdefault(n, set()).add(d)
+        if d_from.isoformat() <= d <= d_to.isoformat():
+            m = moves.setdefault(n, [0.0, 0.0])
+            m[0] += i
+            m[1] += o
+    out = []
+    for acc, n in names.items():
+        i, o = moves.get(n, (0.0, 0.0))
+        s, e = start.get(acc, 0.0), end.get(acc, 0.0)
+        if max(abs(s), abs(e), i, o) < 0.5:
+            continue          # счёт-группа или пустой
+        recent = 0
+        if n in last:
+            floor = (datetime.date.fromisoformat(last[n]) - datetime.timedelta(days=30)).isoformat()
+            recent = sum(1 for d in active[n] if d >= floor)
+        out.append({"name": n, "kind": cash_kind(n), "start": money(s), "in": money(i), "out": money(o), "end": money(e),
+                    "last": last.get(n, ""), "recent_days": recent, "diff": money(s + i - o - e)})
+    order = {"cash": 0, "bank": 1, "acquiring": 2}
+    return sorted(out, key=lambda a: (order[a["kind"]], -a["end"]))
+
+
+def flows_of(raw):
+    """Откуда пришли и куда ушли деньги. Перемещения между своими счетами считаем отдельно."""
+    out, internal = {}, 0.0
+    for r in raw["flows"]:
+        t = r.get("Contr-Account.Type")
+        i, o = num(r.get("Sum.Incoming")), num(r.get("Sum.Outgoing"))
+        if t == "CASH":
+            internal += o
+            continue
+        f = out.setdefault(FLOW_NAMES.get(t, "Прочее"), [0.0, 0.0])
+        f[0] += i
+        f[1] += o
+    rows = [{"name": n, "in": money(v[0]), "out": money(v[1]), "net": money(v[0] - v[1])} for n, v in out.items()]
+    return sorted(rows, key=lambda f: -f["net"]), money(internal)
+
+
+def block_of(name, kind, personal):
+    n = name.lower()
+    if kind == "COST_OF_GOODS_SOLD":
+        return BLOCK_GOODS
+    if name in personal or any(w in n for w in OWNER_WORDS):
+        return BLOCK_PERSONAL
+    for block, words in BLOCKS:
+        if any(w in n for w in words):
+            return block
+    return BLOCK_OTHER
+
+
+def op_row(r):
+    return {"date": day(r.get("DateTime.DateTyped")), "who": person(r.get("Counteragent.Name"), ""),
+            "comment": label(r.get("Comment")), "doc": label(r.get("Document")),
+            "type": TYPE_NAMES.get(r.get("TransactionType"), r.get("TransactionType") or ""),
+            "sum": money(num(r.get("Sum.Incoming")) - num(r.get("Sum.Outgoing")))}
+
+
+def articles_of(raw, d_from, d_to, personal):
+    """Статьи за период и средние за прошлые такие же периоды, по блокам. Без выручки."""
+    length = (d_to - d_from).days + 1
+    lo = d_from - datetime.timedelta(days=length * COMPARE_PERIODS)
+    cur, was, kinds, revenue, revenue_was = {}, {}, {}, 0.0, 0.0
+    for r in raw["articles_daily"]:
+        d = day(r.get("DateTime.DateTyped"))
+        if not lo.isoformat() <= d <= d_to.isoformat():
+            continue
+        now = d >= d_from.isoformat()
+        name, kind = label(r.get("Account.Name")), r.get("Account.Type")
+        net = num(r.get("Sum.Incoming")) - num(r.get("Sum.Outgoing"))
+        if kind == "INCOME":
+            if now:
+                revenue -= net
+            else:
+                revenue_was -= net
+            continue
+        kinds[name] = kind
+        target = cur if now else was
+        target[name] = target.get(name, 0.0) + net
+    ops = {}
+    for r in raw["article_ops"]:
+        ops.setdefault(label(r.get("Account.Name")), []).append(op_row(r))
+    blocks = {}
+    for name, kind in kinds.items():
+        c, b = cur.get(name, 0.0), was.get(name, 0.0) / COMPARE_PERIODS
+        if abs(c) < 0.5 and abs(b) < 0.5:
+            continue
+        rows = sorted(ops.get(name, []), key=lambda o: -abs(o["sum"]))
+        art = {"name": name, "sum": money(c), "base": money(b),
+               "share": round(c / revenue * 100, 1) if revenue > 0 else 0,
+               "delta": round((c - b) / b * 100) if b >= 1 else None,
+               "grew": length >= COMPARE_MIN_DAYS and name.lower() not in LUMP_ACCOUNTS
+               and c >= b * GROWTH and c - b >= GROWTH_MIN,
+               "ops": rows[:OPS_LIMIT], "ops_total": len(rows)}
+        blocks.setdefault(block_of(name, kind, personal), []).append(art)
+    out = []
+    for n, arts in blocks.items():
+        total, base = sum(a["sum"] for a in arts), sum(a["base"] for a in arts)
+        out.append({"name": n, "sum": money(total), "base": money(base),
+                    "share": round(total / revenue * 100, 1) if revenue > 0 else 0,
+                    "delta": round((total - base) / base * 100) if base >= 1 else None,
+                    "articles": sorted(arts, key=lambda a: -a["sum"])})
+    return sorted(out, key=lambda b: -b["sum"]), money(revenue), money(revenue_was / COMPARE_PERIODS)
+
+
+def moment(r):
+    """Точное время проводки; если его нет — начало учётного дня."""
+    v = str(r.get("DateSecondary.DateTimeTyped") or r.get("DateTime.DateTyped") or "")[:19]
+    return datetime.datetime.fromisoformat(v)
+
+
+def repayment(pays, times, used, c):
+    """Индекс оплаты, которой чек перебили. Повторная оплата всегда идёт новым номером заказа. Точная сумма — в течение
+    CANCEL_EXACT_MIN минут, изменённая (добавили блюдо, дали скидку) — в течение CANCEL_NEAR_MIN минут."""
+    start = bisect.bisect_right(times, c["t"])
+
+    def first(mins, tol):
+        i = start
+        while i < len(pays) and pays[i]["t"] <= c["t"] + datetime.timedelta(minutes=mins):
+            if i not in used and abs(pays[i]["sum"] - c["sum"]) <= c["sum"] * tol:
+                return i
+            i += 1
+        return None
+    exact = first(CANCEL_EXACT_MIN, 0)
+    return (exact, "same") if exact is not None else (first(CANCEL_NEAR_MIN, CANCEL_NEAR), "changed")
+
+
+def cancels_of(raw):
+    """Отмены чеков по проводкам. Проверено на настоящих данных: сразу за отменой обычно идёт новая оплата. Если
+    похожей нет — деньги могли остаться у кассира; это и есть сигнал. Заодно видно, когда отменяют: через час и позже
+    после оплаты (обычно в конце смены) и как меняют вид оплаты."""
+    pays, items, paid_at = [], [], {}
+    for r in raw["receipts"]:
+        i, o = num(r.get("Sum.Incoming")), num(r.get("Sum.Outgoing"))
+        if not (i > 0 or o > 0):
+            continue
+        t, d, order, kind = moment(r), day(r.get("DateTime.DateTyped")), r.get("OrderNum"), r.get("TransactionType")
+        if i > 0:
+            pays.append({"t": t, "sum": i, "type": kind})
+            paid_at.setdefault((d, order, round(i)), []).append(t)
+        if o > 0:
+            # «Отмена чека заказа № 1 от 05.10.2026 20:00, кассир: Имя_1000041, авторизовал: Имя»
+            m = re.search(r"кассир:\s*(.+?)(?:,\s*авторизовал:\s*(.+))?$", label(r.get("Comment")))
+            items.append({"t": t, "date": d, "num": order, "type": kind, "sum": money(o), "cashier": person(m.group(1)) if m else "—",
+                          "auth": person(m.group(2)) if m and m.group(2) else ""})
+    pays.sort(key=lambda p: p["t"])
+    times, used, cashiers = [p["t"] for p in pays], set(), {}
+    switched = {"CASH": [0, 0.0], "CARD": [0, 0.0]}      # вид отменённой оплаты, сменившийся на другой
+    items.sort(key=lambda c: c["t"])
+    for c in items:
+        before = [t for t in paid_at.get((c["date"], c["num"], round(c["sum"])), []) if t <= c["t"]]
+        c["gap"] = round((c["t"] - max(before)).total_seconds() / 60) if before else None
+        i, c["status"] = repayment(pays, times, used, c)
+        if i is None:
+            c["status"] = "none"
+        else:
+            used.add(i)
+            if pays[i]["type"] != c["type"] and c["type"] in switched:
+                switched[c["type"]][0] += 1
+                switched[c["type"]][1] += c["sum"]
+        c["time"] = c["t"].strftime("%d.%m %H:%M")     # с датой: чек вчерашней смены могут отменить следующим утром
+        del c["t"]
+        p = cashiers.setdefault(c["cashier"], {"name": c["cashier"], "count": 0, "sum": 0.0, "unpaid": 0.0, "late": 0, "self": 0})
+        p["count"] += 1
+        p["sum"] += c["sum"]
+        if c["auth"] == c["cashier"]:
+            p["self"] += 1
+        if c["status"] == "none":
+            p["unpaid"] += c["sum"]
+        if c["gap"] is not None and c["gap"] >= CANCEL_LATE_MIN:
+            p["late"] += 1
+    unpaid = [c for c in items if c["status"] == "none"]
+    late = [c for c in items if c["gap"] is not None and c["gap"] >= CANCEL_LATE_MIN]
+    changed = [c for c in items if c["status"] == "changed"]
+    return {"count": len(items), "sum": money(sum(c["sum"] for c in items)),
+            "self_count": sum(p["self"] for p in cashiers.values()),
+            "unpaid_count": len(unpaid), "unpaid_sum": money(sum(c["sum"] for c in unpaid)),
+            "unpaid_cash": money(sum(c["sum"] for c in unpaid if c["type"] == "CASH")),
+            "unpaid_items": sorted(unpaid, key=lambda c: -c["sum"]),
+            "changed_count": len(changed), "changed_sum": money(sum(c["sum"] for c in changed)),
+            "late_count": len(late), "late_sum": money(sum(c["sum"] for c in late)),
+            "late_items": sorted(late, key=lambda c: -c["sum"]),
+            "cash_to_card": {"count": switched["CASH"][0], "sum": money(switched["CASH"][1])},
+            "card_to_cash": {"count": switched["CARD"][0], "sum": money(switched["CARD"][1])},
+            "by_cashier": sorted(({**p, "sum": money(p["sum"]), "unpaid": money(p["unpaid"])}
+                                  for p in cashiers.values()), key=lambda p: (-p["unpaid"], -p["sum"]))}
+
+
+def shifts_of(raw, d_from, d_to, today):
+    """Смены: настоящее расхождение (см. начало файла), не принятые, наличные и карты по кассам."""
+    rows = [s for s in raw["shifts"] if d_from.isoformat() <= day(s.get("openDate")) <= d_to.isoformat()]
+    diffs, stuck, regs, closed = [], [], {}, 0
+    for s in rows:
+        reg = regs.setdefault(s.get("cashRegNumber"), {"name": s.get("cashRegNumber"), "shifts": 0, "cash": 0.0, "card": 0.0})
+        reg["shifts"] += 1
+        reg["cash"] += num(s.get("salesCash"))
+        reg["card"] += num(s.get("salesCard"))
+        status = s.get("sessionStatus")
+        opened = day(s.get("openDate"))
+        if status != "ACCEPTED" and (today - datetime.date.fromisoformat(opened)).days >= 2:
+            stuck.append({"date": opened, "reg": s.get("cashRegNumber"), "num": s.get("sessionNumber"), "status": status})
+        if status == "OPEN":
+            continue
+        closed += 1
+        res = (num(s.get("sessionStartCash")) + num(s.get("salesCash")) + num(s.get("payIn")) - num(s.get("payOut"))
+               + num(s.get("payIncome")) - num(s.get("cashRemain")))
+        if abs(res) >= 1:
+            diffs.append({"date": opened, "reg": s.get("cashRegNumber"), "num": s.get("sessionNumber"), "sum": money(res)})
+    registers = []
+    for r in sorted(regs.values(), key=lambda x: str(x["name"])):
+        all_sales = r["cash"] + r["card"]
+        registers.append({**r, "cash": money(r["cash"]), "card": money(r["card"]),
+                          "cash_share": round(r["cash"] / all_sales * 100, 1) if all_sales else 0})
+    return {"count": len(rows), "closed": closed, "diffs": sorted(diffs, key=lambda x: -abs(x["sum"])),
+            "stuck": stuck, "registers": registers, "writeoff": money(sum(num(s.get("sumWriteoffOrders")) for s in rows))}
+
+
+def advance_of(raw, d_from, d_to, today):
+    """Подотчёт: кто сколько держит сейчас, сколько выдано и возвращено за период, когда было движение."""
+    accounts = {a["id"]: label(a.get("name")) for a in raw["accounts"] if a.get("type") == "DEBTS_OF_EMPLOYEES"}
+    info = {}
+    for r in raw["advance"]:
+        cid = str(r.get("Counteragent.Id") or "")
+        i, o, d = num(r.get("Sum.Incoming")), num(r.get("Sum.Outgoing")), day(r.get("DateTime.DateTyped"))
+        p = info.setdefault(cid, {"name": person(r.get("Counteragent.Name")), "last": "", "issued": 0.0, "returned": 0.0})
+        if i or o:
+            p["last"] = max(p["last"], d)
+        if d_from.isoformat() <= d <= d_to.isoformat():
+            p["issued"] += i
+            p["returned"] += o
+    held = {}
+    for r in raw["balance_end"]:
+        if r.get("account") in accounts:
+            k = (r.get("account"), str(r.get("counteragent") or ""))
+            held[k] = held.get(k, 0.0) + num(r.get("sum"))
+    out = []
+    for (acc, cid), s in held.items():
+        if abs(s) < 1:
+            continue
+        p = info.get(cid, {"name": "Без имени", "last": "", "issued": 0.0, "returned": 0.0})
+        idle = (today - datetime.date.fromisoformat(p["last"])).days if p["last"] else None
+        out.append({"account": accounts[acc], "name": p["name"], "sum": money(s), "last": p["last"], "idle": idle,
+                    "issued": money(p["issued"]), "returned": money(p["returned"])})
+    return sorted(out, key=lambda a: -a["sum"])
+
+
+def lumps_of(raw):
+    """Месячные начисления окладов: [(дата, сумма)] по порядку."""
+    return sorted((day(r.get("DateTime.DateTyped")), num(r.get("Sum.Outgoing"))) for r in raw["accruals"]
+                  if num(r.get("Sum.Outgoing")) >= SALARY_LUMP)
+
+
+def unaccrued(lumps, lo, hi):
+    """Оценка окладов за дни периода lo..hi, которые iiko ещё не начислила: дни после последнего начисления
+    × среднее начисление за день. Месяц с начислением в последний день даёт ноль."""
+    past = [(d, v) for d, v in lumps if d <= hi.isoformat()]
+    if not past:
+        return 0.0
+    recent = [v for _, v in past[-3:]]
+    start = max(datetime.date.fromisoformat(past[-1][0]) + datetime.timedelta(days=1), lo)
+    return money(max((hi - start).days + 1, 0) * sum(recent) / len(recent) / MONTH_DAYS)
+
+
+def months_of(raw, lumps, d_from, d_to):
+    """Сколько заработали: месяц периода и до трёх прошлых. Заработали = выручка − расходы − оценка окладов."""
+    hist = windows(d_from, d_to)["history"]
+    out, first = [], d_to.replace(day=1)
+    for _ in range(MONTHS_SHOWN):
+        last = (first + datetime.timedelta(days=32)).replace(day=1) - datetime.timedelta(days=1)
+        if first < hist:
+            break                     # этот месяц в истории неполный: не показываем неверную цифру
+        hi = min(last, d_to)
+        revenue, expenses = 0.0, 0.0
+        for r in raw["articles_daily"]:
+            if first.isoformat() <= day(r.get("DateTime.DateTyped")) <= hi.isoformat():
+                net = num(r.get("Sum.Incoming")) - num(r.get("Sum.Outgoing"))
+                if r.get("Account.Type") == "INCOME":
+                    revenue -= net
+                else:
+                    expenses += net
+        salary = unaccrued(lumps, first, hi)
+        out.append({"month": first.isoformat()[:7], "revenue": money(revenue), "expenses": money(expenses), "salary": salary,
+                    "earned": money(revenue - expenses - salary), "open": hi < last})
+        first = (first - datetime.timedelta(days=1)).replace(day=1)
+    return out
+
+
+def balance_groups(rows, accounts, names):
+    """Долги из отчёта об остатках. В iiko минус — это мы должны, плюс — должны нам (проверено на настоящих данных).
+    Поставщика считаем одной суммой: его аванс и долг перед ним гасят друг друга."""
+    kinds = {a["id"]: (a.get("type"), label(a.get("name")).lower()) for a in accounts}
+    suppliers, held, staff, lines = {}, {}, 0.0, {"guests": 0.0, "loans": 0.0, "other": 0.0}
+    for r in rows:
+        kind, name = kinds.get(r.get("account"), (None, ""))
+        s, cid = num(r.get("sum")), str(r.get("counteragent") or "")
+        if kind == "ACCOUNTS_PAYABLE":
+            suppliers[cid] = suppliers.get(cid, 0.0) + s
+        elif kind == "DEBTS_OF_EMPLOYEES":
+            held[cid] = held.get(cid, 0.0) + s
+        elif kind == "EMPLOYEES_LIABILITY":
+            staff += s
+        elif kind == "CLIENTS_LIABILITY" or "предоплат" in name:
+            lines["guests"] += s
+        elif kind == "LONG_TERM_LIABILITY":
+            lines["loans"] += s
+        elif kind == "OTHER_CURRENT_LIABILITY" and "нераспределенн" not in name:      # выручка в пути, а не долг
+            lines["other"] += s
+
+    def named(values, sign):
+        rows_ = [{"name": names.get(k, "Без имени"), "sum": money(v * sign)} for k, v in values.items() if v * sign >= 1]
+        return sorted(rows_, key=lambda x: -x["sum"])
+    owed, advances = named(suppliers, -1), named(suppliers, 1)
+    staff += sum(v for v in held.values() if v < 0)       # сотрудник потратил больше, чем взял под отчёт: должны мы
+    return {"suppliers": money(sum(x["sum"] for x in owed)), "supplier_items": owed,
+            "advances": money(sum(x["sum"] for x in advances)), "advance_items": advances,
+            "held": money(sum(v for v in held.values() if v > 0)),
+            "staff": money(max(-staff, 0.0)), "staff_over": money(max(staff, 0.0)),
+            "guests": money(max(-lines["guests"], 0.0)), "loans": money(max(-lines["loans"], 0.0)), "other": money(max(-lines["other"], 0.0))}
+
+
+def position_of(raw, cash_total, lumps, d_to):
+    """Есть денег, нам должны, мы должны и что останется, если все рассчитаются."""
+    names = {str(r.get("Counteragent.Id")): person(r.get("Counteragent.Name")) for r in raw["names"]}
+    end = balance_groups(raw["balance_end"], raw["accounts"], names)
+    start = balance_groups(raw["balance_start"], raw["accounts"], names)
+    earliest = datetime.date.fromisoformat(lumps[-1][0]) + datetime.timedelta(days=1) if lumps else d_to
+    pending = unaccrued(lumps, earliest, d_to) if lumps and earliest <= d_to else 0.0
+
+    def line(name, key, items=None, estimate=False, value=None):
+        return {"name": name, "sum": end[key] if value is None else value, "start": None if value is not None else start[key],
+                "items": (items or [])[:LIST_LIMIT], "items_total": len(items or []), "estimate": estimate}
+    to_us = [line("Авансы поставщикам", "advances", end["advance_items"]), line("Под отчётом у сотрудников", "held"),
+             line("Сотрудники получили больше начисленного", "staff_over")]
+    we_owe = [line("Поставщикам и за услуги", "suppliers", end["supplier_items"]), line("Сотрудникам: начислено, но не выдано", "staff"),
+              line("Оклады, которые iiko ещё не начислила (примерно)", "staff", estimate=True, value=pending),
+              line("Гостям: депозиты и предоплаты", "guests"), line("Кредиты", "loans"), line("Налоги и прочие обязательства", "other")]
+    to_us = [x for x in to_us if abs(x["sum"]) >= 1 or abs(x["start"] or 0) >= 1]
+    we_owe = [x for x in we_owe if abs(x["sum"]) >= 1 or abs(x["start"] or 0) >= 1]
+    to_us_total, owe_total = sum(x["sum"] for x in to_us), sum(x["sum"] for x in we_owe)
+    return {"money": money(cash_total), "to_us": to_us, "to_us_total": money(to_us_total), "we_owe": we_owe, "we_owe_total": money(owe_total),
+            "pending_salary": pending, "net": money(cash_total + to_us_total - owe_total)}
+
+
+def salary_gap(raw, d_to, today):
+    """Начислен ли оклад за последний закончившийся месяц. Без него расходы занижены примерно на estimate."""
+    lumps = lumps_of(raw)
+    if not lumps:
+        return None
+    next_day = d_to + datetime.timedelta(days=1)
+    month_end = d_to if next_day.day == 1 else d_to.replace(day=1) - datetime.timedelta(days=1)
+    if month_end >= today or lumps[-1][0] >= month_end.isoformat():
+        return None
+    recent = [v for _, v in lumps[-3:]]
+    return {"month_end": month_end.isoformat(), "last": lumps[-1][0], "estimate": money(sum(recent) / len(recent))}
+
+
+def money_rows(raw):
+    """Деньги, ушедшие наружу: без перемещений между счетами, выручки и выемок из кассы."""
+    out = []
+    for r in raw["money_ops"]:
+        s = num(r.get("Sum.Outgoing"))
+        if s <= 0 or r.get("Contr-Account.Type") in NOT_SPENDING or r.get("TransactionType") == "PAY_COLLECTION":
+            continue
+        out.append({"date": day(r.get("DateTime.DateTyped")), "from": label(r.get("Account.Name")),
+                    "to": person(r.get("Counteragent.Name"), "") or label(r.get("Contr-Account.Name")),
+                    "has_who": bool(label(r.get("Counteragent.Name"))), "article": label(r.get("Contr-Account.Name")),
+                    "comment": label(r.get("Comment")), "doc": label(r.get("Document")),
+                    "kind": r.get("TransactionType"), "type": TYPE_NAMES.get(r.get("TransactionType"), r.get("TransactionType") or ""),
+                    "sum": money(s)})
+    return out
+
+
+def duplicates_of(rows):
+    """Один получатель, одна сумма, разные документы, не дальше DUPLICATE_GAP дней: возможный двойной платёж."""
+    groups, out = {}, []
+    for r in rows:
+        if r["kind"] in DUPLICATE_TYPES and r["sum"] >= DUPLICATE_MIN:
+            groups.setdefault((r["to"], round(r["sum"])), []).append(r)
+    for g in groups.values():
+        if len(g) >= DUPLICATE_REGULAR:
+            continue          # одна и та же сумма снова и снова — регулярный платёж (развоз, проценты), а не двойной
+        g.sort(key=lambda r: r["date"])
+        for a, b in zip(g, g[1:]):
+            gap = (datetime.date.fromisoformat(b["date"]) - datetime.date.fromisoformat(a["date"])).days
+            if gap <= DUPLICATE_GAP and not (a["doc"] and a["doc"] == b["doc"]):
+                out.append({"to": a["to"], "sum": a["sum"], "first": a["date"], "second": b["date"],
+                            "comment": b["comment"] or a["comment"]})
+    return sorted(out, key=lambda d: -d["sum"])
+
+
+def signal(level, title, text, total=None, cols=None, rows=None):
+    return {"level": level, "title": title, "text": text, "sum": total, "cols": cols or [], "rows": (rows or [])[:LIST_LIMIT],
+            "rows_total": len(rows or [])}
+
+
+def signals_of(rep, raw, rows, d_from, d_to, today):
+    """Что стоит проверить. Это повод посмотреть, а не доказательство: у каждого сигнала бывает честное объяснение."""
+    out = []
+    length = rep["period"]["days"]
+    c = rep["cancels"]
+    if c["unpaid_count"]:
+        out.append(signal("bad" if c["unpaid_cash"] else "warn", "Отмены чеков без новой оплаты",
+                          "Чек отменили, а похожей оплаты сразу после этого нет. Наличными из них: %s ₽. Бывает честный "
+                          "возврат гостю; но так же выглядит случай, когда гость заплатил, а деньги остались у кассира. "
+                          "Сверьте с камерами по времени." % f"{c['unpaid_cash']:,.0f}".replace(",", " "), c["unpaid_sum"],
+                          [["Дата", "date"], ["Время", "text"], ["Заказ", "text"], ["Оплата", "text"], ["Кассир", "text"], ["Сумма", "rub"]],
+                          [[x["date"], x["time"], x["num"], TYPE_NAMES.get(x["type"], x["type"]), x["cashier"], x["sum"]] for x in c["unpaid_items"]]))
+    if c["self_count"]:
+        out.append(signal("warn", "Кассир сам подтверждает свои отмены", "%d из %d отмен подтвердил тот же человек, который их "
+                          "сделал. Проверки вторым человеком нет: стоит поручить подтверждение отмен другому сотруднику."
+                          % (c["self_count"], c["count"])))
+    if c["late_count"]:
+        out.append(signal("warn", "Чеки отменяют спустя час и позже", "Оплата прошла, а чек отменили намного позже, обычно в конце "
+                          "смены. Часто так исправляют ошибочный вид оплаты перед сверкой с терминалом; но так же выглядит и "
+                          "перебивка наличных. Минуты — от оплаты до отмены.", c["late_sum"],
+                          [["Дата", "date"], ["Время отмены", "text"], ["Заказ", "text"], ["Кассир", "text"], ["Минут", "text"], ["Сумма", "rub"]],
+                          [[x["date"], x["time"], x["num"], x["cashier"], x["gap"], x["sum"]] for x in c["late_items"]]))
+    if c["cash_to_card"]["count"]:
+        out.append(signal("warn", "Наличные перебиты на карту", "Чек сначала оплатили наличными, а потом картой (%d раз). Если гость "
+                          "и правда платил наличными, этих денег на терминале не будет, и остаток на эквайринге будет копиться: "
+                          "сверьте карты по кассе с поступлениями от банка. Обратно, с карты на наличные: %d раз."
+                          % (c["cash_to_card"]["count"], c["card_to_cash"]["count"]), c["cash_to_card"]["sum"]))
+    s = rep["shifts"]
+    if s["diffs"]:
+        out.append(signal("bad", "Расхождения по кассовым сменам",
+                          "Наличных по кассе и сданных денег не сходится: минус — не хватает, плюс — лишние.",
+                          money(sum(x["sum"] for x in s["diffs"])), [["Дата", "date"], ["Касса", "text"], ["Смена", "text"], ["Разница", "rub"]],
+                          [[x["date"], x["reg"], x["num"], x["sum"]] for x in s["diffs"]]))
+    if s["stuck"]:
+        out.append(signal("warn", "Смены не приняты", "Смена открыта или не принята дольше двух дней: деньги этой смены "
+                          "ещё не дошли до учёта.", None, [["Дата", "date"], ["Касса", "text"], ["Смена", "text"], ["Статус", "text"]],
+                          [[x["date"], x["reg"], x["num"], x["status"]] for x in s["stuck"]]))
+    gap = rep["salary"]
+    if gap:
+        out.append(signal("warn", "Оклады за прошлый месяц ещё не начислены",
+                          "Последнее начисление — %s, за месяц до %s его нет. Расходы и результат занижены примерно на "
+                          "эту сумму. Выплаты при этом идут: это учёт, а не экономия." % (gap["last"], gap["month_end"]),
+                          gap["estimate"]))
+    neg = [a for a in rep["accounts"] if a["end"] <= -1 and a["start"] <= -1]
+    if neg:
+        out.append(signal("warn", "Минус на счёте", "В кассе или на счёте не может быть меньше нуля: какой-то приход не "
+                          "записан или расход записан лишний.", money(sum(a["end"] for a in neg)),
+                          [["Счёт", "text"], ["Остаток", "rub"]], [[a["name"], a["end"]] for a in neg]))
+    bank_days = [a["last"] for a in rep["accounts"] if a["kind"] == "bank" and a["last"]]
+    cards = {}
+    for r in raw["flows"]:
+        if r.get("TransactionType") == "CARD":
+            n = label(r.get("Account.Name"))
+            cards[n] = cards.get(n, 0.0) + num(r.get("Sum.Incoming")) - num(r.get("Sum.Outgoing"))
+    for a in rep["accounts"]:
+        per_day = cards.get(a["name"], 0.0) / length
+        if a["kind"] == "acquiring" and per_day > 0 and a["end"] / per_day >= ACQUIRING_DAYS:
+            out.append(signal("warn", "Деньги с карт не дошли до счёта",
+                              "На эквайринге остаток за %d дн. продаж по картам. Обычно банк переводит за 1–2 дня. Либо не "
+                              "загружена выписка (последняя операция по счёту %s), либо деньги не пришли." %
+                              (round(a["end"] / per_day), max(bank_days) if bank_days else "неизвестна"), a["end"]))
+    stale = [a for a in rep["accounts"] if a["kind"] == "bank" and a["last"] and a["recent_days"] >= BANK_ACTIVE_DAYS
+             and (today - datetime.date.fromisoformat(a["last"])).days > BANK_STALE_DAYS]
+    if stale:
+        out.append(signal("warn", "Выписка банка давно не загружалась", "По этим счетам обычно есть операции почти каждый "
+                          "день, а теперь их нет. Остаток здесь может отличаться от настоящего.", None,
+                          [["Счёт", "text"], ["Последняя операция", "date"], ["Остаток", "rub"]], [[a["name"], a["last"], a["end"]] for a in stale]))
+    idle = [a for a in rep["advance"] if a["sum"] >= 1 and (a["idle"] is None or a["idle"] >= ADVANCE_STALE_DAYS)]
+    if idle:
+        out.append(signal("warn", "Подотчётные деньги без отчёта", "Деньги выданы, а отчёта или возврата нет от %d дней."
+                          % ADVANCE_STALE_DAYS, money(sum(a["sum"] for a in idle)),
+                          [["Кто", "text"], ["Держит", "rub"], ["Последнее движение", "date"]], [[a["name"], a["sum"], a["last"]] for a in idle]))
+    grew = [a for b in rep["blocks"] for a in b["articles"] if a["grew"]]
+    if grew:
+        out.append(signal("warn", "Статьи выросли", "Расход заметно выше среднего за %d прошлых таких же периода. Посмотрите "
+                          "операции статьи ниже: за что и кому." % COMPARE_PERIODS, money(sum(a["sum"] - a["base"] for a in grew)),
+                          [["Статья", "text"], ["Сейчас", "rub"], ["В среднем было", "rub"], ["Рост", "rub"]],
+                          [[a["name"], a["sum"], a["base"], money(a["sum"] - a["base"])] for a in sorted(grew, key=lambda x: x["base"] - x["sum"])]))
+    inv = max((day(r.get("DateTime.DateTyped")) for r in raw["articles_daily"]
+               if "инвентаризац" in label(r.get("Account.Name")).lower() and day(r.get("DateTime.DateTyped")) <= d_to.isoformat()
+               and abs(num(r.get("Sum.Incoming")) - num(r.get("Sum.Outgoing"))) >= 1), default="")
+    if not inv or (d_to - datetime.date.fromisoformat(inv)).days > INVENTORY_DAYS:
+        out.append(signal("warn", "Давно не было инвентаризации",
+                          ("Последняя запись о недостаче или излишках — %s." % inv if inv else "За последние месяцы нет записей о недостаче или излишках.")
+                          + " Пока её нет, пропажа продуктов не видна ни в каких расходах."))
+    dups = duplicates_of(rows)
+    if dups:
+        out.append(signal("warn", "Возможные двойные платежи", "Один получатель, одна сумма, разные документы и рядом по датам. "
+                          "Бывает честно (одинаковые счета), но проверить просто.", money(sum(d["sum"] for d in dups)),
+                          [["Кому", "text"], ["Сумма", "rub"], ["Первый", "date"], ["Второй", "date"], ["Комментарий", "text"]],
+                          [[d["to"], d["sum"], d["first"], d["second"], d["comment"]] for d in dups]))
+    blind = [r for r in rows if not r["has_who"] and not r["comment"]]
+    if blind:
+        out.append(signal("warn", "Деньги ушли без получателя и комментария", "По записи не понять, кому и за что заплатили.",
+                          money(sum(r["sum"] for r in blind)), [["Дата", "date"], ["Со счёта", "text"], ["Статья", "text"], ["Сумма", "rub"]],
+                          [[r["date"], r["from"], r["article"], r["sum"]] for r in sorted(blind, key=lambda r: -r["sum"])]))
+    manual = [r for r in rows if r["kind"] == "CUSTOM"]
+    if manual:
+        big = [r for r in manual if r["sum"] >= MANUAL_MIN]
+        out.append(signal("info", "Ручные проводки", "Эти расходы внесены вручную, а не по документу или выписке. В списке — от "
+                          f"{MANUAL_MIN:,} ₽.".replace(",", " "), money(sum(r["sum"] for r in manual)),
+                          [["Дата", "date"], ["Со счёта", "text"], ["Статья", "text"], ["Кому", "text"], ["Комментарий", "text"], ["Сумма", "rub"]],
+                          [[r["date"], r["from"], r["article"], r["to"] if r["has_who"] else "", r["comment"], r["sum"]]
+                           for r in sorted(big, key=lambda r: -r["sum"])]))
+    if s["closed"] and not s["diffs"]:
+        out.append(signal("info", "Все смены сошлись до рубля", "Во всех закрытых сменах (%d) сдано ровно столько, сколько "
+                          "рассчитала касса. Значит, настоящий пересчёт денег в iiko не записан: если пересчитанная сумма не "
+                          "вносится, недостачу эти цифры не покажут." % s["closed"]))
+    order = {"bad": 0, "warn": 1, "info": 2}
+    return sorted(out, key=lambda x: order[x["level"]])
+
+
+def build(raw, d_from, d_to, today, personal=()):
+    """Отчёт из данных iiko. Ничего не запрашивает и не сохраняет."""
+    accounts = money_accounts(raw, d_from, d_to, today)
+    flows, internal = flows_of(raw)
+    blocks, revenue, revenue_base = articles_of(raw, d_from, d_to, set(personal))
+    rows = money_rows(raw)
+    expenses = money(sum(b["sum"] for b in blocks))
+    change = sum(a["end"] - a["start"] for a in accounts)
+    length = (d_to - d_from).days + 1
+    owners = sorted((op_row(r) for r in raw["owner_ops"]), key=lambda o: o["date"])
+    lumps = lumps_of(raw)
+    salary_now = unaccrued(lumps, d_from, d_to)
+    rep = {
+        "position": position_of(raw, sum(a["end"] for a in accounts), lumps, d_to),
+        "earned": {"value": money(revenue - expenses - salary_now), "book": money(revenue - expenses), "salary": salary_now,
+                   "month_open": d_to == today},
+        "months": months_of(raw, lumps, d_from, d_to),
+        "period": {"from": d_from.isoformat(), "to": d_to.isoformat(), "days": length},
+        "today": today.isoformat(),
+        "money": {"total": money(sum(a["end"] for a in accounts)),
+                  "cash": money(sum(a["end"] for a in accounts if a["kind"] == "cash")),
+                  "bank": money(sum(a["end"] for a in accounts if a["kind"] != "cash")),
+                  "change": money(change)},
+        "accounts": accounts,
+        "reconciled": all(abs(a["diff"]) < 1 for a in accounts) and abs(sum(f["net"] for f in flows) - change) < 1,
+        "flows": flows, "internal": internal,
+        "revenue": revenue, "revenue_base": revenue_base,
+        "expenses": expenses, "result": money(revenue - expenses),
+        "expenses_base": money(sum(b["base"] for b in blocks)),
+        "blocks": blocks,
+        "compare": length >= COMPARE_MIN_DAYS,
+        "salary": salary_gap(raw, d_to, today),
+        "cancels": cancels_of(raw),
+        "shifts": shifts_of(raw, d_from, d_to, today),
+        "advance": advance_of(raw, d_from, d_to, today),
+        "owners": {"sum": money(sum(o["sum"] for o in owners)), "ops": owners[:OPS_LIMIT]},
+        "top_payments": sorted(rows, key=lambda r: -r["sum"])[:15],
+    }
+    rep["signals"] = signals_of(rep, raw, rows, d_from, d_to, today)
+    return rep
+
+
+class Finance:
+    """Отчёты держим только в памяти: на диск финансы не попадают."""
+
+    def __init__(self, server):
+        self.server = server
+        self.cache = {}
+        self.lock = threading.Lock()
+
+    def today(self):
+        return datetime.datetime.now(self.server.tz).date()
+
+    def report(self, d_from, d_to, refresh=False):
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        today = self.today()
+        d_to = min(d_to, today)
+        d_from = min(d_from, d_to)
+        if (d_to - d_from).days + 1 > MAX_DAYS:
+            raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
+        key = (d_from, d_to)
+        with self.lock:
+            saved = self.cache.get(key)
+            if saved and not refresh and time.time() - saved["updated"] <= CACHE_TTL:
+                return saved
+        raw = self.server.session(lambda k: fetch_raw(self.server, k, d_from, d_to))
+        rep = build(raw, d_from, d_to, today, self.server.personal)
+        rep["updated"] = int(time.time())
+        with self.lock:
+            self.cache[key] = rep
+            for old in sorted(self.cache, key=lambda k: self.cache[k]["updated"])[:-CACHE_SIZE]:
+                del self.cache[old]
+        return rep

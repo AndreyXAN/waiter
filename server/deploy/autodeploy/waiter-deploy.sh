@@ -87,7 +87,7 @@ MSG="$(git -C "$REPO" log -1 --format=%s "$NEW" | head -c 200)"
 # ---------------------------------------------------------------- проверка до установки
 # ---------------------------------------------------------------- кабинет ресторанов
 CAB_APP=$APP/cabinet
-CAB_FILES="cabinet.py store.py menu_check.py iiko.py check_cabinet.py cabinet.html menu_template.xlsx"
+CAB_FILES="cabinet.py store.py menu_check.py iiko.py finance.py check_cabinet.py cabinet.html menu_template.xlsx"
 cabinet_changed() {
   local f
   for f in $CAB_FILES; do cmp -s "$REPO/cabinet/$f" "$CAB_APP/$f" || return 0; done
