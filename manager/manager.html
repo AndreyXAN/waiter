@@ -76,9 +76,11 @@
   #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
            border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
 </style>
+<link rel="stylesheet" href="/brand/brand.css">
+<link rel="icon" href="/brand/mark.svg" type="image/svg+xml">
 </head>
-<body>
-<header><b>Кабинет управляющего</b><span class="who" id="who"></span></header>
+<body class="brand-anim">
+<header><div class="brand-hd"><span class="brand"></span><span class="sub">Кабинет управляющего</span></div><span class="who" id="who"></span></header>
 <main id="app"><p class="muted">Загрузка…</p></main>
 <div id="toast"></div>
 <script>

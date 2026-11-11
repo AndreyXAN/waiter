@@ -733,12 +733,12 @@ class Handler(BaseHTTPRequestHandler):
         return self.send(HTTPStatus.OK, {"id": g["id"]})
 
 
-ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-<stop offset="0" stop-color="#7c3aed"/><stop offset=".6" stop-color="#db2777"/><stop offset="1" stop-color="#f97316"/></linearGradient></defs>
-<rect width="96" height="96" rx="22" fill="url(#g)"/><path d="M48 16l9 19 21 3-15 14 4 21-19-10-19 10 4-21-15-14 21-3z" fill="#fde68a"/></svg>"""
+ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="#1e1b22"/>
+<circle cx="48" cy="48" r="10" fill="#e9a85c"/><circle cx="48" cy="48" r="19" fill="none" stroke="#e9a85c" stroke-width="1.8" opacity=".6"/><circle cx="48" cy="48" r="29" fill="none" stroke="#e9a85c" stroke-width="1.2" opacity=".3"/>
+<circle cx="74" cy="74" r="15" fill="#28242d" stroke="#e9a85c" stroke-width="1.2"/><path transform="translate(60.6 60.2) scale(.28)" d="M48 16l9 19 21 3-15 14 4 21-19-10-19 10 4-21-15-14 21-3z" fill="#e9a85c"/></svg>"""
 MANIFEST = json.dumps({"name": "Тренажёр официанта", "short_name": "Тренажёр", "start_url": PREFIX + "/",
-                       "scope": PREFIX + "/", "display": "standalone", "background_color": "#7c3aed",
-                       "theme_color": "#6d28d9",
+                       "scope": PREFIX + "/", "display": "standalone", "background_color": "#1e1b22",
+                       "theme_color": "#1e1b22",
                        "icons": [{"src": PREFIX + "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]},
                       ensure_ascii=False)
 

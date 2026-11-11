@@ -51,9 +51,11 @@
   .err { color: var(--bad); }
   .meta { color: var(--muted); font-size: 12px; white-space: pre-wrap; }
 </style>
+<link rel="stylesheet" href="/brand/brand.css">
+<link rel="icon" href="/brand/mark.svg" type="image/svg+xml">
 </head>
-<body>
-<header>Помощник официанта: тест <span id="conn" class="dot" title="связь с сервером"></span></header>
+<body class="brand-anim">
+<header><div class="brand-hd"><span class="brand"></span><span class="sub">Тест стола с телефона</span></div> <span id="conn" class="dot" title="связь с сервером"></span></header>
 <main>
   <div id="keybox" class="card row" style="display:none">
     <span id="keymsg" style="flex-basis:100%;color:var(--bad)">Нужен пароль</span>
