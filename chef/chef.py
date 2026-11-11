@@ -621,7 +621,7 @@ ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect widt
 <path d="M30 52c-6 0-11-5-11-11s5-11 11-11c2-7 9-12 18-12s16 5 18 12c6 0 11 5 11 11s-5 11-11 11v18H30z" fill="#fff"/>
 <rect x="30" y="64" width="36" height="6" fill="#1f6f5c" opacity=".35"/></svg>"""
 MANIFEST = json.dumps({"name": "Кабинет шефа", "short_name": "Шеф", "start_url": PREFIX + "/", "scope": PREFIX + "/",
-                       "display": "standalone", "background_color": "#f6f5f1", "theme_color": "#1f6f5c",
+                       "display": "standalone", "background_color": "#f6efe5", "theme_color": "#1f6f5c",
                        "icons": [{"src": PREFIX + "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]},
                       ensure_ascii=False)
 

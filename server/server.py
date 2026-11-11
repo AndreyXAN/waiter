@@ -3616,13 +3616,13 @@ DEVICES_PAGE = r'''<!doctype html>
 <title>Платы на столах</title>
 <style>
   :root {
-    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
-    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e; --sel: #e6f2ee; --log: #fbfaf7;
+    --bg: #f6efe5; --card: #fffaf2; --text: #1e1b22; --muted: #6f675f; --line: #e3d8c8;
+    --accent: #e9a85c; --accent-text: #1e1b22; --warn: #9a5a00; --bad: #b3261e; --sel: #fbe9cf; --log: #fffdf8; --accent-ink: #96591a;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
-      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d; --sel: #1b2b26; --log: #181817;
+      --bg: #1e1b22; --card: #28242d; --text: #f6efe5; --muted: #a79f95; --line: #3a3541;
+      --accent: #e9a85c; --accent-text: #1e1b22; --warn: #f0c27a; --bad: #f2867d; --sel: #3a2f22; --log: #19161c; --accent-ink: #e9a85c;
     }
   }
   * { box-sizing: border-box; }
@@ -3659,7 +3659,7 @@ DEVICES_PAGE = r'''<!doctype html>
   #log .srv { color: var(--muted); font-style: italic; }
   #log .alarm { color: var(--bad); font-weight: 600; }
   .empty { color: var(--muted); text-align: center; padding: 18px; }
-  a { color: var(--accent); }
+  a { color: var(--accent-ink); }
   #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 600px; margin: 0 auto; padding: 12px 14px;
            border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 3; }
 </style>
