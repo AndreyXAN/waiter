@@ -10,17 +10,17 @@
 <link rel="icon" href="/chef/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="/chef/icon.svg">
 <meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="theme-color" content="#f6f5f1" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#151514" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#f6efe5" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#1e1b22" media="(prefers-color-scheme: dark)">
 <style>
   :root {
-    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
-    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e; --good: #1f6f5c; --flag: #fff4e0; --rec: #c62828;
+    --bg: #f6efe5; --card: #fffaf2; --text: #1e1b22; --muted: #6f675f; --line: #e3d8c8;
+    --accent: #e9a85c; --accent-text: #1e1b22; --warn: #9a5a00; --bad: #b3261e; --good: #557060; --flag: #fbe9cf; --rec: #c62828; --accent-ink: #96591a;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
-      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d; --good: #3fae94; --flag: #2e2819; --rec: #ef5350;
+      --bg: #1e1b22; --card: #28242d; --text: #f6efe5; --muted: #a79f95; --line: #3a3541;
+      --accent: #e9a85c; --accent-text: #1e1b22; --warn: #f0c27a; --bad: #f2867d; --good: #8fa592; --flag: #3a2f22; --rec: #ef5350; --accent-ink: #e9a85c;
     }
   }
   * { box-sizing: border-box; }
@@ -75,9 +75,10 @@
   #toast { position: fixed; left: 16px; right: 16px; bottom: 16px; max-width: 728px; margin: 0 auto; padding: 12px 14px;
            border-radius: 12px; background: var(--text); color: var(--bg); display: none; z-index: 10; }
 </style>
+<link rel="stylesheet" href="/brand/brand.css">
 </head>
-<body>
-<header><b>Кабинет шефа</b><span class="who" id="who"></span></header>
+<body class="brand-anim">
+<header><div class="brand-hd"><span class="brand"></span><span class="sub">Кабинет шефа</span></div><span class="who" id="who"></span></header>
 <main id="app"><p class="muted">Загрузка…</p></main>
 <div id="toast"></div>
 <script>

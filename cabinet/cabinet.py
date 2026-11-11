@@ -169,7 +169,7 @@ def public_restaurant(r, role):
 # ставит только известные ему файлы кабинета.
 MANIFEST = json.dumps({
     "name": "Кабинет ресторана", "short_name": "Кабинет", "id": PREFIX + "/", "start_url": PREFIX + "/",
-    "scope": PREFIX + "/", "display": "standalone", "background_color": "#f6f5f1", "theme_color": "#f6f5f1",
+    "scope": PREFIX + "/", "display": "standalone", "background_color": "#f6efe5", "theme_color": "#f6efe5",
     "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
               {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}],
 }, ensure_ascii=False)

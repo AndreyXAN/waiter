@@ -491,12 +491,15 @@ def percent(a, b):
     return f"{round(100 * a / b)}%" if b else "—"
 
 
+BRAND_NAME = ""        # имя бренда в шапке отчёта; задаёт server.py (одна настройка BRAND_NAME)
+
+
 def render_html(rep, title="Отзывы гостей"):
     e = html.escape
     t = rep["tones"]
     n = rep["total"]
     act = rep.get("activity") or {}
-    color = {"pos": "#1a7f37", "neg": "#cf222e", "mixed": "#9a6700", "neutral": "#57606a"}
+    color = {"pos": "#557060", "neg": "#b3261e", "mixed": "#c98a3f", "neutral": "#a79f95"}
     rows = []
     for k, name in TOPICS.items():
         v = rep["topics"][k]
@@ -516,23 +519,27 @@ def render_html(rep, title="Отзывы гостей"):
         daily = "<h2>По дням</h2><table><tr><th>День</th><th>Отзывов</th><th>Довольны</th><th>Недовольны</th></tr>" + \
             "".join(f"<tr><td>{d['day']}</td><td>{d['total']}</td><td class=p>{d['pos']}</td><td class=n>{d['neg']}</td></tr>"
                     for d in rep["daily"]) + "</table>"
+    brand = f"<p class=bn><i></i>{e(BRAND_NAME)}</p>" if BRAND_NAME else ""
     rating = f"<div class=k><b>{rep['rating']}</b>средняя оценка ({rep['ratings']})</div>" if rep.get("rating") else ""
     return f"""<!doctype html><html lang=ru><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>{e(title)}</title>
 <style>
-body{{font:16px/1.45 system-ui,sans-serif;margin:0 auto;max-width:760px;padding:16px;color:#1f2328;background:#fff}}
-h1{{font-size:22px;margin:0 0 4px}} h2{{font-size:18px;margin:24px 0 8px}} .sub{{color:#57606a;margin:0 0 16px}}
-.sum{{background:#f6f8fa;border-radius:8px;padding:12px 14px}}
+html{{background:#f6efe5}}
+body{{font:16px/1.45 Jost,system-ui,sans-serif;margin:0 auto;max-width:760px;padding:16px;color:#1e1b22;background:#f6efe5}}
+.bn{{font:13px/1 Forum,Georgia,serif;letter-spacing:.2em;text-transform:uppercase;margin:0 0 14px;padding-bottom:12px;border-bottom:1px solid #e9a85c}}
+.bn i{{display:inline-block;width:9px;height:9px;border-radius:50%;background:#e9a85c;margin-right:9px;box-shadow:0 0 0 4px rgba(233,168,92,.25)}}
+h1{{font:400 26px/1.15 Forum,Georgia,serif;letter-spacing:.02em;margin:0 0 4px}} h2{{font:400 20px/1.2 Forum,Georgia,serif;margin:24px 0 8px}} .sub{{color:#6f675f;margin:0 0 16px}}
+.sum{{background:#fffaf2;border:1px solid #e3d8c8;border-radius:12px;padding:12px 14px}}
 .kpi{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin:16px 0}}
-.k{{background:#f6f8fa;border-radius:8px;padding:10px}} .k b{{display:block;font-size:24px}}
-table{{border-collapse:collapse;width:100%}} td,th{{padding:6px 8px;border-bottom:1px solid #d0d7de;text-align:left}}
-td.p,td.n{{text-align:right;width:70px}} .p{{color:#1a7f37}} .n{{color:#cf222e}}
-ul{{list-style:none;padding:0}} li{{border-left:4px solid;padding:6px 10px;margin:8px 0;background:#f6f8fa;border-radius:0 6px 6px 0}}
-small{{color:#57606a}}
-@media (prefers-color-scheme:dark){{body{{background:#0d1117;color:#e6edf3}} .sum,.k,li{{background:#161b22}}
-td,th{{border-color:#30363d}} small,.sub{{color:#8b949e}}}}
-</style></head><body>
-<h1>{e(title)}</h1><p class=sub>{e(rep['day'])} · отчёт собран {e(rep.get('generated', '')[:16].replace('T', ' '))}</p>
+.k{{background:#fffaf2;border:1px solid #e3d8c8;border-radius:12px;padding:10px}} .k b{{display:block;font:400 28px/1.2 Forum,Georgia,serif}}
+table{{border-collapse:collapse;width:100%}} td,th{{padding:6px 8px;border-bottom:1px solid #e3d8c8;text-align:left}}
+td.p,td.n{{text-align:right;width:70px}} .p{{color:#557060}} .n{{color:#b3261e}}
+ul{{list-style:none;padding:0}} li{{border-left:4px solid;padding:6px 10px;margin:8px 0;background:#fffaf2;border-radius:0 8px 8px 0}}
+small{{color:#6f675f}} a{{color:#96591a}}
+@media (prefers-color-scheme:dark){{html,body{{background:#1e1b22;color:#f6efe5}} .sum,.k,li{{background:#28242d}}
+.sum,.k,td,th{{border-color:#3a3541}} small,.sub{{color:#a79f95}} a{{color:#e9a85c}} .p{{color:#8fa592}} .n{{color:#f2867d}}}}
+</style><link rel=stylesheet href="/brand/brand.css"></head><body>
+{brand}<h1>{e(title)}</h1><p class=sub>{e(rep['day'])} · отчёт собран {e(rep.get('generated', '')[:16].replace('T', ' '))}</p>
 <div class=sum>{e(rep['summary'])}</div>
 <div class=kpi><div class=k><b>{n}</b>отзывов</div><div class=k><b class=p>{percent(t['pos'], n)}</b>довольны</div>
 <div class=k><b class=n>{percent(t['neg'], n)}</b>недовольны</div>{rating}
@@ -540,7 +547,7 @@ td,th{{border-color:#30363d}} small,.sub{{color:#8b949e}}}}
 {daily}
 {"<h2>О чём говорят</h2><table><tr><th>Тема</th><th>Хвалят</th><th>Жалобы</th></tr>" + "".join(rows) + "</table>" if rows else ""}
 {"<h2>Блюда в отзывах</h2><table><tr><th>Блюдо</th><th>Хвалят</th><th>Жалобы</th></tr>" + "".join(dish_rows) + "</table>" if dish_rows else ""}
-<h2>Отзывы (сначала жалобы)</h2><ul>{"".join(quotes) or "<li style='border-color:#d0d7de'>Отзывов нет</li>"}</ul>
+<h2>Отзывы (сначала жалобы)</h2><ul>{"".join(quotes) or "<li style='border-color:#e3d8c8'>Отзывов нет</li>"}</ul>
 <p class=sub>Помощник: вопросов {act.get('questions', 0)}, вызовов официанта {act.get('waiter_calls', 0)}, просьб о счёте {act.get('bills', 0)}.
 Имена, телефоны и почта гостей в отчёт не попадают.</p>
 </body></html>"""
@@ -637,7 +644,7 @@ def send_email_sync(rep):
     link = report_link(rep["day"])
     msg = EmailMessage()
     msg["Subject"] = email_subject(rep)
-    msg["From"] = formataddr(("Помощник официанта", SMTP_USER))
+    msg["From"] = formataddr((BRAND_NAME or "Помощник официанта", SMTP_USER))
     msg["To"] = ", ".join(to)
     msg["Message-ID"] = make_msgid()
     msg.set_content(telegram_text(rep, link))

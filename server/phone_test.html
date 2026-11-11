@@ -6,15 +6,15 @@
 <title>Помощник: тест с телефона</title>
 <style>
   :root {
-    --bg: #f6f5f1; --card: #ffffff; --text: #1d1d1b; --muted: #6b6a66; --line: #e2e0d9;
-    --accent: #1f6f5c; --accent-text: #ffffff; --warn: #a15c00; --bad: #b3261e;
-    --guest: #eef2f0; --bot: #fff4e0;
+    --bg: #f6efe5; --card: #fffaf2; --text: #1e1b22; --muted: #6f675f; --line: #e3d8c8;
+    --accent: #e9a85c; --accent-text: #1e1b22; --warn: #9a5a00; --bad: #b3261e;
+    --guest: #efe6d8; --bot: #fbe9cf; --accent-ink: #96591a;
   }
   @media (prefers-color-scheme: dark) {
     :root {
-      --bg: #151514; --card: #1f1f1d; --text: #efeee9; --muted: #a09f99; --line: #33322f;
-      --accent: #3fae94; --accent-text: #0b1512; --warn: #e0a24a; --bad: #f2867d;
-      --guest: #252a28; --bot: #2e2819;
+      --bg: #1e1b22; --card: #28242d; --text: #f6efe5; --muted: #a79f95; --line: #3a3541;
+      --accent: #e9a85c; --accent-text: #1e1b22; --warn: #f0c27a; --bad: #f2867d;
+      --guest: #2c2832; --bot: #3a2f22; --accent-ink: #e9a85c;
     }
   }
   * { box-sizing: border-box; }
@@ -51,9 +51,11 @@
   .err { color: var(--bad); }
   .meta { color: var(--muted); font-size: 12px; white-space: pre-wrap; }
 </style>
+<link rel="stylesheet" href="/brand/brand.css">
+<link rel="icon" href="/brand/mark.svg" type="image/svg+xml">
 </head>
-<body>
-<header>Помощник официанта: тест <span id="conn" class="dot" title="связь с сервером"></span></header>
+<body class="brand-anim">
+<header><div class="brand-hd"><span class="brand"></span><span class="sub">Тест стола с телефона</span></div> <span id="conn" class="dot" title="связь с сервером"></span></header>
 <main>
   <div id="keybox" class="card row" style="display:none">
     <span id="keymsg" style="flex-basis:100%;color:var(--bad)">Нужен пароль</span>
