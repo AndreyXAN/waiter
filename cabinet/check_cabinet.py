@@ -695,6 +695,29 @@ def check_finance(port, andrey, owner, admin, stranger):
         check("Все смены сошлись до рубля" in {x["title"] for x in finance.build(clean, d1, d2, dt.date(2026, 11, 5))["signals"]},
               "если смены сходятся до рубля, сказано, что пересчёт в iiko не виден")
 
+        print("  Коротко: итоги, на что обратить внимание, советы")
+        sm = r["summary"]
+        k = sm["kpi"]
+        check(k["revenue_delta"] == -2 and k["food"] == 25.6 and k["place"] == 15.4 and k["discounts"] == 2.5,
+              "доли выручки: продукты, помещение, скидки; сравнение выручки с обычной")
+        check(k["checks"] == 3 and k["avg_check"] == 3033.33, "чеки: отменённый без новой оплаты не считается, перебитый — новым номером")
+        check(k["margin"] == -44.1 and sm["lines"][1]["level"] == "bad" and "-44,1%" in sm["lines"][1]["text"], "месяц в минусе виден первым делом")
+        check(any("Зарплата и персонал — 83,6%" in a for a in sm["advice"]) and any("Период в минусе" in a for a in sm["advice"])
+              and not any("Продукты съедают" in a for a in sm["advice"]), "советы только по тому, что вышло за ориентиры")
+        check(sm["attention"][0]["title"] == "Отмены чеков без новой оплаты" and len(sm["attention"]) <= finance.ATTENTION_SHOWN
+              and all(a["level"] != "info" for a in sm["attention"]), "на что обратить внимание: сначала важные сигналы")
+        check(len(sm["days"]) == 30 and sm["days"][4] == {"date": "2026-10-05", "weekday": "понедельник", "revenue": 400000, "usual": 0,
+              "delta": None, "checks": 1, "avg_check": 3000}, "по дням: выручка, обычная выручка в этот день недели, чеки")
+        ten = finance.build(raw, dt.date(2026, 10, 1), dt.date(2026, 10, 10), dt.date(2026, 11, 5))["summary"]
+        check(ten["kpi"]["margin"] is None and ten["kpi"]["staff"] is None and "не считаю" in ten["lines"][1]["text"],
+              "за 10 дней заработок, зарплату и аренду не считаем: они приходят раз в месяц")
+        long_rep = finance.build(raw, dt.date(2026, 8, 1), dt.date(2026, 10, 30), dt.date(2026, 11, 5))["summary"]
+        check(long_rep["days"] == [], "длинный период без таблицы по дням")
+        food = dict(raw, articles_daily=raw["articles_daily"] + [{"DateTime.DateTyped": "2026-10-09T00:00:00", "Account.Name": "Расход продуктов",
+                    "Account.Type": "COST_OF_GOODS_SOLD", "Sum.Incoming": 60000, "Sum.Outgoing": 0}])
+        check(any("Продукты съедают 41%" in a for a in finance.build(food, d1, d2, dt.date(2026, 11, 5))["summary"]["advice"]),
+              "продукты выше 35% — совет разобраться с техкартами и ценами")
+
         cabinet.FINANCE = False
         st, body = andrey.call("GET", url)
         check(st == 503 and "не настроена" in body.get("error", ""), "нет ключей iiko — понятное сообщение")

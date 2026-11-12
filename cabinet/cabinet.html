@@ -109,7 +109,7 @@
   .sig > div { margin-top: 8px; display: grid; gap: 8px; }
   .sum { white-space: nowrap; font-weight: 600; }
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
-  .dot.bad { background: var(--bad); } .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); } .dot.warn { background: var(--warn); } .dot.good { background: var(--good); }
   .art { border-top: 1px solid var(--line); padding: 8px 0; }
   .art .inner { margin-top: 8px; display: grid; gap: 8px; }
   .art .art { margin-left: 12px; }
@@ -275,7 +275,7 @@ let finData = null, finPeriod = null, finSeq = 0;
 const rub = n => Math.round(n || 0).toLocaleString("ru-RU") + " ₽";
 const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const dmy = s => s ? new Date(s + "T12:00").toLocaleDateString("ru-RU", { day: "numeric", month: "numeric", year: "2-digit" }) : "—";
-const FIN_PERIODS = [["month", "Этот месяц"], ["prevmonth", "Прошлый месяц"], ["month30", "30 дней"], ["days90", "90 дней"], ["week", "7 дней"]];
+const FIN_PERIODS = [["prevmonth", "Прошлый месяц"], ["days10", "Последние 10 дней"], ["month", "Этот месяц"], ["month30", "30 дней"], ["days90", "90 дней"], ["week", "7 дней"]];
 const monthName = m => new Date(m + "-15T12:00").toLocaleDateString("ru-RU", { month: "long", year: "numeric" });
 // за что «заработали»: за этот месяц, за целый прошлый месяц или за выбранный период
 function earnedFor(r) {
@@ -287,11 +287,11 @@ function earnedFor(r) {
 }
 function finRange(kind) {
   const t = new Date(), d = (y, m, n) => new Date(y, m, n), y = t.getFullYear(), m = t.getMonth(), n = t.getDate();
-  return ({ week: [d(y, m, n - 6), t], month30: [d(y, m, n - 29), t], month: [d(y, m, 1), t], prevmonth: [d(y, m - 1, 1), d(y, m, 0)],
+  return ({ week: [d(y, m, n - 6), t], days10: [d(y, m, n - 10), d(y, m, n - 1)], month30: [d(y, m, n - 29), t], month: [d(y, m, 1), t], prevmonth: [d(y, m - 1, 1), d(y, m, 0)],
             days90: [d(y, m, n - 89), t] }[kind] || [d(y, m, 1), t]).map(isoDay);
 }
 async function showFinance(refresh) {
-  if (!finPeriod) finPeriod = finRange(localGet("finp") || "month");
+  if (!finPeriod) finPeriod = finRange(localGet("finp") || "prevmonth");
   const seq = ++finSeq;
   cur = null;
   app.classList.add("wide");
@@ -354,7 +354,22 @@ function financeView(r) {
       ${rows.join("") || `<tr><td class="l muted">Нет</td><td></td><td></td></tr>`}
       <tr><td class="l"><b>Итого</b></td><td></td><td><b>${big ? "≈ " : ""}${rub(total)}</b></td></tr></table></div>`;
   const moneyRows = moneyLines.map(([n, s, v]) => `<tr><td class="l">${n}</td><td>${rub(s)}</td><td>${rub(v)}</td></tr>`);
-  return `<div class="stats">
+  const sm = r.summary, DOT = { good: "good", bad: "bad", warn: "warn", info: "info" };
+  const summary = `<div class="card"><h2>Коротко</h2>
+      ${sm.lines.map(l => `<p style="margin:0"><i class="dot ${DOT[l.level]}"></i> ${esc(l.text)}</p>`).join("")}
+      ${sm.attention.length ? `<h3 style="margin:8px 0 0">На что обратить внимание</h3>
+        ${sm.attention.map(a => `<p style="margin:0"><i class="dot ${a.level}"></i> ${esc(a.title)}${a.sum !== null ? ` <span class="muted">· ${rub(a.sum)}</span>` : ""}</p>`).join("")}
+        <span class="muted">Подробно — ниже, в «Что проверить».</span>` : ""}
+      <h3 style="margin:8px 0 0">Что можно сделать лучше</h3>
+      ${sm.advice.length ? `<ol style="margin:0;padding-left:20px">${sm.advice.map(a => `<li>${esc(a)}</li>`).join("")}</ol>`
+        : `<p class="muted" style="margin:0">Явных провалов в цифрах нет. Держите продукты и зарплату в своих рамках и смотрите сигналы ниже.</p>`}
+      <p class="muted" style="margin:0">Ориентиры для ресторана: продукты до 32% выручки, зарплата с персоналом до 30%, помещение до 15%, заработать — от 10%. Советы считает программа по цифрам iiko, не нейросеть.</p></div>`;
+  const deltaCell = v => v === null ? "—" : (v > 0 ? "+" : "") + v + "%";
+  const days = sm.days.length ? `<div class="card"><h2>По дням</h2>
+      ${finTable([["Дата", "date"], ["День", "text"], ["Выручка", "rub"], ["Обычно в этот день", "rub"], ["Разница", "text"], ["Чеков", "text"], ["Средний чек", "rub"]],
+        sm.days.map(x => [x.date, x.weekday, x.revenue, x.usual, deltaCell(x.delta), x.checks, x.avg_check]))}
+      <p class="muted" style="margin:0">«Обычно» — средняя выручка в тот же день недели за 4 недели до него. Чеки — оплаченные наличными и картой.</p></div>` : "";
+  return `${summary}<div class="stats">
       <div class="stat"><b>${rub(p.money)}</b><span class="muted">есть денег</span></div>
       <div class="stat"><b>${approx(p.pending_salary)}${rub(p.we_owe_total)}</b><span class="muted">мы должны</span></div>
       <div class="stat"><b class="${e.value < 0 ? "bad" : "good"}">${approx(e.salary)}${rub(e.value)}</b><span class="muted">заработали ${esc(earnedFor(r))}</span></div></div>
@@ -367,6 +382,7 @@ function financeView(r) {
       ${posTable("Мы должны", p.we_owe.map(posLine), p.we_owe_total, p.pending_salary)}
       <p style="margin:0"><b>Если все рассчитаются, останется: ${approx(p.pending_salary)}<span class="${p.net < 0 ? "bad" : "good"}">${rub(p.net)}</span></b></p>
       <p class="muted" style="margin:0">Это по учёту iiko. Не видны налоги: iiko записывает их при оплате. Не видны и счета, которые ещё не внесли. Товар на складах сюда не входит.</p></div>
+    ${days}
     <div class="card"><h2>Заработали по месяцам</h2>
       ${finTable([["Месяц", "text"], ["Выручка", "rub"], ["Расходы", "rub"], ["Оклады ещё не начислены (примерно)", "rub"], ["Заработали", "rub"]],
         r.months.map(m => [monthName(m.month) + (m.open ? " (идёт)" : ""), m.revenue, m.expenses, m.salary, m.earned]), "Нет данных.")}
