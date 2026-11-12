@@ -197,7 +197,7 @@ CHAT_LIGHT_MODEL = os.environ.get("LLM_LIGHT", "aliceai-llm-flash").strip()
 RUB_PER_1K = {"yandexgpt-5.1": 0.8, "aliceai-llm-flash": 0.1, "qwen3.6-35b-a3b": 0.2, "deepseek-v4.1-flash": 0.3}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
 # разговорная Катя для всех столов: ключ из CHAT_MODELS; off = старая схема (правила + пересказ моделью)
-CHAT_LIVE = os.environ.get("LLM_CHAT", "free51").strip().lower()
+CHAT_LIVE = os.environ.get("LLM_CHAT", "free3").strip().lower()
 CHAT_USAGE_FILE = os.path.join(DATA_DIR, "chat_usage.json")   # сколько токенов потрачено (бесплатный запас GigaChat)
 CHAT_PAUSE_S = 3600      # модель сказала «кончились токены / нет доступа»: час работаем по старой схеме
 # экономный режим (ключи eco*): модель не зовём, если правила ответили уверенно
