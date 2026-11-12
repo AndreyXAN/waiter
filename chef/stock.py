@@ -8,7 +8,8 @@
     POST /resto/api/v2/reports/olap  (TRANSACTIONS)     расход склада кухни за 14 дней: на сколько дней хватит;
                                                         движения товара, приходы с поставщиками, инвентаризации
 Движения продукта, разбор «почему минус» и закупка по поставщикам — в конце файла. Всё считает программа,
-ИИ лишь понимает просьбу шефа (brain.py). Суммы в рублях шефу не показываем.
+ИИ лишь понимает просьбу шефа (brain.py). Суммы в рублях шефу не показываем; исключение — приём накладных
+(invoice.py): price_rows() берёт суммы прошлых приходов, чтобы показать рост цены.
 
 Настройки (переменные окружения, те же, что у кабинета управляющего, файл /etc/waiter/iiko-server.env):
     IIKO_SERVER_URL       адрес сервера iiko, например https://ресторан.iiko.it/resto
@@ -146,6 +147,13 @@ class Server:
             key, ["Product.Id", "TransactionType", "DateTime.DateTyped", "Counteragent.Name"], PURCHASE_LOOK,
             TransactionType=("INVOICE",) + OUT_TYPES))
 
+    def price_rows(self, days):
+        """Для приёма накладных: прошлые приходы с суммой (цена = сумма / количество), поставщиком и номером документа.
+        Единственное место, где кабинет шефа берёт из iiko деньги (решение Андрея 12.11.2026: на накладной шеф цены видит)."""
+        return self.session(lambda key: self.olap(
+            key, ["Product.Id", "DateTime.DateTyped", "Counteragent.Name", "Document"], days,
+            fields=("Amount.In", "Sum.Incoming"), TransactionType=("INVOICE",)))
+
     def fetch_with(self, key):
         try:
             stores = {s.findtext("id"): (s.findtext("name") or "").strip()
@@ -208,7 +216,11 @@ def build(products, balance, moves, store_id, store_name, stores=None, today=Non
     items.sort(key=lambda i: norm(i["name"]))
     idle = sum(1 for pid in ({k for k, v in amount.items() if round(v, 3)} | seen) - used
                if products.get(pid, {}).get("productType") in GOODS)
-    return {"store": store_name, "updated": int(time.time()), "items": items, "idle": idle}
+    # catalog — вся номенклатура товаров (и без движения): по ней подбирают строки накладной поставщика
+    catalog = sorted(({"id": pid, "name": re.sub(r"\s+", " ", p.get("name") or "").strip(), "unit": (p.get("mainUnit") or "").strip()}
+                      for pid, p in products.items() if p.get("productType") == "GOODS" and p.get("deleted") != "true"
+                      and (p.get("name") or "").strip()), key=lambda p: norm(p["name"]))
+    return {"store": store_name, "updated": int(time.time()), "items": items, "idle": idle, "catalog": catalog}
 
 
 class Cache:
@@ -244,6 +256,9 @@ class Cache:
 
     def purchase_rows(self):
         return self.remember(("purchase",), self.server.purchase_rows)
+
+    def price_rows(self, days):
+        return self.remember(("prices", days), lambda: self.server.price_rows(days))
 
 
 # ---------------------------------------------------------------- движения, «почему минус», закупка

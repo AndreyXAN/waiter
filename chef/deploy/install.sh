@@ -39,7 +39,7 @@ say "1/5 Проверка кабинета шефа"
 
 say "2/5 Файлы"
 install -d -m 755 "$CHEF"
-for f in chef.py stock.py brain.py speech.py check_chef.py chef.html; do install -m 644 "$SRC/$f" "$CHEF/$f"; done
+for f in chef.py stock.py brain.py speech.py invoice.py check_chef.py chef.html; do install -m 644 "$SRC/$f" "$CHEF/$f"; done
 install -d -m 750 -o "$SVC" -g "$SVC" "$DATA"
 
 say "3/5 Настройки и служба waiter-chef"

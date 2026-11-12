@@ -1,0 +1,630 @@
+"""
+Приём накладных по фото: шеф фотографирует листы поставщика (счёт, УПД, ТОРГ-12, накладная от руки), кабинет читает
+их, сверяет суммы, подбирает поставщика и товары iiko и готовит приход. Решения Андрея 12.11.2026:
+  - цена в iiko вносится С НДС; на этом экране шеф цены видит (бумага и так у него в руках);
+  - цена выросла против прошлого прихода от этого же поставщика — строка красная (RISE_RED процентов и больше);
+  - фото листов хранятся рядом с накладной, их можно поднять из истории;
+  - в iiko пока НИЧЕГО не пишется: готовая накладная ждёт отдельную учётку iiko с одним правом «создавать приходные».
+
+Как читаем лист:
+  1. Yandex Vision OCR (тот же ключ YC_API_KEY, роль ai.vision.user): текст и таблицы листа, в том числе боком.
+  2. Модель кабинета (brain.load_models) лишь раскладывает этот текст по полям: вид, поставщик, номер, дата, строки.
+     Считает и сверяет программа: количество × цена = сумма строки, сумма строк = итог, числа есть в тексте листа.
+  3. Если OCR недоступен — модель с картинкой (CHEF_VISION_MODELS), если она настроена.
+Листы одной поставки склеиваются: счёт на оплату и УПД/ТОРГ-12 на тот же товар — один приход, номер и дата из УПД.
+
+Настройки:
+    CHEF_OCR_MODELS      модели OCR по очереди, по умолчанию «table,handwritten»
+    CHEF_VISION_MODELS   запасные модели с картинкой, по умолчанию «giga:GigaChat-2-Max,yandex:gemma-3-27b-it»
+"""
+import base64
+import datetime
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+import uuid
+
+from stock import day, norm, num, same_word, words
+
+RISE_RED = 5.0            # рост цены от стольких процентов — красным
+RISE_SHOW = 0.5           # меньше — считаем, что цена та же (копейки округления)
+MAX_PAGES = 8             # листов в одной накладной
+MAX_PHOTO = 15 * 1024 * 1024
+PRICE_LOOK = 180          # прошлые приходы для сравнения цен ищем за полгода
+OCR_URL = "https://ocr.api.cloud.yandex.net/ocr/v1/recognizeText"
+OCR_TIMEOUT = 60
+LLM_TIMEOUT = 150
+DOC_KINDS = ("упд", "торг-12", "накладная")
+KIND_NAMES = {"упд": "УПД", "торг-12": "ТОРГ-12", "накладная": "Накладная", "счёт": "Счёт на оплату", "": "Документ"}
+MONTHS = {"январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6, "июл": 7, "август": 8, "сентябр": 9,
+          "октябр": 10, "ноябр": 11, "декабр": 12}
+PACKS = {"шт", "уп", "кор", "блок", "бут", "бан", "пач", "ведро", "меш", "ящ", "рул", "пак"}
+FORMS = {"ооо", "ип", "ао", "зао", "пао", "оао", "общество", "ограниченной", "ответственностью", "индивидуальный",
+         "предприниматель", "торговый", "дом", "торговая", "сеть", "компания", "тд", "тс"}
+
+SYSTEM = (
+    "Ты переписываешь данные одного листа документа поставщика ресторана: счёт на оплату, УПД (универсальный "
+    "передаточный документ), товарная накладная ТОРГ-12 или простая накладная, в том числе заполненная от руки. "
+    "Тебе дают распознанный текст листа и его таблицы. Ничего не считай, не исправляй и не придумывай: пиши только "
+    "то, что есть на листе. Чего нет — оставь пустым.\n"
+    "Ответ строго в таком виде:\n"
+    "ВИД: упд | торг-12 | счёт | накладная | другое\n"
+    "ПОСТАВЩИК: название продавца (поставщика), не покупателя\n"
+    "ИНН: ИНН продавца, только цифры\n"
+    "НОМЕР: номер документа\n"
+    "ДАТА: дата документа, ДД.ММ.ГГГГ\n"
+    "ИТОГО: итог к оплате с НДС по всему документу\n"
+    "СТРОКИ:\n"
+    "номер | код товара | название | количество | единица | цена | сумма без НДС | сумма с НДС | пометка от руки\n"
+    "Правила для строк. Одна строка товара на листе — одна строка ответа, в том же порядке, девять полей через «|». "
+    "Числа пиши как на листе. Если у строки одна сумма и не сказано, что она без НДС, пиши её в «сумма с НДС». "
+    "В УПД и ТОРГ-12 «стоимость без налога» — это «сумма без НДС», «стоимость с налогом» — «сумма с НДС». "
+    "«Пометка от руки» — то, что дописано ручкой рядом со строкой (другое количество, вес); галочки не пиши. "
+    "Строки «Итого», «Всего к оплате», пустые строки бланка и строки без количества не пиши. "
+    "Если на листе нет шапки (это продолжение таблицы), оставь поля шапки пустыми.")
+
+
+class ReadError(Exception):
+    """Понятная шефу причина, почему лист не прочитан."""
+
+
+# ---------------------------------------------------------------- числа, даты, единицы
+def number(v):
+    """«1 240,00» -> 1240.0, «2,968» -> 2.968, «12.000» -> 12.0; непонятное -> None."""
+    s = re.sub(r"[^\d,.\-]", "", str(v or "").replace(" ", " "))
+    if not re.search(r"\d", s):
+        return None
+    if "," in s and "." in s:
+        s = s.replace("." if s.find(".") < s.find(",") else ",", "")
+    s = s.replace(",", ".")
+    if s.count(".") > 1:
+        s = s.replace(".", "", s.count(".") - 1)
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def iso_date(v):
+    """«09.11.2026», «9 ноября 2026 г.», «06.11.26» -> «2026-11-09»; непонятное -> ''."""
+    s = norm(str(v or ""))
+    m = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", s)
+    if m:
+        s = "%s.%s.%s" % (m.group(3), m.group(2), m.group(1))
+    m = re.search(r"(\d{1,2})[.\-/ ](\d{1,2})[.\-/ ](\d{2,4})", s)
+    mon = None
+    if m:
+        d, mon, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    else:
+        m = re.search(r"(\d{1,2})\s+([а-я]+)\s+(\d{4})", s)
+        if m:
+            d, y = int(m.group(1)), int(m.group(3))
+            mon = next((n for k, n in MONTHS.items() if m.group(2).startswith(k) and (k != "ма" or m.group(2) in ("мая", "май"))), None)
+    if not m or not mon:
+        return ""
+    try:
+        return datetime.date(y + 2000 if y < 100 else y, mon, d).isoformat()
+    except ValueError:
+        return ""
+
+
+def unit_of(u):
+    """Единица к короткому виду: «штука» -> «шт», «гр.» -> «г», «КОР» -> «кор»."""
+    u = re.sub(r"[^а-яa-z]", "", norm(u))
+    for full, short in (("килограмм", "кг"), ("кг", "кг"), ("грамм", "г"), ("гр", "г"), ("литр", "л"), ("мл", "мл"),
+                        ("шт", "шт"), ("упак", "уп"), ("уп", "уп"), ("кор", "кор"), ("блок", "блок"), ("бут", "бут"),
+                        ("бан", "бан"), ("пач", "пач"), ("ведр", "ведро"), ("меш", "меш"), ("ящ", "ящ"), ("рул", "рул"),
+                        ("пак", "пак"), ("порц", "порц")):
+        if u.startswith(full):
+            return short
+    return "л" if u == "л" else "г" if u == "г" else u
+
+
+def close(a, b, tol):
+    return abs(a - b) <= tol
+
+
+def money(x):
+    return round(x + 0.0, 2)
+
+
+# ---------------------------------------------------------------- разбор ответа модели: один лист
+def digits_in(text):
+    """Все числа листа: и как написаны, и со склеенными разрядами («1 240,00» -> 1240.0). По ним сверяем цифры модели."""
+    text = text or ""
+    flat = re.sub(r"(?<=\d)[ \u00a0](?=\d{3}(?!\d))", "", text)
+    found = set()
+    for t in re.findall(r"\d[\d.,]*", text) + re.findall(r"\d[\d.,]*", flat):
+        n = number(t.strip(",."))
+        if n is not None:
+            found.add(round(n, 3))
+    return found
+
+
+def seen(value, tokens):
+    """Число модели есть на листе? Сравниваем как числа: «12,000» и «12» — одно и то же."""
+    return value is None or tokens is None or round(value, 3) in tokens
+
+
+def parse_sheet(out, source=None):
+    """Ответ модели -> лист {"kind", "supplier", "inn", "number", "date", "total", "rows"}. source — текст OCR для сверки."""
+    out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S)
+    head, lines, in_rows = {}, [], False
+    for line in out.splitlines():
+        line = line.strip().strip("`")
+        if not line:
+            continue
+        m = re.match(r"^(ВИД|ПОСТАВЩИК|ИНН|НОМЕР|ДАТА|ИТОГО|СТРОКИ)\s*:\s*(.*)$", line, re.I)
+        if m and not (in_rows and line.count("|") >= 4):
+            in_rows = m.group(1).upper() == "СТРОКИ"
+            if not in_rows:
+                head[m.group(1).upper()] = m.group(2).strip()
+            continue
+        if in_rows and line.count("|") >= 4:
+            lines.append([c.strip() for c in line.strip("|").split("|")])
+    kind = norm(head.get("ВИД", ""))
+    kind = ("упд" if "упд" in kind or "универсальн" in kind else "торг-12" if "торг" in kind else
+            "счёт" if "счет" in kind and "фактур" not in kind else "накладная" if "накладн" in kind else "")
+    tokens = digits_in(source) if source else None
+    rows = []
+    for c in lines:
+        c = (c + [""] * 9)[:9]
+        if norm(c[2]) in ("название", "наименование", "товар") or not c[2]:
+            continue                       # модель повторила заголовок таблицы
+        qty, price, net, gross = number(c[3]), number(c[5]), number(c[6]), number(c[7])
+        if qty is None and gross is None and net is None:
+            continue
+        row = {"n": c[0][:8], "code": re.sub(r"\s+", "", c[1])[:40], "name": re.sub(r"\s+", " ", c[2])[:200],
+               "qty": qty, "unit": unit_of(c[4]), "price": price, "net": net, "gross": gross, "note": c[8][:80], "flags": []}
+        if not all(seen(v, tokens) for v in (qty, price, net, gross)):
+            row["flags"].append("digits")          # такого числа на листе нет: модель ошиблась или OCR не разобрал
+        check_row(row)
+        rows.append(row)
+    inn = re.sub(r"\D", "", head.get("ИНН", ""))
+    return {"kind": kind, "supplier": re.sub(r"\s+", " ", head.get("ПОСТАВЩИК", ""))[:200],
+            "inn": inn if len(inn) in (10, 12) else "", "number": re.sub(r"^№\s*", "", head.get("НОМЕР", ""))[:40],
+            "date": iso_date(head.get("ДАТА", "")), "total": number(head.get("ИТОГО", "")), "rows": rows}
+
+
+def check_row(row):
+    """Сумма строки с НДС и сверка «количество × цена». Цена на листе бывает без НДС (УПД) или с НДС (счёт)."""
+    qty, price, net, gross = row["qty"], row["price"], row["net"], row["gross"]
+    if gross is None:
+        gross = net if net is not None else (qty * price if qty is not None and price is not None else None)
+    row["gross"] = money(gross) if gross is not None else None
+    if qty and price is not None:
+        tol = max(0.06, abs(qty) * 0.006)          # цена округлена до копейки
+        calc = qty * price
+        if not any(v is not None and close(calc, v, tol) for v in (net, gross)):
+            row["flags"].append("math")            # количество × цена не даёт суммы: какая-то цифра прочитана неверно
+    elif qty is None or gross is None:
+        row["flags"].append("empty")
+    return row
+
+
+# ---------------------------------------------------------------- склейка листов одной поставки
+def pack(sheets):
+    rows, keys = [], set()
+    for s in sheets:
+        for r in s["rows"]:
+            key = (r["n"], norm(r["name"]), r["qty"], r["gross"])
+            if r["n"] and key in keys:
+                continue                   # тот же лист сфотографирован дважды
+            keys.add(key)
+            rows.append(dict(r, flags=list(r["flags"])))
+    first = lambda k: next((s[k] for s in sheets if s[k]), "")       # noqa: E731
+    total = next((s["total"] for s in reversed(sheets) if s["total"]), None)
+    rows_sum = money(sum(r["gross"] or 0 for r in rows))
+    return {"kind": first("kind"), "supplier": first("supplier"), "inn": first("inn"), "number": first("number"),
+            "date": first("date"), "total": total, "rows": rows, "rows_sum": rows_sum,
+            "complete": bool(rows) and total is not None and close(rows_sum, total, max(0.1, 0.02 * len(rows)))}
+
+
+def merge(sheets):
+    """Листы -> один приход. Счёт и УПД/накладная на один товар не двоятся: строки берём из УПД, счёт — для сверки."""
+    sheets = [s for s in sheets if s and (s["rows"] or s["kind"] or s["total"])]
+    if not sheets:
+        return None
+    kinds, last = [], None
+    for s in sheets:
+        last = ("bill" if s["kind"] == "счёт" else "doc") if s["kind"] else last
+        kinds.append(last)
+    nxt = next((k for k in kinds if k), "doc")
+    kinds = [k or nxt for k in kinds]            # лист без шапки — продолжение соседнего
+    doc = pack([s for s, k in zip(sheets, kinds) if k == "doc"]) if "doc" in kinds else None
+    bill = pack([s for s, k in zip(sheets, kinds) if k == "bill"]) if "bill" in kinds else None
+    main, other, notes, warns = doc or bill, bill if doc else None, [], []
+    if doc and bill:
+        if not doc["complete"] and bill["complete"]:
+            main, other = bill, doc
+            warns.append("В %s не хватает листа или не сходятся суммы: строки взяты из счёта. Досфотографируйте все листы."
+                         % KIND_NAMES[doc["kind"]])
+        elif bill["total"] and doc["total"] and close(bill["total"], doc["total"], 0.1):
+            notes.append("Сумма совпала со счётом на оплату.")
+        elif bill["total"] and doc["total"]:
+            warns.append("Итог в счёте (%s) и в %s (%s) разный." % (rub(bill["total"]), KIND_NAMES[doc["kind"]], rub(doc["total"])))
+    head = doc or bill
+    res = {"kind": head["kind"] or main["kind"], "supplier": head["supplier"] or (other or main)["supplier"] or main["supplier"],
+           "inn": head["inn"] or main["inn"] or (other["inn"] if other else ""),
+           "number": head["number"] or main["number"], "date": head["date"] or main["date"],
+           "total": main["total"], "rows": main["rows"], "notes": notes, "warns": warns}
+    if not res["rows"]:
+        warns.append("Строк с товаром на фото не нашлось. Сфотографируйте лист с таблицей целиком.")
+    return res
+
+
+def rub(x):
+    s = "%.2f" % x
+    whole, _, frac = s.partition(".")
+    whole = re.sub(r"(?<=\d)(?=(\d{3})+$)", " ", whole)
+    return whole + ("," + frac if frac != "00" else "") + " ₽"
+
+
+# ---------------------------------------------------------------- подбор поставщика, товара и единиц
+def supplier_key(inn, name):
+    return inn if inn else "n:" + " ".join(firm_words(name))
+
+
+def firm_words(name):
+    return [w for w in re.findall(r"[а-яa-z0-9]+", norm(name)) if w not in FORMS and len(w) >= 2]
+
+
+def vendor_guess(name, vendors):
+    """Поставщик iiko с тем же названием без «ООО», «ИП» и кавычек; иначе ''. Фамилия ИП должна совпасть."""
+    mine = firm_words(name)
+    best, score = "", 0
+    for v in vendors:
+        theirs = firm_words(v)
+        hit = sum(1 for w in mine if w in theirs)
+        if theirs and mine and mine[0] in theirs and hit > score:
+            best, score = v, hit
+    return best
+
+
+def item_key(row):
+    return "c:" + row["code"] if row.get("code") else "n:" + norm(row["name"])
+
+
+def product_guess(name, catalog):
+    """Товар iiko, похожий по словам названия; None, если уверенного совпадения нет."""
+    mine = words(name)
+    if not mine:
+        return None
+    best = []
+    for p in catalog:
+        theirs = words(p["name"])
+        if not theirs or not same_word(mine[0], theirs[0]):
+            continue
+        hit = sum(1 for t in theirs if any(same_word(w, t) for w in mine))
+        if hit >= min(2, len(theirs)):
+            best.append((hit / len(theirs), hit, p))
+    best.sort(key=lambda x: (-x[0], -x[1], len(x[2]["name"])))
+    if not best or (len(best) > 1 and best[0][:2] == best[1][:2]):
+        return None                        # два одинаково похожих товара: пусть выберет шеф
+    return best[0][2]
+
+
+def factor_guess(name, doc_unit, iiko_unit):
+    """Сколько единиц iiko в одной единице накладной: (коэффициент, уверен ли). «500гр/уп», шт -> кг: 0,5."""
+    du, iu = unit_of(doc_unit), unit_of(iiko_unit)
+    if not iu or not du or du == iu:
+        return 1.0, bool(iu and du)
+    if (du, iu) in (("г", "кг"), ("мл", "л")):
+        return 0.001, True
+    if (du, iu) in (("кг", "г"), ("л", "мл")):
+        return 1000.0, True
+    text = norm(name).replace(",", ".")
+    if du in PACKS and iu in ("кг", "л"):
+        for val, u in re.findall(r"(\d+(?:\.\d+)?)\s*(кг|гр?|мл|л)(?![а-яa-z])", text):
+            v = float(val) * (0.001 if u in ("г", "гр", "мл") else 1.0)
+            if v > 0:
+                return round(v, 4), (u in ("кг", "г", "гр")) == (iu == "кг")
+    if du in PACKS and iu in ("шт", "порц"):
+        m = re.search(r"(\d+)\s*шт", text)
+        if m and du != "шт":
+            return float(m.group(1)), True
+    return 1.0, False
+
+
+# ---------------------------------------------------------------- прошлые цены (iiko, только чтение)
+def price_history(rows):
+    """Строки OLAP приходов -> {товар: [{"date", "who", "price", "doc"}]}, свежие сверху. Цена = сумма / количество."""
+    hist = {}
+    for r in rows:
+        qty, total = num(r.get("Amount.In")), num(r.get("Sum.Incoming"))
+        if r.get("TransactionType") not in (None, "INVOICE") or qty <= 0 or total <= 0:
+            continue
+        hist.setdefault(r.get("Product.Id"), []).append({"date": day(r.get("DateTime.DateTyped")), "price": total / qty,
+                                                         "who": (r.get("Counteragent.Name") or "").strip(),
+                                                         "doc": str(r.get("Document") or "").strip()})
+    for v in hist.values():
+        v.sort(key=lambda x: x["date"], reverse=True)
+    return hist
+
+
+def vendors_of(hist):
+    return sorted({h["who"] for v in hist.values() for h in v if h["who"]}, key=norm)
+
+
+def price_note(pid, vendor, price, hist):
+    """Сравнение с прошлым приходом этого товара от этого же поставщика: {"old", "date", "pct", "level"} или None."""
+    prev = next((h for h in hist.get(pid, ()) if norm(h["who"]) == norm(vendor)), None) if vendor else None
+    if not prev or not price:
+        return None
+    pct = (price - prev["price"]) / prev["price"] * 100
+    level = "red" if pct >= RISE_RED else "up" if pct >= RISE_SHOW else "down" if pct <= -RISE_SHOW else "same"
+    return {"old": money(prev["price"]), "date": prev["date"], "pct": round(pct, 1), "level": level}
+
+
+def in_iiko(vendor, number_, hist):
+    """Дата прихода, если накладная с таким номером от этого поставщика уже есть в iiko; иначе ''."""
+    if not (vendor and number_):
+        return ""
+    return next((h["date"] for v in hist.values() for h in v
+                 if norm(h["who"]) == norm(vendor) and norm(h["doc"]) == norm(number_)), "")
+
+
+# ---------------------------------------------------------------- накладная на экране шефа
+def screen(data, catalog, links, vendor_links, hist):
+    """Накладная для экрана: строки с товаром iiko, количеством в единицах iiko, ценой с НДС и сравнением цен.
+    data — что хранится в базе: {"doc", "edits"}; links — {(поставщик, ключ строки): {"product_id", "factor"}}."""
+    doc, edits = data.get("doc") or {}, data.get("edits") or {}
+    by_id = {p["id"]: p for p in catalog}
+    by_name = {norm(p["name"]): p for p in catalog}
+    vendors = vendors_of(hist)
+    skey = supplier_key(doc.get("inn", ""), doc.get("supplier", ""))
+    vendor = edits.get("supplier")
+    vendor_how = "chef"
+    if vendor is None:
+        vendor, vendor_how = vendor_links.get(skey, ""), "known"
+        if not vendor:
+            vendor, vendor_how = vendor_guess(doc.get("supplier", ""), vendors), "guess"
+    rows, total, todo = [], 0.0, 0
+    for i, r in enumerate(doc.get("rows") or []):
+        e = (edits.get("rows") or {}).get(str(i), {})
+        qty = e.get("qty", r["qty"])
+        gross = e.get("gross", r["gross"])
+        if "qty" in e and "gross" not in e and r["qty"] and r["gross"] is not None:
+            gross = money(r["gross"] / r["qty"] * qty)           # пришло меньше, чем напечатано: сумма по той же цене
+        link = links.get((skey, item_key(r)))
+        prod, how = None, ""
+        if "product_id" in e:
+            prod, how = by_id.get(e["product_id"]), "chef"
+        elif link and link["product_id"] in by_id:
+            prod, how = by_id[link["product_id"]], "known"
+        else:
+            prod = by_name.get(norm(r["name"])) or product_guess(r["name"], catalog)
+            how = "guess" if prod else ""
+        factor, sure = 1.0, True
+        if prod:
+            if "factor" in e:
+                factor = e["factor"]
+            elif link and how == "known":
+                factor = link.get("factor") or 1.0
+            else:
+                factor, sure = factor_guess(r["name"], r["unit"], prod["unit"])
+        if e.get("ok") and how == "guess":
+            how = "chef"
+        skip = bool(e.get("skip"))
+        iqty = round(qty * factor, 3) if qty is not None else None
+        price = gross / iqty if gross is not None and iqty else None
+        flags = [f for f in r["flags"] if not (f in ("math", "digits", "empty") and ("qty" in e or "gross" in e))]
+        if r.get("note") and "qty" not in e:
+            flags.append("note")               # шеф что-то дописал ручкой рядом со строкой: спросим, сколько пришло
+        if prod and not sure and "factor" not in e:
+            flags.append("unit")
+        if e.get("ok"):
+            flags = []
+        if not skip:
+            total += gross or 0
+            if not prod or not iqty or gross is None or how == "guess" or flags:
+                todo += 1
+        rows.append({"i": i, "n": r["n"], "code": r["code"], "name": r["name"], "qty": qty, "unit": r["unit"],
+                     "gross": gross, "note": r.get("note", ""), "flags": flags, "skip": skip, "how": how,
+                     "product_id": prod["id"] if prod else "", "product": prod["name"] if prod else "",
+                     "iiko_unit": prod["unit"] if prod else "", "iiko_qty": iqty, "factor": factor,
+                     "price": money(price) if price else None,
+                     "cmp": price_note(prod["id"], vendor, price, hist) if prod and not skip else None})
+    number_, date = edits.get("number", doc.get("number", "")), edits.get("date", doc.get("date", ""))
+    warns = list(doc.get("warns") or [])
+    live = [r for r in rows if not r["skip"]]
+    notes = list(doc.get("notes") or [])
+    touched = any(k in e for e in (edits.get("rows") or {}).values() for k in ("qty", "gross", "skip"))
+    if doc.get("total") is not None and live and touched and not close(total, doc["total"], 0.1):
+        notes.append("По строкам %s, на листе итог %s: вы поправили количество или убрали строку." % (rub(total), rub(doc["total"])))
+    elif doc.get("total") is not None and live and not close(total, doc["total"], max(0.1, 0.02 * len(live))):
+        warns.append("Сумма строк %s не равна итогу на листе %s. Проверьте строки: цифра могла прочитаться неверно."
+                     % (rub(total), rub(doc["total"])))
+    dup = in_iiko(vendor, number_, hist)
+    if dup:
+        warns.append("Накладная № %s от этого поставщика уже есть в iiko (%s.%s)." % (number_, dup[8:10], dup[5:7]))
+    blockers = []
+    if not vendor:
+        blockers.append("выберите поставщика")
+    if not date:
+        blockers.append("укажите дату")
+    if not live:
+        blockers.append("нет строк")
+    bad = [r for r in live if not r["product_id"] or not r["iiko_qty"] or r["gross"] is None]
+    if bad:
+        blockers.append("строк без товара iiko или количества: %d" % len(bad))
+    return {"kind": KIND_NAMES.get(doc.get("kind", ""), "Документ"), "supplier_doc": doc.get("supplier", ""), "inn": doc.get("inn", ""),
+            "supplier": vendor, "supplier_how": vendor_how if vendor else "", "vendors": vendors,
+            "number": number_, "date": date, "total": money(total), "total_doc": doc.get("total"), "rows": rows,
+            "notes": notes, "warns": warns, "todo": todo, "blockers": blockers,
+            "red": sum(1 for r in live if r["cmp"] and r["cmp"]["level"] == "red")}
+
+
+def for_iiko(view, store):
+    """Что уйдёт в iiko, когда появится учётка с правом создавать приходные: накладная БЕЗ проведения."""
+    return {"store": store, "supplier": view["supplier"], "number": view["number"], "date": view["date"], "conducted": False,
+            "items": [{"product_id": r["product_id"], "product": r["product"], "amount": r["iiko_qty"], "unit": r["iiko_unit"],
+                       "price": r["price"], "sum": r["gross"]} for r in view["rows"] if not r["skip"]],
+            "sum": view["total"]}
+
+
+def learned(view):
+    """Связки для памяти после отправки: [(ключ строки, товар, коэффициент)] — в следующий раз подставятся сами."""
+    return [(item_key(r), r["product_id"], r["factor"]) for r in view["rows"] if not r["skip"] and r["product_id"]]
+
+
+# ---------------------------------------------------------------- чтение листа: OCR + модель, запасной путь — модель с картинкой
+def mime_of(data):
+    return ("JPEG" if data[:3] == b"\xff\xd8\xff" else "PNG" if data[:8] == b"\x89PNG\r\n\x1a\n" else
+            "PDF" if data[:4] == b"%PDF" else "")
+
+
+def ocr_text(ann):
+    """Ответ Yandex Vision OCR -> текст для модели: сплошной текст листа и таблицы строками через «|»."""
+    parts = []
+    full = (ann.get("fullText") or "").strip()
+    if not full:
+        full = "\n".join(ln.get("text", "") for b in ann.get("blocks") or [] for ln in b.get("lines") or [])
+    if full:
+        parts.append("ТЕКСТ ЛИСТА:\n" + full)
+    for t in ann.get("tables") or []:
+        grid = {}
+        for c in t.get("cells") or []:
+            try:
+                r, col = int(c.get("rowIndex") or 0), int(c.get("columnIndex") or 0)
+            except (TypeError, ValueError):
+                continue
+            grid.setdefault(r, {})[col] = re.sub(r"\s+", " ", c.get("text") or "").strip()
+        lines = [" | ".join(grid[r].get(c, "") for c in range(max(grid[r]) + 1)) for r in sorted(grid)]
+        if lines:
+            parts.append("ТАБЛИЦА:\n" + "\n".join(lines))
+    return "\n\n".join(parts)
+
+
+class Reader:
+    def __init__(self, models, env=None, log=print, opener=None):
+        env = os.environ if env is None else env
+        self.models = models                       # [(название, клиент, модель)] — те же, что понимают вопросы шефа
+        self.key, self.folder = env.get("YC_API_KEY") or "", env.get("YC_FOLDER_ID") or ""
+        self.ocr_models = [m.strip() for m in (env.get("CHEF_OCR_MODELS") or "table,handwritten").split(",") if m.strip()]
+        self.vision = [tuple(p.strip().split(":", 1)) for p in
+                       (env.get("CHEF_VISION_MODELS") or "giga:GigaChat-2-Max,yandex:gemma-3-27b-it").split(",") if ":" in p]
+        self.log = log
+        self.opener = opener or urllib.request.urlopen
+
+    def enabled(self):
+        return bool(self.models and (self.key or self.vision))
+
+    # ---- OCR
+    def ocr(self, image, model):
+        kind = mime_of(image)
+        if not kind:
+            raise ReadError("Фото не открылось: нужен снимок JPEG или PNG.")
+        if not self.key:
+            raise ReadError("Распознавание текста на сервере не настроено.")
+        body = json.dumps({"mimeType": kind, "languageCodes": ["ru", "en"], "model": model,
+                           "content": base64.b64encode(image).decode()}).encode()
+        req = urllib.request.Request(OCR_URL, data=body, method="POST", headers={
+            "Content-Type": "application/json", "Authorization": "Api-Key " + self.key, "x-folder-id": self.folder,
+            "x-data-logging-enabled": "false"})
+        try:
+            with self.opener(req, timeout=OCR_TIMEOUT) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            text = e.read().decode("utf-8", "replace")[:200]
+            raise ReadError("Распознавание текста ответило ошибкой %d: %s" % (e.code, text))
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise ReadError("Распознавание текста не ответило: %s" % getattr(e, "reason", e))
+        ann = ((data.get("result") or data).get("textAnnotation")) or {}
+        return ocr_text(ann)
+
+    # ---- модель раскладывает текст по полям
+    def ask(self, text):
+        for name, llm, model in self.models:
+            try:
+                out = llm._call_sync(SYSTEM, text[:60000], 8000, 0.0, model=model, timeout=LLM_TIMEOUT)
+            except Exception as e:
+                self.log("Накладная: %s не ответила: %r" % (name, e))
+                continue
+            sheet = parse_sheet(out, text)
+            if sheet["rows"] or sheet["kind"]:
+                return sheet, name
+            self.log("Накладная: %s вернула непонятный ответ: %r" % (name, (out or "")[:200]))
+        return None, ""
+
+    # ---- запасной путь: модель с картинкой
+    def look(self, image):
+        b64 = base64.b64encode(image).decode()
+        mime = "image/png" if mime_of(image) == "PNG" else "image/jpeg"
+        ask = "Вот фото листа. Перепиши его данные в указанном виде."
+        for who, model in self.vision:
+            llm = next((m[1] for m in self.models if (type(m[1]).__name__ == "GigaChatLLM") == (who == "giga")), None)
+            if llm is None:
+                continue
+            try:
+                if who == "giga":
+                    fid = giga_upload(llm, image, mime, self.opener)
+                    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": ask, "attachments": [fid]}]
+                    out = chat(llm.base + "/chat/completions", {"Authorization": "Bearer " + llm._token()},
+                               {"model": model, "messages": msgs, "max_tokens": 8000, "temperature": 0.01}, self.opener, llm.ctx)
+                else:
+                    from llm import ENDPOINT
+                    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": [
+                        {"type": "text", "text": ask}, {"type": "image_url", "image_url": {"url": "data:%s;base64,%s" % (mime, b64)}}]}]
+                    out = chat(ENDPOINT, {"Authorization": "Api-Key " + llm.api_key, "OpenAI-Project": llm.folder_id,
+                                          "x-data-logging-enabled": "false"},
+                               {"model": "gpt://%s/%s" % (llm.folder_id, model), "messages": msgs, "max_tokens": 8000,
+                                "temperature": 0}, self.opener)
+            except Exception as e:
+                self.log("Накладная: %s (картинка) не ответила: %r" % (model, e))
+                continue
+            sheet = parse_sheet(out)
+            if sheet["rows"]:
+                return sheet, model + " по фото"
+        return None, ""
+
+    def read_page(self, image):
+        """Один лист -> (лист, чем прочитан). Берём вариант, где больше строк сошлось по арифметике."""
+        best, why = None, ""
+        for model in self.ocr_models:
+            try:
+                text = self.ocr(image, model)
+            except ReadError as e:
+                why = str(e)
+                self.log("Накладная:", why)
+                break
+            if not text.strip():
+                continue
+            sheet, name = self.ask(text)
+            if sheet:
+                good = sum(1 for r in sheet["rows"] if not r["flags"])
+                if best is None or good > best[2]:
+                    best = (sheet, "%s, текст %s" % (name, model), good)
+                if sheet["rows"] and good == len(sheet["rows"]):
+                    break                          # всё сошлось: второй проход не нужен
+        if best is None or not best[0]["rows"]:
+            sheet, name = self.look(image)
+            if sheet:
+                return sheet, name
+        if best is None:
+            raise ReadError(why or "Лист не прочитан: ИИ не ответил. Попробуйте ещё раз через минуту.")
+        return best[0], best[1]
+
+
+def chat(url, headers, body, opener, ctx=None):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers=dict({"Content-Type": "application/json", "Accept": "application/json"}, **headers))
+    kw = {"context": ctx} if ctx is not None else {}
+    with opener(req, timeout=LLM_TIMEOUT, **kw) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    return (data["choices"][0]["message"].get("content") or "").strip()
+
+
+def giga_upload(llm, image, mime, opener):
+    """Фото в хранилище GigaChat: модель смотрит на файл по его номеру."""
+    bound = uuid.uuid4().hex
+    body = (("--%s\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\ngeneral\r\n" % bound).encode() +
+            ("--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"page.%s\"\r\nContent-Type: %s\r\n\r\n"
+             % (bound, "png" if mime.endswith("png") else "jpg", mime)).encode() + image + ("\r\n--%s--\r\n" % bound).encode())
+    req = urllib.request.Request(llm.base + "/files", data=body, method="POST", headers={
+        "Content-Type": "multipart/form-data; boundary=" + bound, "Accept": "application/json",
+        "Authorization": "Bearer " + llm._token()})
+    with opener(req, timeout=OCR_TIMEOUT, context=llm.ctx) as r:
+        return json.loads(r.read().decode("utf-8"))["id"]

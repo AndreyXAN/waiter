@@ -189,7 +189,7 @@ deploy_manager
 # Отдельная служба waiter-chef (chef/deploy/install.sh): остатки склада кухни. Своя проверка, копия, откат;
 # ни Катю, ни кабинеты не перезапускает.
 CHEF_APP=$APP/chef
-CHEF_FILES="chef.py stock.py brain.py speech.py check_chef.py chef.html"
+CHEF_FILES="chef.py stock.py brain.py speech.py invoice.py check_chef.py chef.html"
 chef_changed() {
   local f
   for f in $CHEF_FILES; do cmp -s "$REPO/chef/$f" "$CHEF_APP/$f" || return 0; done
