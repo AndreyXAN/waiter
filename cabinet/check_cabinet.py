@@ -357,6 +357,29 @@ class FakeFinanceIiko:
     CANCEL = "Отмена чека заказа № %d от 05.10.2026 20:00, кассир: Тестовый Кассир_1000041, авторизовал: Тестовый Кассир"
     CANCEL_OTHER = "Отмена чека заказа № %d от 07.10.2026 12:00, кассир: Тестовый Кассир_1000041, авторизовал: Старший Смены"
 
+    COLUMNS = {f: {"name": f} for f in ("CookingPlaceType", "CookingPlace", "OpenDate.Typed", "HourOpen", "DishName", "DishAmountInt",
+                                        "DishDiscountSumInt", "ProductCostBase.ProductCost", "Cooking.CookingDuration.Avg")}
+
+    @staticmethod
+    def kitchen():
+        """Продажи по цехам за 01.10–02.10: горячий цех загружен, кондитерский почти стоит. Блюда и суммы выдуманные."""
+        hours, dishes = [], []
+        for d in ("2026-10-01", "2026-10-02"):
+            for h in range(12, 23):
+                hours.append({"CookingPlaceType": "Горячий цех", "OpenDate.Typed": d, "HourOpen": h, "DishAmountInt": 20 if h == 19 else 8})
+                hours.append({"CookingPlaceType": "Кондитерский цех", "OpenDate.Typed": d, "HourOpen": h, "DishAmountInt": 4 if h == 19 else 1})
+        dishes += [{"CookingPlaceType": "Горячий цех", "DishName": "Тестовое рагу", "DishAmountInt": 150, "DishDiscountSumInt": 150000,
+                    "ProductCostBase.ProductCost": 40000},
+                   {"CookingPlaceType": "Горячий цех", "DishName": "Тестовый стейк", "DishAmountInt": 46, "DishDiscountSumInt": 92000,
+                    "ProductCostBase.ProductCost": 46000},
+                   {"CookingPlaceType": "Кондитерский цех", "DishName": "Тестовый торт", "DishAmountInt": 30, "DishDiscountSumInt": 9000,
+                    "ProductCostBase.ProductCost": 4000},
+                   {"CookingPlaceType": "Кондитерский цех", "DishName": "Редкий десерт", "DishAmountInt": 2, "DishDiscountSumInt": 600,
+                    "ProductCostBase.ProductCost": 500}]
+        return {"hours": hours, "dishes": dishes,
+                "times": [{"CookingPlaceType": "Горячий цех", "Cooking.CookingDuration.Avg": 900}, {"CookingPlaceType": "Кондитерский цех",
+                                                                                                    "Cooking.CookingDuration.Avg": 6}]}
+
     def __init__(self):
         self.calls = []
         acc = [("a-bank", "Банк Тест ", "CASH"), ("a-cash", "Касса резерва", "CASH"), ("a-acq", "Денежные средства, эквайринг", "CASH"),
@@ -492,7 +515,14 @@ class FakeFinanceIiko:
             return ok(self.end if q["timestamp"][0].endswith("T23:59:59") else self.start)
         if path == "/v2/cashshifts/list":
             return ok(self.shifts)
+        if path == "/v2/reports/olap/columns":
+            return ok(self.COLUMNS if q.get("reportType") == ["SALES"] else {})
         body = json.loads(req.data)
+        if body["reportType"] == "SALES":
+            assert body["filters"]["Storned"] == {"filterType": "IncludeValues", "values": ["FALSE"]}, "кухня считает и возвраты"
+            k = self.kitchen()
+            part = "hours" if "HourOpen" in body["groupByRowFields"] else "dishes" if "DishName" in body["groupByRowFields"] else "times"
+            return ok({"data": k[part]})
         section = next(s for s, (fields, aggs, flt, _) in finance.QUERIES.items()
                        if fields == body["groupByRowFields"] and all(body["filters"].get(k) == v for k, v in flt.items()))
         rng = body["filters"]["DateTime.DateTyped"]
@@ -694,6 +724,57 @@ def check_finance(port, andrey, owner, admin, stranger):
         clean = {**raw, "shifts": [raw["shifts"][0]]}
         check("Все смены сошлись до рубля" in {x["title"] for x in finance.build(clean, d1, d2, dt.date(2026, 11, 5))["signals"]},
               "если смены сходятся до рубля, сказано, что пересчёт в iiko не виден")
+
+        print("  Коротко: итоги, на что обратить внимание, советы")
+        sm = r["summary"]
+        k = sm["kpi"]
+        check(k["revenue_delta"] == -2 and k["food"] == 25.6 and k["place"] == 15.4 and k["discounts"] == 2.5,
+              "доли выручки: продукты, помещение, скидки; сравнение выручки с обычной")
+        check(k["checks"] == 3 and k["avg_check"] == 3033.33, "чеки: отменённый без новой оплаты не считается, перебитый — новым номером")
+        check(k["margin"] == -44.1 and sm["lines"][1]["level"] == "bad" and "-44,1%" in sm["lines"][1]["text"], "месяц в минусе виден первым делом")
+        check(any("Зарплата и персонал — 83,6%" in a for a in sm["advice"]) and any("Период в минусе" in a for a in sm["advice"])
+              and not any("Продукты съедают" in a for a in sm["advice"]), "советы только по тому, что вышло за ориентиры")
+        check(sm["attention"][0]["title"] == "Отмены чеков без новой оплаты" and len(sm["attention"]) <= finance.ATTENTION_SHOWN
+              and all(a["level"] != "info" for a in sm["attention"]), "на что обратить внимание: сначала важные сигналы")
+        check(len(sm["days"]) == 30 and sm["days"][4] == {"date": "2026-10-05", "weekday": "понедельник", "revenue": 400000, "usual": 0,
+              "delta": None, "checks": 1, "avg_check": 3000}, "по дням: выручка, обычная выручка в этот день недели, чеки")
+        ten = finance.build(raw, dt.date(2026, 10, 1), dt.date(2026, 10, 10), dt.date(2026, 11, 5))["summary"]
+        check(ten["kpi"]["margin"] is None and ten["kpi"]["staff"] is None and "не считаю" in ten["lines"][1]["text"],
+              "за 10 дней заработок, зарплату и аренду не считаем: они приходят раз в месяц")
+        long_rep = finance.build(raw, dt.date(2026, 8, 1), dt.date(2026, 10, 30), dt.date(2026, 11, 5))["summary"]
+        check(long_rep["days"] == [], "длинный период без таблицы по дням")
+        food = dict(raw, articles_daily=raw["articles_daily"] + [{"DateTime.DateTyped": "2026-10-09T00:00:00", "Account.Name": "Расход продуктов",
+                    "Account.Type": "COST_OF_GOODS_SOLD", "Sum.Incoming": 60000, "Sum.Outgoing": 0}])
+        check(any("Продукты съедают 41%" in a for a in finance.build(food, d1, d2, dt.date(2026, 11, 5))["summary"]["advice"]),
+              "продукты выше 35% — совет разобраться с техкартами и ценами")
+
+        print("  Кухня по цехам")
+        n = len(fake.calls)
+        st, kr = andrey.call("GET", "finance/kitchen?from=2026-10-01&to=2026-10-02")
+        check(st == 200 and len(kr.get("places", [])) == 2, "владелец открыл кухню по цехам")
+        if st == 200:
+            hot, sweet = kr["places"]
+            check(hot["name"] == "Горячий цех" and hot["revenue"] == 242000 and hot["food"] == 35.5 and hot["margin"] == 156000,
+                  "цех: выручка, себестоимость в процентах и наценка в рублях")
+            check(hot["per_hour"] == 9.1 and hot["peak"] == {"hour": 19, "avg": 20} and hot["idle"] == [] and hot["time"] == 15,
+                  "загрузка: блюд в рабочий час, пик, время готовки (секунды переведены в минуты)")
+            check(sweet["idle"] == [12, 13, 14, 15, 16, 17, 18, 20, 21, 22] and sweet["share"] == 3.8 and sweet["time"] == 6,
+                  "простой по часам и доля выручки маленького цеха")
+            check([d["name"] for d in hot["costly"]] == ["Тестовый стейк", "Тестовое рагу"] and not any(d["name"] == "Редкий десерт" for d in sweet["costly"]),
+                  "дорогие по себестоимости — только из частых блюд")
+            adv = " ".join(kr["advice"])
+            check("«Кондитерский цех» даёт 3,8% выручки" in adv and "передать в «Горячий цех»" in adv, "маленький и медленный цех: совет подумать о слиянии")
+            check("«Горячий цех»: продукты — 35,5%" in adv and "Тестовый стейк (50%)" in adv, "дорогой по продуктам цех: какие блюда проверить")
+            check("почти стоит в 12–19 ч и 20–23 ч" in adv, "часы простоя одной строкой")
+            check(all(finance.ALLOWED.get(p) == m for m, p in fake.calls[n:]) and fake.calls[n:].count(("GET", "/auth")) == 1,
+                  "кухня: один вход и только чтение")
+        st, _ = owner.call("GET", "finance/kitchen?from=2026-10-01&to=2026-10-02")
+        check(st == 404, "кухня по цехам закрыта для всех, кроме владельца финансов")
+        bare = finance.kitchen_of({"place_field": "CookingPlace", "has_cost": False, "timing": None, "time_field": None, "times": [],
+                                   "hours": [], "dishes": [{"CookingPlace": None, "DishName": "Блюдо", "DishAmountInt": 1, "DishDiscountSumInt": 100}]},
+                                  dt.date(2026, 10, 1), dt.date(2026, 10, 1))
+        check(bare["places"][0]["name"] == "Без цеха" and bare["places"][0]["food"] is None and bare["advice"] == [],
+              "нет себестоимости и цехов на сервере — отчёт без них, без ложных советов")
 
         cabinet.FINANCE = False
         st, body = andrey.call("GET", url)

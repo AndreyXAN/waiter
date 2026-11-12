@@ -67,7 +67,20 @@ CANCEL_EXACT_MIN = 15        # чек перебит: та же сумма в т
 CANCEL_NEAR_MIN = 5          # ...или похожая в течение стольких минут
 CANCEL_NEAR = 0.3            # похожая: ±30% (в случайный момент такая находится заметно реже, проверено на данных)
 CANCEL_LATE_MIN = 60         # чек отменили позже чем через столько минут после оплаты
-OPS_LIMIT = 100              # операций на статью в ответе
+# «Коротко»: ориентиры для ресторана, доли выручки в процентах
+FOOD_OK = 32                 # продукты: хорошо до стольких процентов...
+FOOD_HIGH = 35               # ...а выше этого — пора разбираться
+STAFF_OK = 30                # зарплата и персонал вместе с оценкой окладов
+STAFF_HIGH = 35
+PLACE_HIGH = 15              # аренда и коммунальные
+MARGIN_LOW = 10              # заработали меньше стольких процентов выручки
+DISCOUNT_HIGH = 5            # скидки от выручки до скидок
+REVENUE_DROP = 10            # выручка ниже обычного на столько процентов
+WEAK_DAY = 0.7               # день недели слабее среднего дня в столько раз
+WEEKDAY_WEEKS = 8            # дни недели сравниваем за столько недель
+DAYS_SHOWN = 31              # таблица «По дням» для периодов не длиннее
+ATTENTION_SHOWN = 5          # сигналов в «Коротко»
+OPS_LIMIT = 100             # операций на статью в ответе
 LIST_LIMIT = 50              # строк в списке сигнала
 
 # Каждый адрес iiko и его метод. Только чтение; отчёт строится запросом POST, но ничего в iiko не меняет.
@@ -78,6 +91,7 @@ ALLOWED = {
     "/v2/reports/balance/counteragents": "GET",
     "/v2/reports/olap": "POST",
     "/v2/cashshifts/list": "GET",
+    "/v2/reports/olap/columns": "GET",       # какие поля есть в OLAP-отчёте (для кухни)
 }
 
 IO = ["Sum.Incoming", "Sum.Outgoing"]
@@ -823,6 +837,156 @@ def signals_of(rep, raw, rows, d_from, d_to, today):
     return sorted(out, key=lambda x: order[x["level"]])
 
 
+WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+
+
+def rub(v):
+    return f"{round(v):,} ₽".replace(",", " ")
+
+
+def pct(part, whole):
+    return round(part / whole * 100, 1) if whole > 0 else 0.0
+
+
+def daily_revenue(raw):
+    """{день: выручка за вычетом скидок} и {день: скидки} по статьям доходов."""
+    rev, disc = {}, {}
+    for r in raw["articles_daily"]:
+        if r.get("Account.Type") != "INCOME":
+            continue
+        d = day(r.get("DateTime.DateTyped"))
+        net = num(r.get("Sum.Incoming")) - num(r.get("Sum.Outgoing"))
+        rev[d] = rev.get(d, 0.0) - net
+        if "скидк" in label(r.get("Account.Name")).lower():
+            disc[d] = disc.get(d, 0.0) + net
+    return rev, disc
+
+
+def orders_daily(raw):
+    """{день: [чеков, оплачено]} по оплатам наличными и картой. Отменённый чек даёт ноль и не считается:
+    перебитый чек iiko пишет новым номером, он и посчитается."""
+    per = {}
+    for r in raw["receipts"]:
+        k = (day(r.get("DateTime.DateTyped")), r.get("OrderNum"))
+        per[k] = per.get(k, 0.0) + num(r.get("Sum.Incoming")) - num(r.get("Sum.Outgoing"))
+    out = {}
+    for (d, _), s in per.items():
+        if s >= 1:
+            o = out.setdefault(d, [0, 0.0])
+            o[0] += 1
+            o[1] += s
+    return out
+
+
+def weekday_profile(rev, d_to):
+    """Средняя выручка по дням недели за WEEKDAY_WEEKS недель до d_to: [(день недели, средняя)]."""
+    sums = [[0.0, 0] for _ in range(7)]
+    for i in range(WEEKDAY_WEEKS * 7):
+        d = d_to - datetime.timedelta(days=i)
+        sums[d.weekday()][0] += rev.get(d.isoformat(), 0.0)
+        sums[d.weekday()][1] += 1
+    return [s / n if n else 0.0 for s, n in sums]
+
+
+def summary_of(rep, raw, d_from, d_to, today):
+    """Коротко: как прошёл период, на что обратить внимание и что можно сделать лучше. Только правила по цифрам iiko,
+    никакой модели: финансовые цифры не уходят наружу."""
+    length = rep["period"]["days"]
+    rev, base = rep["revenue"], rep["revenue_base"]
+    blocks = {b["name"]: b for b in rep["blocks"]}
+    by_day, disc_by_day = daily_revenue(raw)
+    in_period = lambda d: d_from.isoformat() <= d <= d_to.isoformat()      # noqa: E731
+    discounts = sum(v for d, v in disc_by_day.items() if in_period(d))
+    orders = {d: v for d, v in orders_daily(raw).items() if in_period(d)}
+    checks, paid = sum(v[0] for v in orders.values()), sum(v[1] for v in orders.values())
+    full = rep["compare"]          # от 28 дней: аренда, налоги и оклады уже попали в период
+    goods = blocks.get(BLOCK_GOODS, {}).get("sum", 0.0)
+    staff = blocks.get("Зарплата и персонал", {}).get("sum", 0.0) + rep["earned"]["salary"]
+    place = blocks.get("Помещение", {}).get("sum", 0.0)
+    earned = rep["earned"]["value"]
+    k = {"revenue": rev, "revenue_base": base, "revenue_delta": round((rev - base) / base * 100) if base >= 1 else None,
+         "food": pct(goods, rev), "staff": pct(staff, rev) if full else None, "place": pct(place, rev) if full else None,
+         "margin": pct(earned, rev) if full and rev > 0 else None, "earned": earned if full else None,
+         "discounts": pct(discounts, rev + discounts), "checks": checks, "avg_check": money(paid / checks) if checks else 0}
+    t = {n: str(v).replace(".", ",").removesuffix(",0") for n, v in k.items() if isinstance(v, float)}     # для текста: 25,6 и 41
+    lines, advice = [], []
+
+    def line(level, text):
+        lines.append({"level": level, "text": text})
+    d = k["revenue_delta"]
+    if d is None:
+        line("info", "Выручка %s. Сравнить не с чем: раньше данных нет." % rub(rev))
+    else:
+        line("good" if d >= 3 else "bad" if d <= -REVENUE_DROP else "info",
+             "Выручка %s: %s (в среднем %s за такой же срок раньше)." %
+             (rub(rev), "на %d%% выше обычного" % d if d >= 3 else "на %d%% ниже обычного" % -d if d <= -3 else "на уровне обычного", rub(base)))
+    if full:
+        past = [m["earned"] for m in rep["months"][1:] if not m["open"]]
+        was = " В среднем за прошлые месяцы: %s." % rub(sum(past) / len(past)) if past else ""
+        line("bad" if earned < 0 else "warn" if k["margin"] < MARGIN_LOW else "good",
+             "Заработали %s%s, это %s%% выручки.%s" % ("≈ " if rep["earned"]["salary"] else "", rub(earned), t["margin"], was))
+    else:
+        line("info", "Сколько заработали, за %d дн. не считаю: аренда, налоги и оклады приходят раз в месяц и исказят цифру." % length)
+    line("good" if k["food"] <= FOOD_OK else "warn" if k["food"] <= FOOD_HIGH else "bad",
+         "Продукты: %s%% выручки (хорошо — до %d%%)." % (t["food"], FOOD_OK))
+    if full:
+        line("good" if k["staff"] <= STAFF_OK else "warn" if k["staff"] <= STAFF_HIGH else "bad",
+             "Зарплата и персонал: %s%% выручки (хорошо — до %d%%)." % (t["staff"], STAFF_OK))
+        line("warn" if k["place"] > PLACE_HIGH else "good", "Помещение (аренда, коммунальные): %s%% выручки." % t["place"])
+    if discounts >= 1:
+        line("warn" if k["discounts"] > DISCOUNT_HIGH else "info", "Скидки: %s, %s%% от выручки до скидок." % (rub(discounts), t["discounts"]))
+    if checks:
+        line("info", "Чеков: %d, в среднем %s в день; средний чек %s (наличные и карты)." % (checks, str(round(checks / length, 1)).replace(".", ",").removesuffix(",0"), rub(k["avg_check"])))
+
+    if d is not None and d <= -REVENUE_DROP:
+        advice.append("Выручка ниже обычного на %d%%. Посмотрите по дням, когда именно просела: если в одни и те же дни недели, "
+                      "нужен повод прийти именно в эти дни (бизнес-ланч, мероприятие, предложение для компаний)." % -d)
+    if k["food"] > FOOD_HIGH:
+        advice.append("Продукты съедают %s%% выручки, а хорошо — %d–%d%%. Попросите шефа сверить техкарты и выход блюд, проверьте "
+                      "рост цен у поставщиков (в «Накладной по фото» он виден красным) и поднимите цены на блюда с самой "
+                      "низкой наценкой." % (t["food"], FOOD_OK - 4, FOOD_OK))
+    elif k["food"] > FOOD_OK:
+        advice.append("Продукты %s%% выручки: чуть выше хорошего (%d%%). Обычно хватает пересмотреть цены 5–10 самых "
+                      "продаваемых блюд и проверить порции." % (t["food"], FOOD_OK))
+    if full and k["staff"] > STAFF_HIGH:
+        advice.append("Зарплата и персонал — %s%% выручки, хорошо — до %d%%. Сравните график смен с выручкой по дням недели: "
+                      "в слабые дни можно ставить меньше людей." % (t["staff"], STAFF_OK))
+    if full and k["place"] > PLACE_HIGH:
+        advice.append("Помещение — %s%% выручки, обычно до %d%%. Это решается ростом выручки или пересмотром договора аренды."
+                      % (t["place"], PLACE_HIGH))
+    if k["discounts"] > DISCOUNT_HIGH:
+        advice.append("Скидки — %s%% выручки. Посмотрите, кто и кому их даёт: обычно хватает 2–3%%." % t["discounts"])
+    if full and rev > 0 and earned < 0:
+        advice.append("Период в минусе на %s. Начните с самых крупных статей ниже, в «Расходах по статьям»." % rub(-earned))
+    elif full and k["margin"] is not None and k["margin"] < MARGIN_LOW:
+        advice.append("Остаётся только %s%% выручки (хорошо — от %d%%). Первое, куда смотреть: продукты и зарплата, "
+                      "это две самые большие статьи." % (t["margin"], MARGIN_LOW))
+    profile = weekday_profile(by_day, min(d_to, today - datetime.timedelta(days=1)))     # сегодня ещё не закончился
+    open_days = [v for v in profile if v > 0]
+    if len(open_days) >= 5:
+        avg = sum(open_days) / len(open_days)
+        weak = min(range(7), key=lambda i: profile[i] if profile[i] > 0 else float("inf"))
+        if profile[weak] < avg * WEAK_DAY:
+            advice.append("Самый слабый день — %s: в среднем %s против %s в обычный день (за %d недель). Поводом прийти в этот "
+                          "день станет акция или бизнес-ланч; а если и он не поможет, ставьте в смену меньше людей."
+                          % (WEEKDAYS[weak], rub(profile[weak]), rub(avg), WEEKDAY_WEEKS))
+    days = []
+    if length <= DAYS_SHOWN:
+        cur = d_from
+        while cur <= d_to:
+            iso = cur.isoformat()
+            usual = [by_day.get((cur - datetime.timedelta(days=7 * w)).isoformat(), 0.0) for w in range(1, 5)]
+            usual = sum(usual) / len(usual)
+            o = orders.get(iso, [0, 0.0])
+            v = by_day.get(iso, 0.0)
+            days.append({"date": iso, "weekday": WEEKDAYS[cur.weekday()], "revenue": money(v), "usual": money(usual),
+                         "delta": round((v - usual) / usual * 100) if usual >= 1 else None,
+                         "checks": o[0], "avg_check": money(o[1] / o[0]) if o[0] else 0})
+            cur += datetime.timedelta(days=1)
+    attention = [{"level": s["level"], "title": s["title"], "sum": s["sum"]} for s in rep["signals"] if s["level"] != "info"][:ATTENTION_SHOWN]
+    return {"kpi": k, "lines": lines, "advice": advice, "attention": attention, "days": days}
+
+
 def build(raw, d_from, d_to, today, personal=()):
     """Отчёт из данных iiko. Ничего не запрашивает и не сохраняет."""
     accounts = money_accounts(raw, d_from, d_to, today)
@@ -862,7 +1026,141 @@ def build(raw, d_from, d_to, today, personal=()):
         "top_payments": sorted(rows, key=lambda r: -r["sum"])[:15],
     }
     rep["signals"] = signals_of(rep, raw, rows, d_from, d_to, today)
+    rep["summary"] = summary_of(rep, raw, d_from, d_to, today)
     return rep
+
+
+# ---------------------------------------------------------------- кухня: цеха по продажам iiko (только чтение)
+# Продажи без удалённых блюд, удалённых заказов и возвратов чеков — так же, как в кабинете управляющего.
+SOLD = {"DeletedWithWriteoff": inc("NOT_DELETED"), "OrderDeleted": inc("NOT_DELETED"), "Storned": inc("FALSE")}
+PLACE_FIELDS = ("CookingPlaceType", "CookingPlace")          # цех: тип места приготовления, иначе само место
+COST_FIELD = "ProductCostBase.ProductCost"                   # себестоимость по техкарте
+TIME_FIELDS = (("Cooking.CookingDuration.Avg", "готовка"), ("Cooking.KitchenTime.Avg", "на кухне"),
+               ("Cooking.Cook1Duration.Avg", "готовка"), ("Cooking.ServeTime.Avg", "до подачи"))
+KITCHEN_SMALL = 7            # цех даёт меньше стольких процентов выручки...
+KITCHEN_SLOW = 4             # ...и в рабочий час готовит меньше стольких блюд: повод подумать о слиянии
+KITCHEN_IDLE = 2             # час, когда цех в среднем готовит меньше стольких блюд, — простой
+KITCHEN_FOOD_HIGH = 35       # себестоимость цеха выше стольких процентов его выручки
+KITCHEN_DISH_MIN = 10        # блюда реже стольких порций за период в «дорогие блюда» не берём
+KITCHEN_DISHES = 8           # блюд в списках цеха
+NO_PLACE = "Без цеха"
+
+
+def sales_olap(server, key, d_from, d_to, fields, aggs):
+    filters = {"OpenDate.Typed": {"filterType": "DateRange", "periodType": "CUSTOM", "from": d_from.isoformat(),
+                                  "to": d_to.isoformat(), "includeLow": True, "includeHigh": True}}
+    filters.update(SOLD)
+    res = server.call("POST", "/v2/reports/olap", {"key": key},
+                      {"reportType": "SALES", "buildSummary": "false", "groupByRowFields": fields,
+                       "groupByColFields": [], "aggregateFields": aggs, "filters": filters})
+    try:
+        return json.loads(res)["data"]
+    except (ValueError, KeyError, TypeError):
+        raise FinanceError("iiko вернула непонятный отчёт по кухне.")
+
+
+def fetch_kitchen(server, key, d_from, d_to):
+    """Продажи по цехам одним входом. Поля берём только те, что есть на этом сервере iiko."""
+    try:
+        cols = server.json("/v2/reports/olap/columns", {"key": key, "reportType": "SALES"})
+    except FinanceError:
+        cols = {}
+    have = set(cols) if isinstance(cols, dict) else set()
+    place = next((f for f in PLACE_FIELDS if f in have), PLACE_FIELDS[0]) if have else PLACE_FIELDS[0]
+    cost = COST_FIELD if not have or COST_FIELD in have else None
+    timing = next(((f, n) for f, n in TIME_FIELDS if f in have), None)
+    sums = ["DishAmountInt", "DishDiscountSumInt"] + ([cost] if cost else [])
+    raw = {"place_field": place, "has_cost": bool(cost), "timing": timing[1] if timing else None,
+           "hours": sales_olap(server, key, d_from, d_to, [place, "OpenDate.Typed", "HourOpen"], ["DishAmountInt"]),
+           "dishes": sales_olap(server, key, d_from, d_to, [place, "DishName"], sums),
+           "times": sales_olap(server, key, d_from, d_to, [place], [timing[0]]) if timing else []}
+    raw["time_field"] = timing[0] if timing else None
+    return raw
+
+
+def kitchen_of(raw, d_from, d_to):
+    """Цеха: сколько готовят, какую выручку и себестоимость дают, как загружены по часам, и что из этого следует."""
+    pf = raw["place_field"]
+    name = lambda r: label(r.get(pf)) or NO_PLACE      # noqa: E731
+    places = {}
+
+    def get(n):
+        return places.setdefault(n, {"name": n, "qty": 0.0, "revenue": 0.0, "cost": 0.0, "dishes": [],
+                                     "slots": {}, "days": set(), "time": None})
+    for r in raw["dishes"]:
+        p = get(name(r))
+        q, v, c = num(r.get("DishAmountInt")), num(r.get("DishDiscountSumInt")), num(r.get(COST_FIELD))
+        p["qty"] += q
+        p["revenue"] += v
+        p["cost"] += c
+        if q > 0:
+            p["dishes"].append({"name": label(r.get("DishName")) or "Без названия", "qty": round(q, 1), "revenue": money(v),
+                                "cost": money(c), "food": pct(c, v) if raw["has_cost"] else None})
+    for r in raw["hours"]:
+        q = num(r.get("DishAmountInt"))
+        if q <= 0:
+            continue
+        p = get(name(r))
+        d, h = day(r.get("OpenDate.Typed")), int(num(r.get("HourOpen")))
+        p["days"].add(d)
+        p["slots"][(d, h)] = p["slots"].get((d, h), 0.0) + q
+    for r in raw["times"]:
+        if name(r) in places and raw["time_field"]:
+            v = num(r.get(raw["time_field"]))
+            places[name(r)]["time"] = round(v / 60, 1) if v > 600 else round(v, 1)    # iiko отдаёт секунды или минуты
+    total_rev = sum(p["revenue"] for p in places.values())
+    total_qty = sum(p["qty"] for p in places.values())
+    biggest = max(places.values(), key=lambda p: p["revenue"])["name"] if places else ""
+    out, advice = [], []
+    for p in sorted(places.values(), key=lambda x: -x["revenue"]):
+        work_days = len(p["days"]) or 1
+        by_hour = {}
+        for (_, h), q in p["slots"].items():
+            by_hour[h] = by_hour.get(h, 0.0) + q
+        hours = [{"hour": h, "avg": round(by_hour[h] / work_days, 1)} for h in sorted(by_hour)]
+        peak = max(hours, key=lambda x: x["avg"]) if hours else None
+        idle = [x["hour"] for x in hours if x["avg"] < KITCHEN_IDLE]
+        per_hour = round(sum(p["slots"].values()) / len(p["slots"]), 1) if p["slots"] else 0
+        food = pct(p["cost"], p["revenue"]) if raw["has_cost"] else None
+        frequent = [x for x in p["dishes"] if x["qty"] >= KITCHEN_DISH_MIN]
+        row = {"name": p["name"], "qty": round(p["qty"]), "qty_share": pct(p["qty"], total_qty), "revenue": money(p["revenue"]),
+               "share": pct(p["revenue"], total_rev), "cost": money(p["cost"]) if raw["has_cost"] else None, "food": food,
+               "margin": money(p["revenue"] - p["cost"]) if raw["has_cost"] else None,
+               "per_day": round(p["qty"] / work_days), "per_hour": per_hour, "work_days": len(p["days"]),
+               "peak": peak, "idle": idle, "hours": hours, "time": p["time"],
+               "top": sorted(p["dishes"], key=lambda x: -x["revenue"])[:KITCHEN_DISHES],
+               "costly": sorted((x for x in frequent if x["food"] is not None), key=lambda x: -x["food"])[:KITCHEN_DISHES]
+               if raw["has_cost"] else []}
+        out.append(row)
+        pretty = lambda v: str(v).replace(".", ",").removesuffix(",0")      # noqa: E731
+        if p["name"] != biggest and row["share"] < KITCHEN_SMALL and per_hour < KITCHEN_SLOW and p["name"] != NO_PLACE:
+            advice.append("«%s» даёт %s%% выручки и в рабочий час готовит в среднем %s блюда. Повар здесь больше ждёт, чем "
+                          "готовит. Стоит посчитать, во сколько обходится смена этого цеха: если дороже его наценки, блюда можно "
+                          "передать в «%s», а меню цеха сократить до того, что продаётся." % (p["name"], pretty(row["share"]),
+                                                                                              pretty(per_hour), biggest))
+        if food is not None and food > KITCHEN_FOOD_HIGH and p["revenue"] > 0:
+            worst = ", ".join("%s (%s%%)" % (x["name"], pretty(x["food"])) for x in row["costly"][:3])
+            advice.append("«%s»: продукты — %s%% выручки цеха, хорошо — до %d%%. Дороже всего выходят: %s. Проверьте техкарты "
+                          "и цены этих блюд." % (p["name"], pretty(food), FOOD_OK, worst or "нет частых блюд"))
+        if len(idle) >= 3 and peak:
+            advice.append("«%s» почти стоит в %s (меньше %d блюд в час), а в пик, к %d:00, готовит %s в час. Под такой профиль "
+                          "лучше короткие смены или заготовки в тихие часы, чем полный штат весь день."
+                          % (p["name"], hours_text(idle), KITCHEN_IDLE, peak["hour"], pretty(peak["avg"])))
+    return {"places": out, "advice": advice, "field": pf, "has_cost": raw["has_cost"], "timing": raw["timing"],
+            "period": {"from": d_from.isoformat(), "to": d_to.isoformat(), "days": (d_to - d_from).days + 1},
+            "revenue": money(total_rev), "qty": round(total_qty)}
+
+
+def hours_text(hours):
+    """[10, 11, 12, 15, 16] -> «10–13 ч и 15–17 ч»."""
+    spans, start = [], None
+    for i, h in enumerate(hours):
+        if start is None:
+            start = h
+        if i + 1 == len(hours) or hours[i + 1] != h + 1:
+            spans.append("%d–%d ч" % (start, h + 1))
+            start = None
+    return " и ".join(spans)
 
 
 class Finance:
@@ -884,13 +1182,27 @@ class Finance:
         d_from = min(d_from, d_to)
         if (d_to - d_from).days + 1 > MAX_DAYS:
             raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
-        key = (d_from, d_to)
+        return self.cached(("finance", d_from, d_to), refresh,
+                           lambda: build(self.server.session(lambda k: fetch_raw(self.server, k, d_from, d_to)),
+                                         d_from, d_to, today, self.server.personal))
+
+    def kitchen(self, d_from, d_to, refresh=False):
+        """Кухня по цехам: продажи iiko за период (не длиннее MAX_DAYS)."""
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        d_to = min(d_to, self.today())
+        d_from = min(d_from, d_to)
+        if (d_to - d_from).days + 1 > MAX_DAYS:
+            raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
+        return self.cached(("kitchen", d_from, d_to), refresh,
+                           lambda: kitchen_of(self.server.session(lambda k: fetch_kitchen(self.server, k, d_from, d_to)), d_from, d_to))
+
+    def cached(self, key, refresh, make):
         with self.lock:
             saved = self.cache.get(key)
             if saved and not refresh and time.time() - saved["updated"] <= CACHE_TTL:
                 return saved
-        raw = self.server.session(lambda k: fetch_raw(self.server, k, d_from, d_to))
-        rep = build(raw, d_from, d_to, today, self.server.personal)
+        rep = make()
         rep["updated"] = int(time.time())
         with self.lock:
             self.cache[key] = rep

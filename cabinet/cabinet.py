@@ -340,6 +340,8 @@ class Handler(BaseHTTPRequestHandler):
                 "voices": VOICES, "finance": finance_open(user)})
         if head == "finance" and len(parts) == 1 and method == "GET":
             return self.api_finance(user)
+        if head == "finance" and parts[1:] == ["kitchen"] and method == "GET":
+            return self.api_finance(user, kitchen=True)
         if head == "restaurants" and len(parts) == 1:
             if method == "GET":
                 return self.send(HTTPStatus.OK, [public_restaurant(r, r["role"] or "super")
@@ -353,8 +355,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_restaurant(method, user, rid, role, parts[2:])
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
-    def api_finance(self, user):
-        """Финансы: только владелец из настроек сервера. Остальным — как будто такого адреса нет."""
+    def api_finance(self, user, kitchen=False):
+        """Финансы и кухня по цехам: только владелец из настроек сервера. Остальным — как будто такого адреса нет."""
         if not finance_open(user):
             log("Финансы: отказано", user["email"], self.client_ip())
             raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
@@ -371,9 +373,10 @@ class Handler(BaseHTTPRequestHandler):
             need(wait <= 0, "Данные только что обновлялись. Повторите через %d с." % max(wait, 1),
                  HTTPStatus.TOO_MANY_REQUESTS)
             finance_refreshed[0] = time.time()
-        log("Финансы: открыл", user["email"], d_from, d_to)      # только кто и какой период, цифры в журнал не пишем
+        log("Финансы: открыл кухню" if kitchen else "Финансы: открыл", user["email"], d_from, d_to)      # только кто и период, без цифр
         try:
-            return self.send(HTTPStatus.OK, reports.report(d_from, d_to, refresh=refresh))
+            build = reports.kitchen if kitchen else reports.report
+            return self.send(HTTPStatus.OK, build(d_from, d_to, refresh=refresh))
         except finance.FinanceError as e:
             log("Финансы: iiko:", e)
             raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
