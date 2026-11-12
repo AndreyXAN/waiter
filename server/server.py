@@ -38,8 +38,9 @@
     ADMIN_TOKEN     пароль страницы «Платы» https://сервер/devices: состояние и журнал плат, тесты, настройки,
                     перезагрузка. Не задан = страница только для чтения по LOGS_TOKEN (без команд)
     LOGS_TOKEN      ключ к журналу: https://сервер/logs?key=КЛЮЧ (только чтение). Не задан = журнал никому не отдаётся
-    LLM_CHAT        разговорная Катя для всех столов: free51 (по умолчанию: Pro 5.1 ведёт разговор, правила оформляют заказ
-                    и отвечают про аллергию), eco51 (Pro 5.1, только если правила не уверены), pro51, giga-ultra... (см. CHAT_MODELS);
+    LLM_CHAT        разговорная Катя для всех столов: free3 (по умолчанию, три ступени: правила, где могут; лёгкая модель
+                    LLM_LIGHT на простые вопросы; Pro 5.1 на сложные и если лёгкая не справилась), free51 (откат: всё,
+                    что не правила, ведёт Pro 5.1, правила оформляют заказ и отвечают про аллергию), eco51 (Pro 5.1, только если правила не уверены), pro51, giga-ultra... (см. CHAT_MODELS);
                     off = старая схема. Нужен GIGACHAT_AUTH_KEY для giga-*. Ошибка или занятость модели = старая схема.
                     Токены: https://сервер/logs?key=КЛЮЧ&usage=1
     REPORT_TOKEN, REPORT_EMAIL, SMTP_USER, SMTP_PASSWORD, REPORT_HOUR  отзывы гостей и утренний отчёт собственнику,
@@ -186,7 +187,14 @@ gold = GoldExamples(os.environ.get("QUIZ_GOLD", "/var/lib/waiter/quiz/gold.json"
 CHAT_MODELS = {"lite": "yandexgpt-lite/latest", "pro": "yandexgpt-5-pro", "pro-rc": "yandexgpt-5.1", "pro51": "yandexgpt-5.1",
                "alice": "aliceai-llm", "flash": "aliceai-llm-flash", "qwen": "qwen3.6-35b-a3b", "eco51": "yandexgpt-5.1", "free51": "yandexgpt-5.1", "deepseek": "deepseek-v4.1-flash",
                "giga-lite": "GigaChat-2", "giga-pro": "GigaChat-2-Pro", "giga-max": "GigaChat-2-Max",
-               "giga-ultra": "GigaChat-3-Ultra"}
+               "giga-ultra": "GigaChat-3-Ultra", "free3": "yandexgpt-5.1"}
+# три ступени (ключ free3): 1) правила отвечают сами; 2) фраза с небольшим рассуждением — лёгкая модель;
+# 3) сложная фраза (сравнить, подобрать под условия, несколько вопросов сразу) — Pro 5.1.
+# YandexGPT Lite 5 Яндекс отключает 15.11.2026, замены Lite 5.1 нет, поэтому лёгкая ступень — Alice AI Flash
+# (дешевле Lite). Другую лёгкую модель можно задать строкой LLM_LIGHT=... в /etc/waiter/env (например qwen3.6-35b-a3b).
+CHAT_LIGHT_MODEL = os.environ.get("LLM_LIGHT", "aliceai-llm-flash").strip()
+# примерная цена 1000 токенов в рублях (для счётчика /logs?usage=1; точные цены — в счёте Яндекса)
+RUB_PER_1K = {"yandexgpt-5.1": 0.8, "aliceai-llm-flash": 0.1, "qwen3.6-35b-a3b": 0.2, "deepseek-v4.1-flash": 0.3}
 giga = None   # GigaChat: только если в /etc/waiter/env есть GIGACHAT_AUTH_KEY
 # разговорная Катя для всех столов: ключ из CHAT_MODELS; off = старая схема (правила + пересказ моделью)
 CHAT_LIVE = os.environ.get("LLM_CHAT", "free51").strip().lower()
@@ -273,6 +281,29 @@ def chat_usage_add(model_key, usage, error=""):
         log("Не удалось записать счётчик токенов:", err)
 
 
+def tier_summary(u, key="free3"):
+    """Сводка трёх ступеней для /logs?usage=1: сколько ответов дала каждая ступень и примерно во сколько рублей."""
+    price = {"lite": RUB_PER_1K.get(CHAT_LIGHT_MODEL, 0.2), "pro": RUB_PER_1K.get(CHAT_MODELS.get(key, ""), 0.8)}
+    days = sorted(set().union(*[(u.get(f"{key}-{t}") or {}).get("days", {}) for t in ("rules", "lite", "pro", "up")]))
+    out = {"note": "rules = ответили правила; lite = лёгкая модель; pro = Pro 5.1; up = лёгкая не справилась и "
+                   "фразу переспросили у Pro (её токены и в lite, и в pro); rub — примерно", "days": {}}
+
+    def one(get):
+        row = {}
+        for t in ("rules", "lite", "pro", "up"):
+            m = get(u.get(f"{key}-{t}") or {})
+            row[t] = int(m.get("calls") or 0) - (int(m.get("errors") or 0) if t in ("lite", "pro") else 0)
+            if t in price:
+                row[t + "_tokens"] = int(m.get("tokens") or 0)
+                row[t + "_rub"] = round(row[t + "_tokens"] / 1000 * price[t], 1)
+        row["rub"] = round(row["lite_rub"] + row["pro_rub"], 1)
+        return row
+    out["total"] = one(lambda m: m)
+    for d in days[-14:]:
+        out["days"][d] = one(lambda m, d=d: m.get("days", {}).get(d) or {})
+    return out
+
+
 def logs_response(path, headers):
     """GET /logs?key=КЛЮЧ[&days=N][&table=5][&format=json]: журнал разговоров, только чтение.
     Ключ можно передать и заголовком X-Logs-Key или Authorization: Bearer КЛЮЧ."""
@@ -286,8 +317,9 @@ def logs_response(path, headers):
     except ValueError:
         days = 1
     if (q.get("usage") or [""])[0]:
-        u = dict(chat_usage_load(), live=CHAT_LIVE, paused_until=time.strftime("%Y-%m-%d %H:%M",
-                 time.localtime(_chat_off_until[0])) if _chat_off_until[0] > time.time() else "")
+        u = dict(chat_usage_load(), live=CHAT_LIVE, light_model=CHAT_LIGHT_MODEL, paused_until=time.strftime(
+                 "%Y-%m-%d %H:%M", time.localtime(_chat_off_until[0])) if _chat_off_until[0] > time.time() else "")
+        u["tiers"] = tier_summary(u)
         return HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(u, ensure_ascii=False, indent=1).encode()
     table = (q.get("table") or [""])[0]
     want = [time.strftime("%Y-%m-%d", time.localtime(time.time() - i * 86400)) for i in range(days - 1, -1, -1)]
@@ -2453,10 +2485,11 @@ def free_known(heard, before, sess):
     return known
 
 
-async def free_step(heard, reply, state, before, sess, model_key):
+async def free_step(heard, reply, state, before, sess, model_key, model=None):
     """Свободный разговор: модель отвечает сама и говорит, что заказать; заказ и аллергены делают правила.
-    Возвращает (Reply, via, usage) или (None, via, info): тогда работает обычная схема."""
-    model = CHAT_MODELS.get(model_key)
+    Возвращает (Reply, via, usage) или (None, via, info): тогда работает обычная схема.
+    model: другая модель вместо CHAT_MODELS[model_key] (лёгкая ступень free3)."""
+    model = model or CHAT_MODELS.get(model_key)
     toks = tokens(heard)
     if reply.intent in FREE_KEEP:
         return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
@@ -2497,7 +2530,8 @@ async def free_step(heard, reply, state, before, sess, model_key):
     if not res:
         err = brain.last_error or "нет ответа"
         chat_usage_add(model_key, {}, err)
-        if re.match(r"HTTP (401|402|403)", err):   # закончились деньги или ключ не годен: час по старой схеме
+        if re.match(r"HTTP (401|402|403)", err) and not model_key.endswith("-lite"):
+            # закончились деньги или ключ не годен: час по старой схеме (лёгкая ступень просто передаёт фразу Pro)
             _chat_off_until[0] = time.time() + CHAT_PAUSE_S
             log(f"ВНИМАНИЕ: разговорная модель {model_key} недоступна ({err[:80]}): час работаем по старой схеме")
         return None, f"chat_{model_key}_error", {"error": err}
@@ -2671,6 +2705,67 @@ async def free_step(heard, reply, state, before, sess, model_key):
     return r, via, usage
 
 
+# ступень 3 (Pro): гость просит подумать — сравнить, подобрать под условия, на компанию, к празднику, по бюджету
+TIER_PRO_WORDS = ("разниц", "отлича", "сравн", "лучше", "между", "подбер", "подобра", "сочета", "вместо",
+                  "компани", "на двоих", "на троих", "на четверых", "на пятерых", "на всех", "бюджет", "уложит",
+                  "не дороже", "подешевле", "рубл", "тысяч", "диет", "калор", "белк", "углевод", "веган", "вегетар",
+                  "постн", "ребен", "ребён", "детск", "праздн", "день рожд", "юбиле", "свидан", "годовщ",
+                  "чтобы", "если ", "почему", "зачем", "объясн", "что выбрать")
+TIER_PRO_LEN = 15        # столько слов и больше — фраза сложная
+TIER_QUESTION = ("как", "какой", "какая", "какое", "какие", "что", "посоветуй", "посоветуйте", "подскажи", "подскажите",
+                 "сколько", "есть", "можно")
+
+
+def free_tier(heard, reply, before):
+    """Какая модель отвечает: ("pro", почему) или ("lite", ""). Решают правила, без отдельного вызова модели."""
+    low = " ".join(heard.lower().replace("ё", "е").split()) + " "
+    toks = tokens(heard)
+    if len(toks) >= TIER_PRO_LEN:
+        return "pro", "длинная фраза"
+    hit = next((w.strip() for w in TIER_PRO_WORDS if w.replace("ё", "е") in low), "")
+    if hit:
+        return "pro", f"нужно рассуждать ({hit})"
+    if heard.count("?") >= 2:
+        return "pro", "несколько вопросов"
+    if has_word(toks, "двое", "трое", "четверо", "пятеро", "шестеро"):
+        return "pro", "на компанию"
+    if sum(1 for t in toks if t in ("без", "не", "но")) >= 2:
+        return "pro", "несколько условий"
+    if reply.intent in FREE_ORDERISH and set(toks) & set(TIER_QUESTION) and len(toks) >= 6:
+        return "pro", "заказ и вопрос в одной фразе"
+    return "lite", ""
+
+
+async def tier_step(heard, reply, state, before, sess, model_key):
+    """Три ступени (ключ free3): правила → лёгкая модель → Pro 5.1. Лёгкая модель не справилась
+    (ошибка, непонятный ответ, проверка отклонила) — та же фраза сразу уходит в Pro, гость разницы не слышит."""
+    tier, why = free_tier(heard, reply, before)
+    snap = copy.deepcopy(state)
+    if tier == "lite":
+        done = await free_step(heard, reply, state, before, sess, model_key + "-lite", model=CHAT_LIGHT_MODEL)
+        if done[1].endswith("_skip"):
+            chat_usage_add(model_key + "-rules", {})   # ступень 1: ответили правила, модель не звали
+            return done[0], f"chat_{model_key}_rules", done[2]
+        bad = done[0] is None or "_rejected" in done[1] or "_error" in done[1] or \
+            (getattr(done[0], "intent", "") == "chat" and "отклонено" in str((done[2] or {}).get("rejected", "")))
+        if not bad:
+            return done
+        why = "лёгкая не справилась: " + str((done[2] or {}).get("rejected") or (done[2] or {}).get("error") or "")[:120]
+        chat_usage_add(model_key + "-up", {})
+        log(f"   три ступени: {why} — спрашиваю Pro")
+        state.clear()
+        state.update(snap)
+    done = await free_step(heard, reply, state, before, sess, model_key + "-pro", model=CHAT_MODELS[model_key])
+    if done[1].endswith("_skip"):
+        chat_usage_add(model_key + "-rules", {})
+        return done[0], f"chat_{model_key}_rules", done[2]
+    if why:
+        log(f"   три ступени: Pro, потому что {why}")
+        if done[2] is not None:
+            done = (done[0], done[1], dict(done[2], tier_why=why))
+    return done
+
+
 async def flush_order(table, why):
     """Гость не ответил на уточнение (прожарка, молоко...): заказ всё равно уходит официанту.
     Возвращает фразу для гостя или пустую строку."""
@@ -2725,7 +2820,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     usage = None
     chat_info = None
     if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time"):
-        step = free_step if chat_key.startswith("free") else chat_step
+        step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
         done = await step(heard, reply, state, before, sess, chat_key)
         if done and done[0] is None:
             via, chat_info = done[1], done[2]   # модель не ответила: дальше обычная схема
