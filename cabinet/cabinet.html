@@ -292,14 +292,14 @@ function finRange(kind) {
 }
 async function showFinance(refresh) {
   if (!finPeriod) finPeriod = finRange(localGet("finp") || "prevmonth");
-  if (!finMode) finMode = ["kitchen", "staff"].includes(localGet("finm")) ? localGet("finm") : "money";
+  if (!finMode) finMode = ["kitchen", "staff", "menu"].includes(localGet("finm")) ? localGet("finm") : "money";
   const seq = ++finSeq;
   cur = null;
   app.classList.add("wide");
   const pick = FIN_PERIODS.find(([k]) => finRange(k).join() === finPeriod.join());
   app.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h1>Финансы</h1>
       <button class="small" id="back">К ресторанам</button></div>
-    <div class="chips">${[["money", "Деньги и итоги"], ["kitchen", "Кухня по цехам"], ["staff", "Явки и зарплата"]].map(([k, n]) => `<span class="chip ${finMode === k ? "on" : ""}" data-m="${k}">${n}</span>`).join("")}</div>
+    <div class="chips">${[["money", "Деньги и итоги"], ["kitchen", "Кухня по цехам"], ["staff", "Явки и зарплата"], ["menu", "Блюда"]].map(([k, n]) => `<span class="chip ${finMode === k ? "on" : ""}" data-m="${k}">${n}</span>`).join("")}</div>
     <div class="card"><div class="chips">${FIN_PERIODS.map(([k, n]) => `<span class="chip ${pick && pick[0] === k ? "on" : ""}" data-p="${k}">${n}</span>`).join("")}</div>
       <form id="fp" class="row"><label>С<input type="date" name="from" value="${finPeriod[0]}" required></label>
         <label>По<input type="date" name="to" value="${finPeriod[1]}" required></label><button>Показать</button></form>
@@ -319,7 +319,30 @@ async function showFinance(refresh) {
   if (refresh) toast("Данные обновлены из iiko");
   const upd = new Date(r.updated * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   document.getElementById("fupd").textContent = `Данные iiko на ${upd}. Обновляются раз в 10 минут.`;
-  document.getElementById("pane").innerHTML = finMode === "kitchen" ? kitchenView(r) : finMode === "staff" ? staffView(r) : financeView(r);
+  document.getElementById("pane").innerHTML = finMode === "kitchen" ? kitchenView(r) : finMode === "staff" ? staffView(r) : finMode === "menu" ? menuView(r) : financeView(r);
+}
+function menuView(r) {
+  if (!r.rows.length) return `<div class="card"><p class="muted">За этот период продаж нет.</p></div>`;
+  const n1 = v => v === null || v === undefined ? "—" : String(v).replace(".", ","), pc = v => v === null || v === undefined ? "—" : n1(v) + "%";
+  const earn = r.has_cost ? "Заработок" : "Выручка", LEVEL = { star: "good", horse: "warn", puzzle: "warn", dog: "bad" };
+  const delta = x => x.delta === null ? "новое" : (x.delta > 0 ? "+" : "") + x.delta + "%";
+  const table = rows => finTable([["Блюдо", "text"], ["Раздел", "text"], ["Порций", "text"], ["В неделю", "text"], ["К прошлому периоду", "text"], ["Цена", "rub"],
+      ...(r.has_cost ? [["Себестоимость", "text"], ["С порции", "rub"], ["В среднем по разделу", "rub"]] : []), [earn + " всего", "rub"]],
+    rows.map(x => [x.name + (x.rare ? " · редко" : "") + (x.fell ? " · упало" : ""), x.group, n1(x.qty), n1(x.per_week), delta(x), x.price,
+      ...(r.has_cost ? [pc(x.food), x.margin_one, x.margin_avg] : []), x.margin]));
+  const block = k => { const part = r.rows.filter(x => x.kind === k), i = r.kinds[k];
+    return `<details class="sig"${k === "dog" ? " open" : ""}><summary><span><i class="dot ${LEVEL[k]}"></i><b>${esc(i.verdict)}</b> <span class="muted">блюд: ${i.count} · ${pc(i.margin_share)} ${r.has_cost ? "заработка" : "выручки"}</span></span><span class="sum">${rub(i.revenue)}</span></summary>
+      <div><span class="muted">${esc(i.why)}</span>${part.length ? table(k === "dog" ? [...part].sort((a, b) => a.margin - b.margin) : part) : `<p class="muted">Таких блюд нет.</p>`}</div></details>`; };
+  return `<div class="card"><h2>Блюда коротко</h2>
+      ${r.advice.length ? `<ol style="margin:0;padding-left:20px">${r.advice.map(a => `<li>${esc(a)}</li>`).join("")}</ol>` : `<p class="muted" style="margin:0">Меню ровное: явных кандидатов убрать нет.</p>`}
+      <p class="muted" style="margin:0">Блюдо сравнивается с соседями по своему разделу меню: популярное — если продаётся не реже 70% от среднего по разделу, выгодное — если с порции остаётся не меньше среднего. «Редко» — меньше ${r.rare_week} порций в неделю.${r.rows_total > r.rows.length ? ` Показано ${r.rows.length} блюд из ${r.rows_total}.` : ""}</p></div>
+    <div class="card"><h2>Что делать с каждым блюдом</h2>${["dog", "horse", "puzzle", "star"].map(block).join("")}</div>
+    ${r.gone.length ? `<div class="card"><h2>Перестали продаваться</h2><p class="muted" style="margin:0">В прошлом таком же периоде продавались, в этом — ни разу. Если блюдо сняли сами, всё в порядке.</p>
+      ${finTable([["Блюдо", "text"], ["Порций было", "text"]], r.gone.map(g => [g[0], n1(g[1])]))}</div>` : ""}
+    ${r.never && r.never.length ? `<div class="card"><h2>Не продавались вообще</h2>
+      <details class="art"><summary><span>Блюда из номенклатуры iiko без единой продажи за ${r.period.days * 2} дн. <span class="muted">${r.never_total}</span></span></summary>
+      <div class="inner"><p class="muted" style="margin:0">Здесь бывают и старые блюда, которых давно нет в меню: их стоит удалить из iiko, чтобы не мешали на кассе.</p>
+      ${finTable([["Блюдо", "text"]], r.never.map(n => [n]))}</div></details></div>` : ""}`;
 }
 function staffView(r) {
   const n1 = v => v === null || v === undefined ? "—" : String(v).replace(".", ","), t = r.total;

@@ -93,6 +93,7 @@ ALLOWED = {
     "/v2/reports/olap": "POST",
     "/v2/cashshifts/list": "GET",
     "/v2/reports/olap/columns": "GET",       # какие поля есть в OLAP-отчёте (для кухни)
+    "/v2/entities/products/list": "GET",     # номенклатура: блюда, которые есть в iiko, но не продаются
     "/employees": "GET",                     # список сотрудников (имена для явок)
     "/employees/roles": "GET",               # должности
     "/employees/attendance": "GET",          # явки: кто когда пришёл и ушёл
@@ -1462,6 +1463,134 @@ def staff_of(raw, d_from, d_to, now, tz):
                       "per_hour": money(total_rev / total_hours) if total_hours >= 1 else None}}
 
 
+# ---------------------------------------------------------------- блюда: что держать в меню (только чтение)
+MENU_GROUP_FIELDS = ("DishGroup", "DishCategory")     # раздел меню: группа блюда, иначе категория
+MENU_POPULAR = 0.7           # популярное: продаётся не реже 70% от среднего по своему разделу (правило меню-анализа)
+MENU_RARE_WEEK = 2           # меньше стольких порций в неделю: почти не продаётся
+MENU_FALL = 0.5              # продажи упали вдвое против прошлого такого же периода
+MENU_FALL_MIN = 10           # ...и раньше продавалось хотя бы столько порций
+MENU_ROWS = 200              # строк в списках
+VERDICTS = {
+    "star": ("Оставить", "Хорошо продаётся и хорошо зарабатывает. Не трогать, следить за качеством."),
+    "horse": ("Поднять цену или удешевить", "Продаётся хорошо, а зарабатывает на порции меньше соседей по разделу."),
+    "puzzle": ("Продвигать", "Зарабатывает на порции хорошо, а берут редко: пусть официанты и Катя предлагают, поднять в меню выше."),
+    "dog": ("Убрать или переделать", "Берут редко и зарабатывает мало: занимает место в меню и продукты на складе."),
+}
+
+
+def fetch_menu(server, key, d_from, d_to):
+    """Продажи по блюдам за период и за такой же период до него, плюс номенклатура (если iiko её отдаёт)."""
+    try:
+        cols = server.json("/v2/reports/olap/columns", {"key": key, "reportType": "SALES"})
+    except FinanceError:
+        cols = {}
+    have = set(cols) if isinstance(cols, dict) else set()
+    group = next((f for f in MENU_GROUP_FIELDS if f in have), MENU_GROUP_FIELDS[0])
+    cost = COST_FIELD if not have or COST_FIELD in have else None
+    sums = ["DishAmountInt", "DishDiscountSumInt"] + ([cost] if cost else [])
+    length = (d_to - d_from).days + 1
+    p_to = d_from - datetime.timedelta(days=1)
+    raw = {"group_field": group, "has_cost": bool(cost),
+           "now": sales_olap(server, key, d_from, d_to, [group, "DishName"], sums),
+           "before": sales_olap(server, key, p_to - datetime.timedelta(days=length - 1), p_to, [group, "DishName"], ["DishAmountInt"]),
+           "products": None}
+    try:
+        raw["products"] = server.json("/v2/entities/products/list", {"key": key, "includeDeleted": "false"})
+    except FinanceError:
+        pass          # нет права на номенклатуру: обойдёмся продажами
+    return raw
+
+
+def menu_of(raw, d_from, d_to):
+    """Меню-анализ: по каждому блюду продажи и заработок на порции против среднего по его разделу. Четыре вывода:
+    оставить, поднять цену, продвигать, убрать."""
+    gf, length = raw["group_field"], (d_to - d_from).days + 1
+    before = {}
+    for r in raw["before"]:
+        n = label(r.get("DishName"))
+        before[n] = before.get(n, 0.0) + num(r.get("DishAmountInt"))
+    dishes = {}
+    for r in raw["now"]:
+        n = label(r.get("DishName")) or "Без названия"
+        x = dishes.setdefault(n, {"name": n, "group": label(r.get(gf)) or "Без раздела", "qty": 0.0, "revenue": 0.0, "cost": 0.0})
+        x["qty"] += num(r.get("DishAmountInt"))
+        x["revenue"] += num(r.get("DishDiscountSumInt"))
+        x["cost"] += num(r.get(COST_FIELD))
+    sold = [x for x in dishes.values() if x["qty"] > 0 and x["revenue"] >= 1]       # без модификаторов и бесплатного
+    groups = {}
+    for x in sold:
+        x["margin"] = x["revenue"] - x["cost"]           # без себестоимости в iiko заработок = выручка
+        groups.setdefault(x["group"], []).append(x)
+    total_rev = sum(x["revenue"] for x in sold)
+    total_margin = sum(x["margin"] for x in sold)
+    rare_qty = MENU_RARE_WEEK * length / 7
+    rows = []
+    for g, items in groups.items():
+        qty = sum(x["qty"] for x in items)
+        avg_margin = sum(x["margin"] for x in items) / qty
+        popular_from = qty / len(items) * MENU_POPULAR
+        for x in items:
+            per = x["margin"] / x["qty"]
+            popular, rich = x["qty"] >= popular_from, per >= avg_margin
+            kind = "star" if popular and rich else "horse" if popular else "puzzle" if rich else "dog"
+            was = before.get(x["name"], 0.0)
+            rows.append({"name": x["name"], "group": g, "kind": kind, "qty": round(x["qty"], 1), "per_week": round(x["qty"] / length * 7, 1),
+                         "revenue": money(x["revenue"]), "share": pct(x["revenue"], total_rev),
+                         "price": money(x["revenue"] / x["qty"]), "food": pct(x["cost"], x["revenue"]) if raw["has_cost"] else None,
+                         "margin_one": money(per), "margin_avg": money(avg_margin), "margin": money(x["margin"]),
+                         "margin_share": pct(x["margin"], total_margin), "was": round(was, 1),
+                         "delta": round((x["qty"] - was) / was * 100) if was >= 1 else None,
+                         "rare": x["qty"] < rare_qty,
+                         "fell": was >= MENU_FALL_MIN and x["qty"] <= was * MENU_FALL})
+    rows.sort(key=lambda r: -r["margin"])
+    names = set(dishes)
+    gone = sorted(([n, round(q, 1)] for n, q in before.items() if q >= 1 and n and n not in names), key=lambda r: -r[1])
+    never = None
+    if isinstance(raw["products"], list):
+        known = names | set(before)
+        never = sorted({label(p.get("name")) for p in raw["products"] if isinstance(p, dict)
+                        and str(p.get("type") or "").upper() == "DISH" and not p.get("deleted") and label(p.get("name"))} - known)
+    kinds = {}
+    for k, (verdict, why) in VERDICTS.items():
+        part = [r for r in rows if r["kind"] == k]
+        kinds[k] = {"verdict": verdict, "why": why, "count": len(part), "revenue": money(sum(r["revenue"] for r in part)),
+                    "share": pct(sum(r["revenue"] for r in part), total_rev),
+                    "margin_share": pct(sum(r["margin"] for r in part), total_margin)}
+    word = "заработка" if raw["has_cost"] else "выручки"
+    t = lambda v: str(v).replace(".", ",").removesuffix(",0")      # noqa: E731
+    advice = []
+    dogs = [r for r in rows if r["kind"] == "dog"]
+    dead = [r for r in dogs if r["rare"]]
+    if dead:
+        advice.append("Берут реже %d раз в неделю и зарабатывают меньше соседей по разделу — блюд: %d. Вместе это %s%% %s. "
+                      "Первые кандидаты убрать: %s." % (MENU_RARE_WEEK, len(dead), t(pct(sum(r["margin"] for r in dead), total_margin)), word,
+                                                         ", ".join(r["name"] for r in sorted(dead, key=lambda r: r["margin"])[:5])))
+    elif dogs:
+        advice.append("В «Убрать или переделать» блюд: %d, они дают %s%% %s. Убирать лучше по одному-два из раздела и смотреть, "
+                      "не упадут ли продажи соседних." % (len(dogs), t(kinds["dog"]["margin_share"]), word))
+    horses = sorted((r for r in rows if r["kind"] == "horse"), key=lambda r: -r["qty"])
+    if horses:
+        h = horses[0]
+        advice.append("«%s» — самое продаваемое из тех, что зарабатывают мало: %s с порции при средних %s по разделу. "
+                      "Поднять цену на 5–7%% здесь даст больше всего: блюдо берут и так." % (h["name"], rub(h["margin_one"]), rub(h["margin_avg"])))
+    puzzles = sorted((r for r in rows if r["kind"] == "puzzle"), key=lambda r: -r["margin_one"])
+    if puzzles:
+        advice.append("Продвигать в первую очередь: %s. С порции они приносят больше всех в своих разделах, а берут их редко."
+                      % ", ".join("«%s»" % r["name"] for r in puzzles[:3]))
+    fell = sorted((r for r in rows if r["fell"]), key=lambda r: r["delta"])
+    if fell:
+        advice.append("Продажи упали вдвое и больше: %s. Проверьте, не было ли блюдо в стоп-листе и не изменился ли вкус или подача."
+                      % ", ".join("«%s» (%s → %s)" % (r["name"], t(r["was"]), t(r["qty"])) for r in fell[:5]))
+    if not raw["has_cost"]:
+        advice.append("iiko не отдала себестоимость, поэтому «зарабатывает» здесь значит «даёт выручку». Заполните техкарты: "
+                      "тогда будет видно, на чём ресторан зарабатывает на самом деле.")
+    return {"rows": rows[:MENU_ROWS], "rows_total": len(rows), "kinds": kinds, "advice": advice, "has_cost": raw["has_cost"],
+            "gone": gone[:MENU_ROWS], "never": never[:MENU_ROWS] if never is not None else None,
+            "never_total": len(never) if never is not None else None,
+            "period": {"from": d_from.isoformat(), "to": d_to.isoformat(), "days": length},
+            "revenue": money(total_rev), "margin": money(total_margin), "rare_week": MENU_RARE_WEEK}
+
+
 class Finance:
     """Отчёты держим только в памяти: на диск финансы не попадают."""
 
@@ -1508,6 +1637,17 @@ class Finance:
         return self.cached(("staff", d_from, d_to), refresh,
                            lambda: staff_of(self.server.session(lambda k: fetch_staff(self.server, k, d_from, d_to)),
                                             d_from, d_to, now, self.server.tz))
+
+    def menu(self, d_from, d_to, refresh=False):
+        """Блюда: что держать в меню (не длиннее MAX_DAYS)."""
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        d_to = min(d_to, self.today())
+        d_from = min(d_from, d_to)
+        if (d_to - d_from).days + 1 > MAX_DAYS:
+            raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
+        return self.cached(("menu", d_from, d_to), refresh,
+                           lambda: menu_of(self.server.session(lambda k: fetch_menu(self.server, k, d_from, d_to)), d_from, d_to))
 
     def cached(self, key, refresh, make):
         with self.lock:

@@ -358,7 +358,7 @@ class FakeFinanceIiko:
     CANCEL = "Отмена чека заказа № %d от 05.10.2026 20:00, кассир: Тестовый Кассир_1000041, авторизовал: Тестовый Кассир"
     CANCEL_OTHER = "Отмена чека заказа № %d от 07.10.2026 12:00, кассир: Тестовый Кассир_1000041, авторизовал: Старший Смены"
 
-    COLUMNS = {f: {"name": f} for f in ("CookingPlaceType", "CookingPlace", "OpenDate.Typed", "HourOpen", "DishName", "DishAmountInt",
+    COLUMNS = {f: {"name": f} for f in ("DishGroup", "CookingPlaceType", "CookingPlace", "OpenDate.Typed", "HourOpen", "DishName", "DishAmountInt",
                                         "DishDiscountSumInt", "ProductCostBase.ProductCost", "Cooking.CookingDuration.Avg")}
 
     @staticmethod
@@ -384,6 +384,18 @@ class FakeFinanceIiko:
     @staticmethod
     def xml(root, item, rows):
         return ("<%s>%s</%s>" % (root, "".join("<%s>%s</%s>" % (item, "".join("<%s>%s</%s>" % (k, v, k) for k, v in r.items()), item) for r in rows), root)).encode()
+
+    @staticmethod
+    def menu(now):
+        """Продажи блюд за 01.10–28.10 и за 28 дней до того. Блюда и суммы выдуманные."""
+        def row(group, name, qty, price=0, cost=0):
+            return {"DishGroup": group, "DishName": name, "DishAmountInt": qty, "DishDiscountSumInt": qty * price,
+                    "ProductCostBase.ProductCost": qty * cost}
+        if not now:
+            return [row("Супы", "Тестовый борщ", 190), row("Супы", "Тестовая уха", 30), row("Супы", "Снятый суп", 12)]
+        return [row("Супы", "Тестовый борщ", 200, 400, 100), row("Супы", "Тестовая солянка", 150, 450, 250),
+                row("Супы", "Тестовый крем-суп", 20, 600, 150), row("Супы", "Тестовая уха", 6, 350, 200),
+                row("Супы", "Сметана", 40, 0, 10)]
 
     @classmethod
     def staff(cls):
@@ -551,11 +563,16 @@ class FakeFinanceIiko:
             return ok(self.shifts)
         if path == "/v2/reports/olap/columns":
             return ok(self.COLUMNS if q.get("reportType") == ["SALES"] else {})
+        if path == "/v2/entities/products/list":
+            return ok([{"name": n, "type": t, "deleted": d} for n, t, d in (
+                ("Тестовый борщ", "DISH", False), ("Забытое блюдо", "DISH", False), ("Удалённое блюдо", "DISH", True), ("Мука", "GOODS", False))])
         if path.startswith("/employees"):
             return ok(self.staff()[path])
         body = json.loads(req.data)
         if body["groupByRowFields"] == finance.PAY_FIELDS:
             return ok({"data": self.staff()["pay"]})
+        if body["reportType"] == "SALES" and body["groupByRowFields"][0] in finance.MENU_GROUP_FIELDS:
+            return ok({"data": self.menu(body["filters"]["OpenDate.Typed"]["from"] >= "2026-10-01")})
         if body["reportType"] == "SALES" and body["groupByRowFields"][0] == "OpenDate.Typed":
             return ok({"data": self.staff()["orders" if "OrderWaiter.Name" in body["groupByRowFields"] else "revenue"]})
         if body["reportType"] == "SALES":
@@ -843,6 +860,31 @@ def check_finance(port, andrey, owner, admin, stranger):
                   "явки: один вход и только чтение")
         st, _ = owner.call("GET", "finance/staff?from=2026-10-01&to=2026-10-07")
         check(st == 404, "явки и зарплата закрыты для всех, кроме владельца финансов")
+
+        print("  Блюда: что держать в меню")
+        n = len(fake.calls)
+        st, mr = andrey.call("GET", "finance/menu?from=2026-10-01&to=2026-10-28")
+        check(st == 200 and len(mr.get("rows", [])) == 4, "владелец открыл блюда; бесплатные добавки в разбор не попали")
+        if st == 200:
+            kind = {x["name"]: x for x in mr["rows"]}
+            check([kind[n]["kind"] for n in ("Тестовый борщ", "Тестовая солянка", "Тестовый крем-суп", "Тестовая уха")] == ["star", "horse", "puzzle", "dog"],
+                  "четыре вывода: оставить, поднять цену, продвигать, убрать — против соседей по разделу")
+            uha = kind["Тестовая уха"]
+            check(uha["rare"] and uha["fell"] and uha["delta"] == -80 and uha["per_week"] == 1.5 and uha["food"] == 57.1 and uha["margin_one"] == 150,
+                  "по блюду: порций в неделю, падение к прошлому периоду, себестоимость, заработок с порции")
+            check(mr["gone"] == [["Снятый суп", 12]] and mr["never"] == ["Забытое блюдо"], "перестали продаваться и не продавались вообще (без удалённых и товаров)")
+            adv = " ".join(mr["advice"])
+            check("Первые кандидаты убрать: Тестовая уха" in adv and "«Тестовая солянка» — самое продаваемое" in adv
+                  and "Продвигать в первую очередь: «Тестовый крем-суп»" in adv and "(30 → 6)" in adv, "советы: что убрать, где поднять цену, что продвигать, что упало")
+            check(mr["kinds"]["dog"]["margin_share"] == 0.9 and mr["margin"] == 99900, "видно, какую долю заработка дают кандидаты убрать")
+            check(all(finance.ALLOWED.get(p) == m for m, p in fake.calls[n:]) and fake.calls[n:].count(("GET", "/auth")) == 1, "блюда: один вход и только чтение")
+        st, _ = owner.call("GET", "finance/menu?from=2026-10-01&to=2026-10-28")
+        check(st == 404, "блюда закрыты для всех, кроме владельца финансов")
+        plain = finance.menu_of({"group_field": "DishGroup", "has_cost": False, "products": None, "before": [],
+                                 "now": [{"DishGroup": "Супы", "DishName": "Суп", "DishAmountInt": 5, "DishDiscountSumInt": 1000}]},
+                                dt.date(2026, 10, 1), dt.date(2026, 10, 28))
+        check(plain["never"] is None and plain["rows"][0]["food"] is None and any("не отдала себестоимость" in a for a in plain["advice"]),
+              "нет себестоимости и номенклатуры — разбор по выручке, и об этом сказано")
 
         def deny(req, timeout=None):
             if "/employees" in req.full_url:
