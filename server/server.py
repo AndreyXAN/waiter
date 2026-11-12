@@ -2537,8 +2537,9 @@ async def free_step(heard, reply, state, before, sess, model_key):
         a_state.pop("pending_order", None)
         allergy = bot.answer(heard, a_state)
     if allergy.intent == "allergy":
-        head.append(allergy.text)   # про аллергены говорят только правила
-        actions += [a for a in allergy.actions if a["type"] == "suggest_waiter"]
+        head.append(allergy.text)   # про аллергены говорят только правила (и сразу зовут официанта)
+        actions += [a for a in allergy.actions if a["type"] in ("suggest_waiter", "call_waiter")]
+        state2["allergy_called"] = a_state.get("allergy_called")
         state2["allergens"] = list(a_state.get("allergens") or [])
         state2["pending"] = a_state.get("pending")
     for c in res["cancel"]:
@@ -2606,6 +2607,10 @@ async def free_step(heard, reply, state, before, sess, model_key):
         else:
             notes.append(f"правила не заказали {d.name}: {r.intent}")
     say = trim_spoken(" ".join(res["say"].replace("«", "").replace("»", "").split()))
+    if say and allergy.intent == "allergy":
+        # гость говорит об аллергии: модель молчит, отвечают правила и официант (решение Андрея 12.11.2026)
+        notes.append(f"отклонено (разговор об аллергии): {say}")
+        say = ""
     if say:
         # «а дорадо большая?» — гость спрашивает про размер: вес назвать можно
         q_size = heard + (" вес" if has_word(toks, "больш", "маленьк", "размер", "наем", "наед", "хватит") else "")

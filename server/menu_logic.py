@@ -9,11 +9,16 @@
 """
 
 import re
+import time
 from dataclasses import dataclass, field
 
 import openpyxl
 
 DISCLAIMER = "Это справочная информация: при аллергии, пожалуйста, уточните у официанта."
+# Решение Андрея 12.11.2026: за аллергию Катя не отвечает. Гость заговорил об аллергии — сразу зовём официанта;
+# Катя может только сказать, в каких блюдах аллерген ЕСТЬ по составу, и никогда — что его где-то нет
+# (следы, общая кухня, составы бара не проверены).
+ALLERGY_RECALL_S = 600     # повторный вызов официанта по аллергии — не чаще раза в 10 минут
 
 
 # --------------------------------------------------------------------------
@@ -933,18 +938,19 @@ class Assistant:
         whole = self.best_dishes(toks) if not has_word(toks, "аллерг", "непереносим", "противопоказ") else []
         name_words = set(tokens(whole[0].name)) if len(whole) == 1 else set()
         in_name = lambda t: any(same(t, w) for w in name_words)
+        # «без яиц» — про аллерген, «без гарнира» — нет; «без орехов» — не часть названия «…с ореховым соусом»
+        after_bez = [toks[i + 1] for i, t in enumerate(toks[:-1]) if t == "без"]
         allergens = []
         for t in toks:
             a = self.allergen_in(t)
-            if a and a not in allergens and not in_name(t):
+            if a and a not in allergens and (not in_name(t) or t in after_bez):
                 allergens.append(a)
-        # «без яиц» — про аллерген, «без гарнира» — нет
-        after_bez = [toks[i + 1] for i, t in enumerate(toks[:-1]) if t == "без"]
         allergy_words = has_word(toks, "аллерг", "непереносим", "противопоказ") or \
             (allergens and has_word(toks, "нельзя")) or \
-            any(self.allergen_in(t) and not in_name(t) for t in after_bez)
+            (allergens and "не" in toks and has_word(toks, "ем", "едим", "употребля", "переношу", "переносим")) or \
+            any(self.allergen_in(t) for t in after_bez)
         # слова-аллергены не должны путать поиск блюда («орехи» ~ «орехами» в названии)
-        dtoks = [t for t in toks if not self.allergen_in(t) or in_name(t)]
+        dtoks = [t for t in toks if not self.allergen_in(t) or (in_name(t) and t not in after_bez)]
         if has_word(toks, "что", "нибудь", "чего"):
             # «есть что-то без сыра?» — ищут блюда БЕЗ сыра, а не «Сыр фри»
             dtoks = [t for i, t in enumerate(dtoks) if not (i and dtoks[i - 1] == "без")]
@@ -1050,6 +1056,22 @@ class Assistant:
             dish = self.by_id.get(state["last_dish"])
             pronoun_used = dish is not None
 
+        # «есть ли в пад тае орехи?» — вопрос про аллерген в блюде: Катя говорит только «есть», иначе — официант
+        if dish and not allergy_words and has_word(toks, "есть", "содерж", "добавля", "кладут", "входит"):
+            dname = set(tokens(dish.name))
+            asked_a = [self.allergen_in(t) for t in toks if self.allergen_in(t) and t not in after_bez and
+                       not any(same(t, w) for w in dname)]
+            if asked_a:
+                canon = asked_a[0]
+                has, why = self.contains(dish, canon)
+                if has:
+                    t = (f"Да, в составе блюда «{dish.name}» есть {why}. "
+                         "Если у вас аллергия, лучше спросить официанта. Позвать его?")
+                else:
+                    t = (f"Есть ли «{canon}» в блюде «{dish.name}», точно скажет только официант: "
+                         "он уточнит на кухне. Позвать его?")
+                return self.remember(Reply("contains", t, [action("suggest_waiter", "")]), state, dish)
+
         # «можно Нисуаз без яйца?», «не люблю кинзу, можно без неё?» — просьба убрать ингредиент, а не заказ
         # и не аллергия: это решает кухня
         mod = re.search(r"\bбез (\w+)", joined)
@@ -1064,11 +1086,8 @@ class Assistant:
                                        [action("suggest_waiter", "")], [mod_dish.id]), state, mod_dish)
 
         known_allergens = state.get("allergens", [])
-        if allergy_words and not allergens and known_allergens and \
-                has_word(toks, "посовет", "порекоменд", "предлож", "взять", "выбрат", "можно", "подойд"):
-            # «что посоветуете с учётом аллергии?»: аллергию гость уже назвал, советы её учитывают
-            allergy_words = False
-        elif allergy_words and not allergens and known_allergens:
+        if allergy_words and not allergens and known_allergens:
+            # «что посоветуете с учётом аллергии?»: блюда при аллергии подбирает официант, не Катя
             allergens = list(known_allergens)
         # «можно мне цезарь?» после слов об аллергии — это вопрос, можно ли, а не заказ
         if known_allergens and not allergy_words and (dish or ambiguous) and \
@@ -1076,7 +1095,7 @@ class Assistant:
             if ambiguous and not dish:
                 names = join_names([d.name for d in ambiguous[:3]])
                 return Reply("clarify", f"Уточните, пожалуйста, какое блюдо: {names}?")
-            r = self.allergy_reply(toks, list(known_allergens), dish, [])
+            r = self.allergy_reply(toks, list(known_allergens), dish, [], state)
             return self.remember(r, state, dish)
 
         if allergy_words:
@@ -1085,7 +1104,7 @@ class Assistant:
                 for a in allergens:
                     if a not in known:
                         known.append(a)
-            r = self.allergy_reply(toks, allergens, dish, ambiguous)
+            r = self.allergy_reply(toks, allergens, dish, ambiguous, state)
             if r:
                 return self.remember(r, state, dish)
 
@@ -1323,18 +1342,15 @@ class Assistant:
                         return self.remember(Reply("contains", t), state, dish)
                 has, why = self.contains(dish, term)
                 if self.allergen_in(term):
+                    # аллерген: говорим только «есть», никогда «нет» — это скажет официант
                     canon = self.allergen_in(term)
-                    if has is None:
-                        t = (f"Точного состава блюда «{dish.name}» в моей базе нет, про аллерген «{canon}» "
-                             "лучше спросить официанта. Позвать его?")
-                        return self.remember(Reply("contains", t, [action("suggest_waiter", "")]), state, dish)
                     if has:
-                        t = f"Да, в блюде «{dish.name}» есть {why}. {DISCLAIMER}"
+                        t = (f"Да, в составе блюда «{dish.name}» есть {why}. "
+                             "Если у вас аллергия, лучше спросить официанта. Позвать его?")
                     else:
-                        t = (f"По нашей базе, в блюде «{dish.name}» аллергена «{canon}» нет. "
-                             f"Аллергены блюда: {', '.join(dish.allergens) or 'не указаны'}. {DISCLAIMER}")
-                    return self.remember(Reply("contains", t),
-                                         state, dish)
+                        t = (f"Есть ли «{canon}» в блюде «{dish.name}», точно скажет только официант: "
+                             "он уточнит на кухне. Позвать его?")
+                    return self.remember(Reply("contains", t, [action("suggest_waiter", "")]), state, dish)
                 if has:
                     extra = ""
                     if "алкогол" in term and "алкогол" in dish.features:
@@ -1886,52 +1902,45 @@ class Assistant:
 
     # ---------- аллергия ----------
 
-    def allergy_reply(self, toks, allergens, dish, ambiguous):
+    def allergy_call(self, state, allergens):
+        """Гость говорит об аллергии: Катя не решает, что ему можно, а сразу зовёт официанта
+        (повторно — не чаще раза в ALLERGY_RECALL_S). Возвращает (фраза, заявки)."""
+        now = time.time()
+        if now - float(state.get("allergy_called") or 0) < ALLERGY_RECALL_S:
+            return "Я уже позвала официанта, он подойдёт и всё расскажет.", []
+        state["allergy_called"] = now
+        what = ("у гостя аллергия: " + ", ".join(allergens)) if allergens else "гость спрашивает про аллергию"
+        return ("Я позвала официанта, он скоро подойдёт и всё расскажет.",
+                [action("call_waiter", f"{what}, подойдите и помогите выбрать блюда")])
+
+    def allergy_reply(self, toks, allergens, dish, ambiguous, state=None):
+        """Про аллергию отвечает официант. Катя может лишь сказать, где аллерген ЕСТЬ по составу,
+        и никогда не говорит, что его в блюде нет."""
+        state = state if state is not None else {}
+        call, acts = self.allergy_call(state, allergens)
         if not allergens:
-            return Reply("allergy", "К какому продукту у вас аллергия? Назовите, например, орехи или молоко. "
-                                    "Либо позову официанта.", [action("suggest_waiter", "")])
+            return Reply("allergy", "Про аллергию лучше всего расскажет официант: он знает, что и как готовят "
+                                    "на кухне. " + call, acts)
         names = join_names([f"«{a}»" for a in allergens])
-
-        if dish and not dish.allergens_known:
-            return Reply("allergy", f"Точного состава блюда «{dish.name}» в моей базе нет, при аллергии на {names} "
-                                    "обязательно спросите официанта. Позвать его?", [action("suggest_waiter", "")],
-                         [dish.id])
         if dish:
-            res = []
-            for a in allergens:
-                has, why = self.contains(dish, a)
-                res.append((a, has, why))
-            if any(h for _, h, _ in res):
-                bad = join_names([f"«{a}»" for a, h, _ in res if h])
-                t = f"В блюде «{dish.name}» указан аллерген {bad}. Лучше его не заказывать. {DISCLAIMER}"
+            bad = [a for a in allergens if dish.allergens_known and self.contains(dish, a)[0]]
+            if bad:
+                t = f"В составе блюда «{dish.name}» есть {join_names([f'«{a}»' for a in bad])}. "
             else:
-                t = (f"По нашей базе в блюде «{dish.name}» аллергена {names} нет. "
-                     f"Аллергены блюда: {', '.join(dish.allergens) or 'не указаны'}. {DISCLAIMER}")
-            return Reply("allergy", t, [], [dish.id])
+                t = f"Подойдёт ли блюдо «{dish.name}» при аллергии, скажет только официант. "
+            return Reply("allergy", t + call, acts, [dish.id])
 
-        marks = [t for t in toks if t in ("можно", "нельзя")]
-        safe_q = has_word(toks, "подойд", "безопасн", "без") or (bool(marks) and marks[-1] == "можно")
+        if has_word(toks, "посовет", "порекоменд", "предлож", "подобр", "выбрат"):
+            # «что посоветуете с учётом аллергии?» — блюда при аллергии подбирает официант
+            return Reply("allergy", "С учётом аллергии блюда лучше подберёт официант. " + call, acts)
         avail = [d for d in self.dishes if d.available]
-        with_a = [d for d in avail if any(a in d.allergens for a in allergens)]
-        without = [d for d in avail if d.allergens_known and not any(a in d.allergens for a in allergens)]
-        if safe_q:
-            if without:
-                t = (f"Без аллергена {names} в нашей базе указаны: {few_names([d.name for d in without])}. "
-                     "Но на кухне возможны следы, поэтому при аллергии обязательно уточните у официанта. "
-                     "Позвать его?")
-            else:
-                t = f"Блюд без аллергена {names} в базе не нашлось. Позвать официанта?"
-            ids = [d.id for d in without]
+        with_a = [d for d in avail if d.allergens_known and any(a in d.allergens for a in allergens)]
+        if with_a:
+            t = (f"По составу {names} есть в блюдах: {few_names([d.name for d in with_a])}. "
+                 "Про остальные блюда и про аллергию точно скажет официант. ")
         else:
-            if with_a:
-                t = (f"{'Аллерген' if len(allergens) == 1 else 'Аллергены'} {names} указан в блюдах: {few_names([d.name for d in with_a], 10)}. "
-                     "Это справочная информация, остальные блюда я безопасными не называю: "
-                     "обязательно уточните у официанта. Позвать его?")
-            else:
-                t = (f"В нашей базе аллерген {names} не указан ни в одном блюде, но я не могу ручаться "
-                     "за безопасность. Обязательно уточните у официанта. Позвать его?")
-            ids = [d.id for d in with_a]
-        return Reply("allergy", t, [action("suggest_waiter", "")], ids)
+            t = "Про аллергию точно скажет официант. "
+        return Reply("allergy", t + call, acts, [d.id for d in with_a])
 
     # ---------- заказ и просьбы ----------
 
@@ -2323,8 +2332,8 @@ class Assistant:
         if r and len(r.dish_ids) == 1:
             state["last_dish"] = r.dish_ids[0]   # «а сколько он стоит?» после совета одного блюда
         if r and state.get("allergens") and r.intent == "recommend" and getattr(self, "_last_filtered", False):
-            r.text += (f" Блюда, где есть {join_names([f'«{a}»' for a in state['allergens']])}, я не предлагаю: "
-                       "вы говорили об аллергии.")
+            r.text += (f" Блюда, где в составе есть {join_names([f'«{a}»' for a in state['allergens']])}, я не "
+                       "предлагаю, но подойдёт ли блюдо при аллергии, скажет только официант.")
         return r
 
     def _recommend(self, toks, dtoks, dish_toks, cats, found, anchor, dish, state):
