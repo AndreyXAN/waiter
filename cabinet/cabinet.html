@@ -271,7 +271,7 @@ function showHome() {
 }
 
 // ---------------------------------------------------------------- финансы (только владелец; цифры нигде не сохраняем)
-let finData = null, finPeriod = null, finSeq = 0;
+let finData = null, finPeriod = null, finSeq = 0, finMode = null;
 const rub = n => Math.round(n || 0).toLocaleString("ru-RU") + " ₽";
 const isoDay = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 const dmy = s => s ? new Date(s + "T12:00").toLocaleDateString("ru-RU", { day: "numeric", month: "numeric", year: "2-digit" }) : "—";
@@ -292,12 +292,14 @@ function finRange(kind) {
 }
 async function showFinance(refresh) {
   if (!finPeriod) finPeriod = finRange(localGet("finp") || "prevmonth");
+  if (!finMode) finMode = localGet("finm") === "kitchen" ? "kitchen" : "money";
   const seq = ++finSeq;
   cur = null;
   app.classList.add("wide");
   const pick = FIN_PERIODS.find(([k]) => finRange(k).join() === finPeriod.join());
   app.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h1>Финансы</h1>
       <button class="small" id="back">К ресторанам</button></div>
+    <div class="chips">${[["money", "Деньги и итоги"], ["kitchen", "Кухня по цехам"]].map(([k, n]) => `<span class="chip ${finMode === k ? "on" : ""}" data-m="${k}">${n}</span>`).join("")}</div>
     <div class="card"><div class="chips">${FIN_PERIODS.map(([k, n]) => `<span class="chip ${pick && pick[0] === k ? "on" : ""}" data-p="${k}">${n}</span>`).join("")}</div>
       <form id="fp" class="row"><label>С<input type="date" name="from" value="${finPeriod[0]}" required></label>
         <label>По<input type="date" name="to" value="${finPeriod[1]}" required></label><button>Показать</button></form>
@@ -306,17 +308,44 @@ async function showFinance(refresh) {
     <div id="pane" class="fin"><p class="muted">${refresh ? "Забираю свежие данные из iiko…" : "Читаю данные iiko…"}</p></div>`;
   document.getElementById("back").onclick = showHome;
   document.getElementById("frefresh").onclick = () => showFinance(true);
+  app.querySelectorAll("[data-m]").forEach(c => c.onclick = () => { finMode = c.dataset.m; localSet("finm", finMode); showFinance(); });
   app.querySelectorAll("[data-p]").forEach(c => c.onclick = () => { localSet("finp", c.dataset.p); finPeriod = finRange(c.dataset.p); showFinance(); });
   document.getElementById("fp").onsubmit = ev => { ev.preventDefault(); const f = fdata(ev.target); localSet("finp", ""); finPeriod = [f.from, f.to]; showFinance(); };
   let r;
-  try { r = await api("GET", `finance?from=${finPeriod[0]}&to=${finPeriod[1]}${refresh ? "&refresh=1" : ""}`); }
+  try { r = await api("GET", `finance${finMode === "kitchen" ? "/kitchen" : ""}?from=${finPeriod[0]}&to=${finPeriod[1]}${refresh ? "&refresh=1" : ""}`); }
   catch (e) { if (seq === finSeq) document.getElementById("pane").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; return; }
   if (seq !== finSeq || !document.getElementById("fupd")) return;      // пока читали, выбрали другой период или ушли со страницы
   finData = r;
   if (refresh) toast("Данные обновлены из iiko");
   const upd = new Date(r.updated * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   document.getElementById("fupd").textContent = `Данные iiko на ${upd}. Обновляются раз в 10 минут.`;
-  document.getElementById("pane").innerHTML = financeView(r);
+  document.getElementById("pane").innerHTML = finMode === "kitchen" ? kitchenView(r) : financeView(r);
+}
+function kitchenView(r) {
+  if (!r.places.length) return `<div class="card"><p class="muted">За этот период продаж нет.</p></div>`;
+  const pc = v => v === null || v === undefined ? "—" : String(v).replace(".", ",") + "%";
+  const n1 = v => String(v).replace(".", ",");
+  const bars = x => { const max = Math.max(...x.hours.map(h => h.avg), 1);
+    return `<div class="scroll"><table class="rep"><tr><th class="l">Час</th><th class="l">Блюд в час, в среднем за рабочий день</th></tr>
+      ${x.hours.map(h => `<tr><td class="l">${h.hour}:00</td><td class="l"><span style="display:inline-block;height:10px;border-radius:3px;background:var(--accent);width:${Math.max(2, Math.round(h.avg / max * 160))}px;vertical-align:middle"></span> ${n1(h.avg)}</td></tr>`).join("")}</table></div>`; };
+  const place = x => `<details class="art"><summary><span><b>${esc(x.name)}</b> <span class="muted">${pc(x.share)} выручки</span></span><span class="sum">${rub(x.revenue)}</span></summary>
+      <div class="inner">
+        <p class="muted" style="margin:0">Блюд: ${x.qty} (${x.per_day} в рабочий день, ${n1(x.per_hour)} в рабочий час). Рабочих дней: ${x.work_days}.${x.peak ? ` Пик — к ${x.peak.hour}:00, ${n1(x.peak.avg)} блюд в час.` : ""}${x.time !== null ? ` Среднее время (${esc(r.timing)}): ${n1(x.time)} мин.` : ""}</p>
+        ${bars(x)}
+        <h3 style="margin:8px 0 0">Что продаёт больше всего</h3>
+        ${finTable([["Блюдо", "text"], ["Порций", "text"], ["Выручка", "rub"], ...(r.has_cost ? [["Себестоимость", "text"]] : [])],
+          x.top.map(d => [d.name, n1(d.qty), d.revenue, ...(r.has_cost ? [pc(d.food)] : [])]))}
+        ${x.costly.length ? `<h3 style="margin:8px 0 0">Самые дорогие по себестоимости</h3>
+          ${finTable([["Блюдо", "text"], ["Порций", "text"], ["Выручка", "rub"], ["Себестоимость", "text"]], x.costly.map(d => [d.name, n1(d.qty), d.revenue, pc(d.food)]))}` : ""}
+      </div></details>`;
+  return `<div class="card"><h2>Цеха коротко</h2>
+      ${finTable([["Цех", "text"], ["Выручка", "rub"], ["Доля", "text"], ["Блюд", "text"], ["В рабочий час", "text"], ...(r.has_cost ? [["Себестоимость", "text"], ["Наценка, ₽", "rub"]] : [])],
+        r.places.map(x => [x.name, x.revenue, pc(x.share), x.qty, n1(x.per_hour), ...(r.has_cost ? [pc(x.food), x.margin] : [])]))}
+      <h3 style="margin:8px 0 0">Что можно сделать</h3>
+      ${r.advice.length ? `<ol style="margin:0;padding-left:20px">${r.advice.map(a => `<li>${esc(a)}</li>`).join("")}</ol>`
+        : `<p class="muted" style="margin:0">Явно лишних или перегруженных цехов по продажам не видно.</p>`}
+      <p class="muted" style="margin:0">Это по продажам iiko: блюдо считается за цехом, где его готовят (место приготовления). Часы — по времени открытия заказа. Сколько стоит смена каждого цеха, iiko по цехам не делит: решение закрыть или объединить цех сверяйте с зарплатой его поваров.</p></div>
+    <div class="card"><h2>По цехам подробно</h2>${r.places.map(place).join("")}</div>`;
 }
 function finTable(cols, rows, empty) {
   if (!rows.length) return `<p class="muted">${empty || "Нет."}</p>`;
