@@ -397,6 +397,39 @@ class FakeFinanceIiko:
                 row("Супы", "Тестовый крем-суп", 20, 600, 150), row("Супы", "Тестовая уха", 6, 350, 200),
                 row("Супы", "Сметана", 40, 0, 10)]
 
+    @staticmethod
+    def analysis(fields, body):
+        """Продажи для «Анализа» (зал, официанты, удаления, блюда, закупка). Всё выдуманное."""
+        first = body["filters"].get("OpenDate.Typed", body["filters"].get("DateTime.DateTyped"))["from"] >= "2026-10-01"
+        if fields == ["OpenDate.Typed", "HourOpen"]:
+            return [{"OpenDate.Typed": d, "HourOpen": h, "DishDiscountSumInt": v, "UniqOrderId.OrdersCount": o, "GuestNum": g}
+                    for d in ("2026-10-05", "2026-10-06") for h, v, o, g in ((12, 20000, 10, 20), (15, 2000, 1, 2), (19, 60000, 20, 60))]
+        if fields == ["TableNum"]:
+            return [{"TableNum": 1, "DishDiscountSumInt": 100000, "UniqOrderId.OrdersCount": 40, "GuestNum": 100},
+                    {"TableNum": 2, "DishDiscountSumInt": 64000, "UniqOrderId.OrdersCount": 22, "GuestNum": 64}]
+        if fields == ["OrderWaiter.Name"]:
+            return [{"OrderWaiter.Name": "Сильный Официант_1000051", "DishDiscountSumInt": 100000, "UniqOrderId.OrdersCount": 30, "GuestNum": 80,
+                     "DiscountSum": 5000, "DishAmountInt": 200},
+                    {"OrderWaiter.Name": "Слабый Официант", "DishDiscountSumInt": 64000, "UniqOrderId.OrdersCount": 32, "GuestNum": 84,
+                     "DiscountSum": 0, "DishAmountInt": 150}]
+        if fields == ["OrderWaiter.Name", "DishGroup"]:
+            return [{"OrderWaiter.Name": "Сильный Официант_1000051", "DishGroup": "Бар", "DishDiscountSumInt": 30000},
+                    {"OrderWaiter.Name": "Сильный Официант_1000051", "DishGroup": "Супы", "DishDiscountSumInt": 70000},
+                    {"OrderWaiter.Name": "Слабый Официант", "DishGroup": "Бар", "DishDiscountSumInt": 6400}]
+        if fields == ["OrderWaiter.Name", "DeletedWithWriteoff"]:
+            assert body["filters"]["DeletedWithWriteoff"]["filterType"] == "ExcludeValues", "удаления без фильтра удалённых"
+            return [{"OrderWaiter.Name": "Сильный Официант_1000051", "DeletedWithWriteoff": "DELETED_WITH_WRITEOFF", "DishSumInt": 3000},
+                    {"OrderWaiter.Name": "Слабый Официант", "DeletedWithWriteoff": "DELETED_WITHOUT_WRITEOFF", "DishSumInt": 1000}]
+        if fields == ["DishName"]:
+            return [{"DishName": "Тестовый борщ", "DishAmountInt": 100 if first else 90, "DishDiscountSumInt": 40000 if first else 36000,
+                     "ProductCostBase.ProductCost": 16000 if first else 10800},
+                    {"DishName": "Тестовая солянка", "DishAmountInt": 50, "DishDiscountSumInt": 22500, "ProductCostBase.ProductCost": 9000}]
+        if fields == finance.BUY_FIELDS:
+            return [{"Product.Name": "Тестовая свёкла", "Amount.In": 100, "Sum.Incoming": 6000 if first else 5000},
+                    {"Product.Name": "Тестовая мука", "Amount.In": 50, "Sum.Incoming": 2000},
+                    {"Product.Name": "Тестовая свёкла", "Amount.In": 0, "Sum.Incoming": 0}]
+        return None
+
     @classmethod
     def staff(cls):
         """Явки за 01.10–07.10. Люди и суммы выдуманные: повар с ровными явками, явка задним числом, «мёртвая душа»."""
@@ -569,6 +602,9 @@ class FakeFinanceIiko:
         if path.startswith("/employees"):
             return ok(self.staff()[path])
         body = json.loads(req.data)
+        special = self.analysis(body["groupByRowFields"], body)
+        if special is not None:
+            return ok({"data": special})
         if body["groupByRowFields"] == finance.PAY_FIELDS:
             return ok({"data": self.staff()["pay"]})
         if body["reportType"] == "SALES" and body["groupByRowFields"][0] in finance.MENU_GROUP_FIELDS:
@@ -885,6 +921,39 @@ def check_finance(port, andrey, owner, admin, stranger):
                                 dt.date(2026, 10, 1), dt.date(2026, 10, 28))
         check(plain["never"] is None and plain["rows"][0]["food"] is None and any("не отдала себестоимость" in a for a in plain["advice"]),
               "нет себестоимости и номенклатуры — разбор по выручке, и об этом сказано")
+
+        print("  Анализ: безубыточность, зал, потери, официанты, цены, прогноз")
+        n = len(fake.calls)
+        st, ar = andrey.call("GET", "finance/analysis?from=2026-10-01&to=2026-10-30")
+        check(st == 200 and len(ar.get("main", [])) == 6, "владелец открыл анализ: шесть выводов в «Главном»")
+        if st == 200:
+            be = ar["breakeven"]
+            check(be["variable"] == 100000 and abs(be["fixed"] - 462157.89) < 0.01 and abs(be["point"] - 621522.68) < 0.01 and be["day"] is None
+                  and be["safety"] == -59.4 and "не дошёл до безубыточности" in ar["main"][0],
+                  "безубыточность: постоянные расходы / доля, остающаяся после продуктов; не дошли — так и сказано")
+            hl = ar["hall"]
+            check(hl["turnover"] == 15.5 and hl["per_guest"] == 1000 and hl["quiet"] == [15] and hl["peak"]["hour"] == 19 and hl["guests_per_order"] == 2.6,
+                  "зал: оборот стола, с гостя, пик и тихие часы")
+            ls = ar["losses"]
+            check(ls["total"] == 15040 and ls["no_discounts"] == 10040 and ls["before_kitchen"] == 1000
+                  and [i["name"] for i in ls["items"]][:3] == ["Отмены чеков без новой оплаты", "Скидки гостям", "Блюда удалены после кухни (со списанием)"],
+                  "потери одной суммой; удалённое до кухни отдельно")
+            ws = {x["name"]: x for x in ar["waiters"]["rows"]}
+            check(ws["Слабый Официант"]["gain"] == 20000.4 and ws["Сильный Официант"]["gain"] == 0 and ws["Сильный Официант"]["bar"] == 30
+                  and ws["Сильный Официант"]["discount"] == 4.8 and ws["Сильный Официант"]["deleted"] == 3000,
+                  "официанты: с гостя, доля бара, скидки, удаления и сколько мог бы добавить")
+            pr = ar["prices"]
+            check(pr["dishes"] == [{"name": "Тестовый борщ", "qty": 100, "price": 400, "cost_was": 120, "cost": 160, "food_was": 30, "food": 40, "lost": 4000}]
+                  and pr["goods"][0]["name"] == "Тестовая свёкла" and pr["goods"][0]["delta"] == 20 and pr["goods"][0]["over"] == 1000 and pr["goods_total"] == 1,
+                  "цены: блюдо подорожало в себестоимости при прежней цене; товар подорожал в закупке")
+            fc = ar["forecast"]
+            check(fc["money"] == 314500 and fc["out_total"] == 210000 and fc["owners"] == 50000 and fc["end"] == fc["money"] + fc["income"] - 210000
+                  and abs(fc["after_debts"] - (fc["end"] - 424257.89)) < 0.01, "прогноз: деньги + выручка − обычные платежи; собственники отдельно")
+            check(all(finance.ALLOWED.get(p) == m for m, p in fake.calls[n:]) and fake.calls[n:].count(("GET", "/auth")) == 1, "анализ: один вход и только чтение")
+        st, _ = owner.call("GET", "finance/analysis?from=2026-10-01&to=2026-10-30")
+        check(st == 404, "анализ закрыт для всех, кроме владельца финансов")
+        st, short = andrey.call("GET", "finance/analysis?from=2026-10-01&to=2026-10-10")
+        check(st == 200 and short["breakeven"]["point"] is None and short["forecast"]["short_period"], "короткий период: безубыточность не считаем, прогноз помечен грубым")
 
         def deny(req, timeout=None):
             if "/employees" in req.full_url:

@@ -1052,10 +1052,10 @@ KITCHEN_DISHES = 8           # блюд в списках цеха
 NO_PLACE = "Без цеха"
 
 
-def sales_olap(server, key, d_from, d_to, fields, aggs):
+def sales_olap(server, key, d_from, d_to, fields, aggs, flt=None):
     filters = {"OpenDate.Typed": {"filterType": "DateRange", "periodType": "CUSTOM", "from": d_from.isoformat(),
                                   "to": d_to.isoformat(), "includeLow": True, "includeHigh": True}}
-    filters.update(SOLD)
+    filters.update(flt or SOLD)
     res = server.call("POST", "/v2/reports/olap", {"key": key},
                       {"reportType": "SALES", "buildSummary": "false", "groupByRowFields": fields,
                        "groupByColFields": [], "aggregateFields": aggs, "filters": filters})
@@ -1591,6 +1591,261 @@ def menu_of(raw, d_from, d_to):
             "revenue": money(total_rev), "margin": money(total_margin), "rare_week": MENU_RARE_WEEK}
 
 
+# ---------------------------------------------------------------- анализ: работает ли модель ресторана (только чтение)
+REV, ORD, GUESTS = "DishDiscountSumInt", "UniqOrderId.OrdersCount", "GuestNum"
+DELETED_ITEMS = {"DeletedWithWriteoff": {"filterType": "ExcludeValues", "values": ["NOT_DELETED"]},
+                 "OrderDeleted": inc("NOT_DELETED"), "Storned": inc("FALSE")}
+BUY_FIELDS = ["Product.Name"]
+BAR_WORDS = ("напит", "бар", "вин", "пив", "коктейл", "чай", "кофе", "алкогол", "десерт", "лимонад", "сок")
+LOSS_WORDS = ("недостач", "списан", "порч", "бой ", "потер")       # статьи расходов, которые считаем потерями
+QUIET_HOUR = 0.25            # тихий час: гостей меньше четверти от пикового часа
+PRICE_UP = 10                # закупочная цена выросла на столько процентов
+FOOD_UP = 3                  # себестоимость блюда выросла на столько пунктов, а цена в меню прежняя
+PRICE_SAME = 2               # цена в меню изменилась меньше чем на столько процентов
+FORECAST_DAYS = 30
+WAITER_MIN_SHARE = 5         # официантов с долей выручки меньше стольких процентов в советы не берём
+AN_ROWS = 15
+
+
+def fetch_analysis(server, key, d_from, d_to):
+    """Всё для «Анализа» одним входом: финансовый отчёт плюс продажи по залу, официантам, блюдам и закупочные цены."""
+    raw = fetch_raw(server, key, d_from, d_to)
+    try:
+        cols = server.json("/v2/reports/olap/columns", {"key": key, "reportType": "SALES"})
+    except FinanceError:
+        cols = {}
+    have = set(cols) if isinstance(cols, dict) else set()
+    group = next((f for f in MENU_GROUP_FIELDS if f in have), MENU_GROUP_FIELDS[0])
+    cost = COST_FIELD if not have or COST_FIELD in have else None
+    length = (d_to - d_from).days + 1
+    p_to = d_from - datetime.timedelta(days=1)
+    p_from = p_to - datetime.timedelta(days=length - 1)
+    dish = ["DishAmountInt", REV] + ([cost] if cost else [])
+
+    def sales(*a, **k):
+        return sales_olap(server, key, d_from, d_to, *a, **k)
+
+    def bought(lo, hi):
+        filters = {"DateTime.DateTyped": {"filterType": "DateRange", "periodType": "CUSTOM", "from": lo.isoformat(),
+                                          "to": (hi + datetime.timedelta(days=1)).isoformat(), "includeLow": True, "includeHigh": False},
+                   "TransactionType": inc("INVOICE")}
+        try:
+            res = server.call("POST", "/v2/reports/olap", {"key": key},
+                              {"reportType": "TRANSACTIONS", "buildSummary": "false", "groupByRowFields": BUY_FIELDS,
+                               "groupByColFields": [], "aggregateFields": ["Amount.In", "Sum.Incoming"], "filters": filters})
+            return json.loads(res)["data"]
+        except (FinanceError, ValueError, KeyError, TypeError):
+            return []         # закупочные цены не обязательны
+    x = {"group_field": group, "has_cost": bool(cost),
+         "hall": sales(["OpenDate.Typed", "HourOpen"], [REV, ORD, GUESTS]),
+         "tables": sales(["TableNum"], [REV, ORD, GUESTS]),
+         "waiters": sales(["OrderWaiter.Name"], [REV, ORD, GUESTS, "DiscountSum", "DishAmountInt"]),
+         "waiter_groups": sales(["OrderWaiter.Name", group], [REV]),
+         "deleted": sales(["OrderWaiter.Name", "DeletedWithWriteoff"], ["DishSumInt"], flt=DELETED_ITEMS),
+         "dish_now": sales(["DishName"], dish),
+         "dish_before": sales_olap(server, key, p_from, p_to, ["DishName"], dish) if cost else [],
+         "buy_now": bought(d_from, d_to), "buy_before": bought(p_from, p_to)}
+    return raw, x
+
+
+def analysis_of(rep, raw, x, d_from, d_to, today):
+    """Шесть разборов одним экраном: безубыточность, зал, потери, официанты, цены закупки, прогноз денег."""
+    length = rep["period"]["days"]
+    rev = rep["revenue"]
+    t = lambda v: str(v).replace(".", ",").removesuffix(",0")      # noqa: E731
+    main = []
+    by_day, _ = daily_revenue(raw)
+    period_days = [(d_from + datetime.timedelta(days=i)).isoformat() for i in range(length)]
+
+    # 1. точка безубыточности: переменные расходы — продукты, остальное считаем постоянным
+    blocks = {b["name"]: b for b in rep["blocks"]}
+    variable = blocks.get(BLOCK_GOODS, {}).get("sum", 0.0)
+    fixed = rep["expenses"] - variable + rep["earned"]["salary"]
+    be = {"full": rep["compare"], "revenue": rev, "variable": money(variable), "fixed": money(fixed), "point": None, "per_day": None,
+          "day": None, "safety": None, "left": pct(rev - variable, rev), "revenue_per_day": money(rev / length)}
+    if rep["compare"] and rev > 0 and rev > variable:
+        point = fixed / (1 - variable / rev)
+        be.update(point=money(point), per_day=money(point / length), safety=pct(rev - point, rev))
+        total = 0.0
+        for d in period_days:
+            total += by_day.get(d, 0.0)
+            if total >= point:
+                be["day"] = d
+                break
+        if point > rev:
+            main.append("Ресторан не дошёл до безубыточности: нужно %s выручки за период, а было %s. Не хватает %s в день."
+                        % (rub(point), rub(rev), rub((point - rev) / length)))
+        else:
+            main.append("Безубыточность — %s в день, выручка — %s в день. Запас прочности %s%%: на столько может упасть выручка, "
+                        "прежде чем ресторан уйдёт в минус." % (rub(point / length), rub(rev / length), t(be["safety"])))
+
+    # 2. загрузка зала
+    hours, wdays, open_days, guests_all, orders_all = {}, [[0.0, 0.0, set()] for _ in range(7)], set(), 0.0, 0.0
+    sold = sum(num(r.get(REV)) for r in x["hall"])          # выручка по продажам: с ней сходятся гости, столы и официанты
+    for r in x["hall"]:
+        d, h = day(r.get("OpenDate.Typed")), int(num(r.get("HourOpen")))
+        v, o, g = num(r.get(REV)), num(r.get(ORD)), num(r.get(GUESTS))
+        if not (v or o):
+            continue
+        open_days.add(d)
+        guests_all += g
+        orders_all += o
+        hh = hours.setdefault(h, [0.0, 0.0, 0.0])
+        hh[0] += v
+        hh[1] += o
+        hh[2] += g
+        w = wdays[datetime.date.fromisoformat(d).weekday()]
+        w[0] += v
+        w[1] += g
+        w[2].add(d)
+    n_days = len(open_days) or 1
+    hour_rows = [{"hour": h, "revenue": money(v[0] / n_days), "orders": round(v[1] / n_days, 1), "guests": round(v[2] / n_days, 1)}
+                 for h, v in sorted(hours.items())]
+    peak = max(hour_rows, key=lambda r: r["guests"]) if hour_rows else None
+    quiet = [r["hour"] for r in hour_rows if peak and peak["guests"] > 0 and r["guests"] < peak["guests"] * QUIET_HOUR]
+    week_rows = [{"weekday": WEEKDAYS[i], "revenue": money(w[0] / len(w[2])), "guests": round(w[1] / len(w[2]))}
+                 for i, w in enumerate(wdays) if w[2]]
+    tables = sorted(({"table": str(r.get("TableNum") or "—"), "revenue": money(num(r.get(REV))), "orders": round(num(r.get(ORD))),
+                      "guests": round(num(r.get(GUESTS)))} for r in x["tables"] if num(r.get(ORD)) > 0), key=lambda r: -r["revenue"])
+    hall = {"days": len(open_days), "guests": round(guests_all), "orders": round(orders_all),
+            "per_guest": money(sold / guests_all) if guests_all else None, "per_order": money(sold / orders_all) if orders_all else None,
+            "guests_per_order": round(guests_all / orders_all, 1) if orders_all else None,
+            "tables": len(tables), "turnover": round(orders_all / len(tables) / n_days, 1) if tables else None,
+            "per_table_day": money(sold / len(tables) / n_days) if tables else None,
+            "hours": hour_rows, "peak": peak, "quiet": quiet, "weekdays": week_rows,
+            "top": tables[:5], "bottom": tables[-5:] if len(tables) > 10 else []}
+    if hall["turnover"] is not None:
+        main.append("Зал: стол в среднем занимают %s раза в день, с гостя %s.%s" % (
+            t(hall["turnover"]), rub(hall["per_guest"] or 0),
+            " Почти пусто в %s: сюда нужен повод прийти (завтрак, ланч, акция) или короче смены." % hours_text(quiet) if quiet else ""))
+
+    # 3. сколько теряем
+    discounts = sum(num(r.get("DiscountSum")) for r in x["waiters"])
+    after = sum(num(r.get("DishSumInt")) for r in x["deleted"] if "WITHOUT" not in str(r.get("DeletedWithWriteoff")))
+    before_kitchen = sum(num(r.get("DishSumInt")) for r in x["deleted"] if "WITHOUT" in str(r.get("DeletedWithWriteoff")))
+    arts = [a for b in rep["blocks"] for a in b["articles"] if any(w in a["name"].lower() + " " for w in LOSS_WORDS)]
+    shift_minus = -sum(d["sum"] for d in rep["shifts"]["diffs"] if d["sum"] < 0)
+    items = [["Скидки гостям", discounts, "Не всё здесь потеря, но это деньги, которые не получили."],
+             ["Блюда удалены после кухни (со списанием)", after, "Продукты потрачены, денег нет."],
+             ["Отмены чеков без новой оплаты", rep["cancels"]["unpaid_sum"], "Чек отменён, похожей оплаты после него нет."],
+             ["Заказы закрыты без оплаты", rep["shifts"]["writeoff"], "Списаны за счёт заведения."],
+             ["Недостача по кассовым сменам", shift_minus, "Сдано меньше, чем рассчитала касса."]]
+    items += [[a["name"], a["sum"], "Статья расходов iiko."] for a in arts if a["sum"] >= 1]
+    items = [{"name": n, "sum": money(v), "share": pct(v, rev), "note": note} for n, v, note in items if v >= 1]
+    items.sort(key=lambda i: -i["sum"])
+    loss_total = sum(i["sum"] for i in items)
+    losses = {"items": items, "total": money(loss_total), "share": pct(loss_total, rev), "before_kitchen": money(before_kitchen),
+              "no_discounts": money(loss_total - discounts), "no_discounts_share": pct(loss_total - discounts, rev)}
+    if items:
+        main.append("Потери и скидки за период: %s, это %s%% выручки. Без скидок: %s. Самое крупное: %s."
+                    % (rub(loss_total), t(losses["share"]), rub(loss_total - discounts), items[0]["name"].lower()))
+
+    # 4. официанты
+    bar, removed = {}, {}
+    for r in x["waiter_groups"]:
+        if any(w in label(r.get(x["group_field"])).lower() for w in BAR_WORDS):
+            n = person(r.get("OrderWaiter.Name"))
+            bar[n] = bar.get(n, 0.0) + num(r.get(REV))
+    for r in x["deleted"]:
+        n = person(r.get("OrderWaiter.Name"))
+        removed[n] = removed.get(n, 0.0) + num(r.get("DishSumInt"))
+    waiters = []
+    for r in x["waiters"]:
+        n, v, o, g = person(r.get("OrderWaiter.Name")), num(r.get(REV)), num(r.get(ORD)), num(r.get(GUESTS))
+        if v < 1:
+            continue
+        disc = num(r.get("DiscountSum"))
+        waiters.append({"name": n, "revenue": money(v), "share": pct(v, sold), "orders": round(o), "guests": round(g),
+                        "per_guest": money(v / g) if g else None, "per_order": money(v / o) if o else None,
+                        "dishes_per_guest": round(num(r.get("DishAmountInt")) / g, 1) if g else None,
+                        "bar": pct(bar.get(n, 0.0), v), "discount": pct(disc, v + disc), "deleted": money(removed.get(n, 0.0))})
+    waiters.sort(key=lambda w: -w["revenue"])
+    w_rev, w_guests = sum(w["revenue"] for w in waiters), sum(w["guests"] for w in waiters)
+    avg_guest = w_rev / w_guests if w_guests else 0
+    gain = 0.0
+    for w in waiters:
+        w["gain"] = money((avg_guest - w["per_guest"]) * w["guests"]) if w["per_guest"] and w["per_guest"] < avg_guest and w["share"] >= WAITER_MIN_SHARE else 0
+        gain += w["gain"]
+    staff = {"rows": waiters[:AN_ROWS * 2], "avg_guest": money(avg_guest), "gain": money(gain)}
+    weak = sorted((w for w in waiters if w["gain"]), key=lambda w: -w["gain"])
+    if weak:
+        main.append("Официанты: в среднем с гостя %s. Ниже среднего: %s. Дотянуть их до среднего — это плюс %s за такой же период."
+                    % (rub(avg_guest), ", ".join(w["name"] for w in weak[:3]), rub(gain)))
+
+    # 5. цены закупки против цен меню
+    def dish_map(rows):
+        out = {}
+        for r in rows:
+            q, v, c = num(r.get("DishAmountInt")), num(r.get(REV)), num(r.get(COST_FIELD))
+            if q >= KITCHEN_DISH_MIN and v >= 1:
+                out[label(r.get("DishName"))] = (q, v / q, c / q)
+        return out
+    now_d, was_d = dish_map(x["dish_now"]), dish_map(x["dish_before"])
+    dishes = []
+    for n, (q, price, cost_one) in now_d.items():
+        if n in was_d and x["has_cost"]:
+            _, price0, cost0 = was_d[n]
+            food, food0 = pct(cost_one, price), pct(cost0, price0)
+            if food - food0 >= FOOD_UP and abs(price - price0) <= price0 * PRICE_SAME / 100:
+                dishes.append({"name": n, "qty": round(q), "price": money(price), "cost_was": money(cost0), "cost": money(cost_one),
+                               "food_was": food0, "food": food, "lost": money((cost_one - cost0) * q)})
+    dishes.sort(key=lambda r: -r["lost"])
+
+    def buy_map(rows):
+        out = {}
+        for r in rows:
+            a, v = num(r.get("Amount.In")), num(r.get("Sum.Incoming"))
+            if a > 0 and v > 0:
+                n = label(r.get("Product.Name"))
+                o = out.setdefault(n, [0.0, 0.0])
+                o[0] += a
+                o[1] += v
+        return out
+    now_b, was_b = buy_map(x["buy_now"]), buy_map(x["buy_before"])
+    goods = []
+    for n, (a, v) in now_b.items():
+        if n in was_b:
+            p1, p0 = v / a, was_b[n][1] / was_b[n][0]
+            if p0 > 0 and (p1 - p0) / p0 * 100 >= PRICE_UP:
+                goods.append({"name": n, "was": money(p0), "now": money(p1), "delta": round((p1 - p0) / p0 * 100),
+                              "spent": money(v), "over": money((p1 - p0) * a)})
+    goods.sort(key=lambda r: -r["over"])
+    prices = {"dishes": dishes[:AN_ROWS], "dishes_total": len(dishes), "dishes_lost": money(sum(r["lost"] for r in dishes)),
+              "goods": goods[:AN_ROWS], "goods_total": len(goods), "goods_over": money(sum(r["over"] for r in goods)),
+              "has_cost": x["has_cost"], "has_buy": bool(now_b)}
+    if dishes:
+        main.append("Себестоимость выросла, а цена в меню прежняя — блюд: %d. На них за период недозаработали %s. Первые: %s."
+                    % (len(dishes), rub(prices["dishes_lost"]), ", ".join("«%s»" % r["name"] for r in dishes[:3])))
+    elif goods:
+        main.append("Закупочные цены выросли от %d%% — товаров: %d, переплата к прошлому периоду %s. Первые: %s."
+                    % (PRICE_UP, len(goods), rub(prices["goods_over"]), ", ".join(r["name"] for r in goods[:3])))
+
+    # 6. прогноз денег на FORECAST_DAYS дней после конца периода
+    last = min(d_to, today - datetime.timedelta(days=1))
+    profile = weekday_profile(by_day, last)
+    income = sum(profile[(d_to + datetime.timedelta(days=i)).weekday()] for i in range(1, FORECAST_DAYS + 1))
+    scale = FORECAST_DAYS / length
+    outs = [{"name": f["name"], "sum": money(-f["net"] * scale)} for f in rep["flows"]
+            if f["net"] < 0 and f["name"] != FLOW_NAMES["EQUITY"]]
+    out_total = sum(o["sum"] for o in outs)
+    owners = -sum(f["net"] for f in rep["flows"] if f["name"] == FLOW_NAMES["EQUITY"]) * scale
+    p = rep["position"]
+    end = p["money"] + income - out_total
+    forecast = {"days": FORECAST_DAYS, "from": d_to.isoformat(), "money": p["money"], "income": money(income), "outs": outs,
+                "out_total": money(out_total), "end": money(end), "owners": money(max(owners, 0.0)),
+                "owe": p["we_owe_total"], "after_debts": money(end - p["we_owe_total"]), "short_period": length < COMPARE_MIN_DAYS}
+    if end < 0:
+        main.append("Прогноз денег: через %d дней при обычных платежах не хватит %s. Ищите, что отложить, заранее."
+                    % (FORECAST_DAYS, rub(-end)))
+    elif end < p["we_owe_total"]:
+        main.append("Прогноз денег: через %d дней останется %s, а долгов сейчас %s. На всё сразу не хватит: расставьте очередь платежей."
+                    % (FORECAST_DAYS, rub(end), rub(p["we_owe_total"])))
+    else:
+        main.append("Прогноз денег: через %d дней при обычных платежах останется около %s." % (FORECAST_DAYS, rub(end)))
+    return {"main": main, "breakeven": be, "hall": hall, "losses": losses, "waiters": staff, "prices": prices, "forecast": forecast,
+            "period": rep["period"], "reconciled": rep["reconciled"]}
+
+
 class Finance:
     """Отчёты держим только в памяти: на диск финансы не попадают."""
 
@@ -1648,6 +1903,21 @@ class Finance:
             raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
         return self.cached(("menu", d_from, d_to), refresh,
                            lambda: menu_of(self.server.session(lambda k: fetch_menu(self.server, k, d_from, d_to)), d_from, d_to))
+
+    def analysis(self, d_from, d_to, refresh=False):
+        """Анализ: безубыточность, зал, потери, официанты, цены, прогноз (не длиннее MAX_DAYS)."""
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        today = self.today()
+        d_to = min(d_to, today)
+        d_from = min(d_from, d_to)
+        if (d_to - d_from).days + 1 > MAX_DAYS:
+            raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
+
+        def make():
+            raw, x = self.server.session(lambda k: fetch_analysis(self.server, k, d_from, d_to))
+            return analysis_of(build(raw, d_from, d_to, today, self.server.personal), raw, x, d_from, d_to, today)
+        return self.cached(("analysis", d_from, d_to), refresh, make)
 
     def cached(self, key, refresh, make):
         with self.lock:

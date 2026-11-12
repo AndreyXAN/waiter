@@ -340,7 +340,7 @@ class Handler(BaseHTTPRequestHandler):
                 "voices": VOICES, "finance": finance_open(user)})
         if head == "finance" and len(parts) == 1 and method == "GET":
             return self.api_finance(user)
-        if head == "finance" and parts[1:] in (["kitchen"], ["staff"], ["menu"]) and method == "GET":
+        if head == "finance" and parts[1:] in (["kitchen"], ["staff"], ["menu"], ["analysis"]) and method == "GET":
             return self.api_finance(user, parts[1])
         if head == "restaurants" and len(parts) == 1:
             if method == "GET":
@@ -373,7 +373,7 @@ class Handler(BaseHTTPRequestHandler):
             need(wait <= 0, "Данные только что обновлялись. Повторите через %d с." % max(wait, 1),
                  HTTPStatus.TOO_MANY_REQUESTS)
             finance_refreshed[0] = time.time()
-        log("Финансы: открыл", {"kitchen": "кухню", "staff": "явки", "menu": "блюда"}.get(mode, ""), user["email"], d_from, d_to)      # только кто и период, без цифр
+        log("Финансы: открыл", {"kitchen": "кухню", "staff": "явки", "menu": "блюда", "analysis": "анализ"}.get(mode, ""), user["email"], d_from, d_to)      # только кто и период, без цифр
         try:
             build = getattr(reports, mode)
             return self.send(HTTPStatus.OK, build(d_from, d_to, refresh=refresh))
