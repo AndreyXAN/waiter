@@ -380,6 +380,16 @@ GREETING = "Чем вам помочь?"
 FOLLOWUP_PROMPT = os.environ.get("FOLLOWUP_PROMPT", "Я ещё могу вам чем-то помочь?")
 FAREWELL = os.environ.get("FAREWELL", "Хорошо. Если понадоблюсь, просто коснитесь светильника.")
 LISTEN_AGAIN = "Слушаю вас."
+# «Секунду, сейчас подскажу»: пока нейросеть думает, светильник говорит короткую фразу, гость не слышит паузы.
+# Звучит, только если ответа нет дольше THINK_DELAY_S (правила отвечают за сотые доли секунды — им фраза не нужна).
+# Фразы идут по очереди, у каждого стола своя очередь; озвучены один раз и лежат в кэше (бесплатно).
+# THINK_DELAY_S=0 в /etc/waiter/env — выключить.
+THINK_PHRASES = ("Одну секундочку, я поищу.", "Так, дайте подумать.", "Одну минутку, загляну в меню.",
+                 "Секунду, сейчас подскажу.", "Хороший вопрос, секунду.", "Сейчас посмотрю.")
+THINK_DELAY_S = float(os.environ.get("THINK_DELAY_S", "0.6"))
+THINK_SKIP = {"hello", "thanks", "bye", "goodbye", "decline", "complaint", "review", "review_wait", "sound_check",
+              "tech", "about"}
+_think_next = {}
 SILENCE_S = float(os.environ.get("SILENCE_S", "6"))          # сколько ждать, пока гость заговорит
 # плата с ESP-SR сама решает, что гость молчит, и присылает «end» без звука. Её часы идут позже наших:
 # сначала до неё доходит и проигрывается «Чем вам помочь?», а при слабом Wi-Fi звук ещё и опаздывает.
@@ -2485,6 +2495,18 @@ def free_known(heard, before, sess):
     return known
 
 
+async def think_aloud(ws, table, think):
+    """Через THINK_DELAY_S без ответа модели — короткая фраза «Секунду, сейчас подскажу» (по очереди, без повторов)."""
+    await asyncio.sleep(THINK_DELAY_S)
+    i = _think_next.get(table, random.randrange(len(THINK_PHRASES)))
+    _think_next[table] = (i + 1) % len(THINK_PHRASES)
+    think["said"] = THINK_PHRASES[i]
+    try:
+        await speak(ws, think["said"])
+    except Exception as err:      # обрыв связи и т. п.: ответ всё равно уйдёт обычным путём
+        log("Фраза-пауза не ушла:", err)
+
+
 async def free_step(heard, reply, state, before, sess, model_key, model=None):
     """Свободный разговор: модель отвечает сама и говорит, что заказать; заказ и аллергены делают правила.
     Возвращает (Reply, via, usage) или (None, via, info): тогда работает обычная схема.
@@ -2826,7 +2848,19 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     chat_info = None
     if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time"):
         step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
-        done = await step(heard, reply, state, before, sess, chat_key)
+        think = {"said": ""}
+        filler = None
+        if src == "voice" and not dry and THINK_DELAY_S > 0 and USE_TTS and yandex.enabled and \
+                reply.intent not in THINK_SKIP and len(words(heard)) >= 3:
+            filler = asyncio.create_task(think_aloud(ws, table, think))
+        try:
+            done = await step(heard, reply, state, before, sess, chat_key)
+        finally:
+            if filler and not think["said"]:
+                filler.cancel()       # модель успела раньше: фраза не нужна
+        if filler and think["said"]:
+            await asyncio.gather(filler, return_exceptions=True)   # дослать звук фразы, потом ответ
+            via = (via + "+" if via else "") + "think"
         if done and done[0] is None:
             via, chat_info = done[1], done[2]   # модель не ответила: дальше обычная схема
         elif done:
