@@ -292,14 +292,14 @@ function finRange(kind) {
 }
 async function showFinance(refresh) {
   if (!finPeriod) finPeriod = finRange(localGet("finp") || "prevmonth");
-  if (!finMode) finMode = localGet("finm") === "kitchen" ? "kitchen" : "money";
+  if (!finMode) finMode = ["kitchen", "staff", "menu", "analysis"].includes(localGet("finm")) ? localGet("finm") : "money";
   const seq = ++finSeq;
   cur = null;
   app.classList.add("wide");
   const pick = FIN_PERIODS.find(([k]) => finRange(k).join() === finPeriod.join());
   app.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h1>Финансы</h1>
       <button class="small" id="back">К ресторанам</button></div>
-    <div class="chips">${[["money", "Деньги и итоги"], ["kitchen", "Кухня по цехам"]].map(([k, n]) => `<span class="chip ${finMode === k ? "on" : ""}" data-m="${k}">${n}</span>`).join("")}</div>
+    <div class="chips">${[["money", "Деньги и итоги"], ["kitchen", "Кухня по цехам"], ["staff", "Явки и зарплата"], ["menu", "Блюда"], ["analysis", "Анализ"]].map(([k, n]) => `<span class="chip ${finMode === k ? "on" : ""}" data-m="${k}">${n}</span>`).join("")}</div>
     <div class="card"><div class="chips">${FIN_PERIODS.map(([k, n]) => `<span class="chip ${pick && pick[0] === k ? "on" : ""}" data-p="${k}">${n}</span>`).join("")}</div>
       <form id="fp" class="row"><label>С<input type="date" name="from" value="${finPeriod[0]}" required></label>
         <label>По<input type="date" name="to" value="${finPeriod[1]}" required></label><button>Показать</button></form>
@@ -312,14 +312,114 @@ async function showFinance(refresh) {
   app.querySelectorAll("[data-p]").forEach(c => c.onclick = () => { localSet("finp", c.dataset.p); finPeriod = finRange(c.dataset.p); showFinance(); });
   document.getElementById("fp").onsubmit = ev => { ev.preventDefault(); const f = fdata(ev.target); localSet("finp", ""); finPeriod = [f.from, f.to]; showFinance(); };
   let r;
-  try { r = await api("GET", `finance${finMode === "kitchen" ? "/kitchen" : ""}?from=${finPeriod[0]}&to=${finPeriod[1]}${refresh ? "&refresh=1" : ""}`); }
+  try { r = await api("GET", `finance${finMode === "money" ? "" : "/" + finMode}?from=${finPeriod[0]}&to=${finPeriod[1]}${refresh ? "&refresh=1" : ""}`); }
   catch (e) { if (seq === finSeq) document.getElementById("pane").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; return; }
   if (seq !== finSeq || !document.getElementById("fupd")) return;      // пока читали, выбрали другой период или ушли со страницы
   finData = r;
   if (refresh) toast("Данные обновлены из iiko");
   const upd = new Date(r.updated * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   document.getElementById("fupd").textContent = `Данные iiko на ${upd}. Обновляются раз в 10 минут.`;
-  document.getElementById("pane").innerHTML = finMode === "kitchen" ? kitchenView(r) : financeView(r);
+  document.getElementById("pane").innerHTML = finMode === "kitchen" ? kitchenView(r) : finMode === "staff" ? staffView(r) : finMode === "menu" ? menuView(r) : finMode === "analysis" ? analysisView(r) : financeView(r);
+}
+function analysisView(r) {
+  const n1 = v => v === null || v === undefined ? "—" : String(v).replace(".", ","), pc = v => v === null || v === undefined ? "—" : n1(v) + "%";
+  const m = v => v === null || v === undefined ? "—" : rub(v);
+  const b = r.breakeven, h = r.hall, l = r.losses, w = r.waiters, p = r.prices, f = r.forecast;
+  const stat = (v, name, cls) => `<div class="stat"><b class="${cls || ""}">${v}</b><span class="muted">${name}</span></div>`;
+  const maxG = Math.max(...h.hours.map(x => x.guests), 1);
+  return `<div class="card"><h2>Главное</h2>
+      <ol style="margin:0;padding-left:20px">${r.main.map(a => `<li>${esc(a)}</li>`).join("")}</ol>
+      <p class="muted" style="margin:0">Считает программа по цифрам iiko, без нейросети: финансовые цифры никуда не уходят.</p>
+      ${r.reconciled ? "" : `<p class="note bad">Обороты и остатки iiko за этот период не сходятся до рубля: цифрам пока не доверяйте.</p>`}</div>
+    <div class="card"><h2>1. Точка безубыточности</h2>
+      ${b.point === null ? `<p class="muted" style="margin:0">Выберите период от 28 дней (лучше «Прошлый месяц»): аренда, налоги и оклады приходят раз в месяц, за короткий срок точка выйдет неверной.</p>` : `
+      <div class="stats">${stat(rub(b.per_day), "нужно в день, чтобы выйти в ноль")}${stat(rub(b.revenue_per_day), "выручка в день", b.revenue_per_day < b.per_day ? "bad" : "good")}
+        ${stat(b.safety >= 0 ? pc(b.safety) : "нет", "запас прочности", b.safety < 10 ? "bad" : "good")}</div>
+      <p style="margin:0">${b.day ? `Постоянные расходы периода покрыты <b>${dmy(b.day)}</b>: дальше ресторан работал в плюс.` : `<span class="bad">За период до безубыточности не дошли.</span>`}</p>
+      ${finTable([["Что", "text"], ["Сумма", "rub"]], [["Выручка", b.revenue], ["Продукты (растут вместе с выручкой)", b.variable], ["Постоянные расходы: зарплата, аренда, налоги и прочее", b.fixed], ["Выручка для выхода в ноль", b.point]])}
+      <p class="muted" style="margin:0">С каждого рубля выручки после продуктов остаётся ${pc(b.left)}. Постоянными считаем все расходы, кроме продуктов, вместе с оценкой неначисленных окладов.</p>`}</div>
+    <div class="card"><h2>2. Загрузка зала</h2>
+      ${h.days ? `<div class="stats">${stat(n1(h.turnover), "раз в день занимают стол")}${stat(m(h.per_guest), "с гостя")}${stat(m(h.per_table_day), "со стола в день")}</div>
+      <p class="muted" style="margin:0">Гостей ${h.guests}, заказов ${h.orders}, в среднем ${n1(h.guests_per_order)} гостя за столом, заказ ${m(h.per_order)}. Столов с заказами: ${h.tables}, рабочих дней: ${h.days}.</p>
+      <div class="scroll"><table class="rep"><tr><th class="l">Час</th><th class="l">Гостей в среднем за день</th><th>Выручка</th></tr>
+        ${h.hours.map(x => `<tr><td class="l">${x.hour}:00</td><td class="l"><span style="display:inline-block;height:10px;border-radius:3px;background:var(--accent);width:${Math.max(2, Math.round(x.guests / maxG * 140))}px;vertical-align:middle"></span> ${n1(x.guests)}</td><td>${rub(x.revenue)}</td></tr>`).join("")}</table></div>
+      ${finTable([["День недели", "text"], ["Выручка в среднем", "rub"], ["Гостей", "text"]], h.weekdays.map(x => [x.weekday, x.revenue, x.guests]))}
+      <details class="art"><summary><span>Столы: лучшие${h.bottom.length ? " и худшие" : ""}</span></summary><div class="inner">
+        ${finTable([["Стол", "text"], ["Выручка", "rub"], ["Заказов", "text"], ["Гостей", "text"]], [...h.top, ...h.bottom].map(x => [x.table, x.revenue, x.orders, x.guests]))}</div></details>
+      <p class="muted" style="margin:0">Часы — по времени открытия заказа. Если в пик стол оборачивается один раз, а зал полный, ресторан упирается в число мест; если зал полупустой — в спрос.</p>` : `<p class="muted">Продаж за период нет.</p>`}</div>
+    <div class="card"><h2>3. Сколько теряем</h2>
+      <div class="stats">${stat(rub(l.total), "потери и скидки")}${stat(pc(l.share), "от выручки")}${stat(rub(l.no_discounts), "без скидок")}</div>
+      ${finTable([["Что", "text"], ["Сумма", "rub"], ["От выручки", "text"], ["Пояснение", "text"]], l.items.map(x => [x.name, x.sum, pc(x.share), x.note]), "Потерь в цифрах iiko не видно.")}
+      <p class="muted" style="margin:0">Блюда, удалённые до кухни (без списания): ${rub(l.before_kitchen)}. Это не потеря продуктов, но так же выглядит заказ, который отдали мимо кассы.</p></div>
+    <div class="card"><h2>4. Кто из официантов продаёт</h2>
+      ${finTable([["Официант", "text"], ["Выручка", "rub"], ["Гостей", "text"], ["С гостя", "rub"], ["Блюд на гостя", "text"], ["Бар и десерты", "text"], ["Скидки", "text"], ["Удалено", "rub"], ["Мог бы добавить", "rub"]],
+        w.rows.map(x => [x.name, x.revenue, x.guests, x.per_guest, n1(x.dishes_per_guest), pc(x.bar), pc(x.discount), x.deleted, x.gain]), "Продаж нет.")}
+      <p class="muted" style="margin:0">В среднем с гостя ${rub(w.avg_guest)}. «Мог бы добавить» — сколько принёс бы официант, продавая на гостя как в среднем. Всего: ${rub(w.gain)}. Чек с гостя зависит и от столов и смен, которые достаются официанту.</p></div>
+    <div class="card"><h2>5. Цены закупки против цен меню</h2>
+      ${p.has_cost ? `<h3 style="margin:0">Себестоимость выросла, цена в меню прежняя</h3>
+        ${finTable([["Блюдо", "text"], ["Порций", "text"], ["Цена", "rub"], ["Себестоимость была", "rub"], ["Стала", "rub"], ["Доля была", "text"], ["Стала", "text"], ["Недозаработали", "rub"]],
+          p.dishes.map(x => [x.name, x.qty, x.price, x.cost_was, x.cost, pc(x.food_was), pc(x.food), x.lost]), "Таких блюд нет.")}
+        ${p.dishes_total > p.dishes.length ? `<span class="muted">Показано ${p.dishes.length} из ${p.dishes_total}.</span>` : ""}` : `<p class="muted" style="margin:0">iiko не отдала себестоимость блюд: сравнить нечего.</p>`}
+      ${p.has_buy ? `<h3 style="margin:8px 0 0">Подорожало в закупке от 10%</h3>
+        ${finTable([["Товар", "text"], ["Цена была", "rub"], ["Стала", "rub"], ["Рост", "text"], ["Куплено на", "rub"], ["Переплата", "rub"]],
+          p.goods.map(x => [x.name, x.was, x.now, "+" + x.delta + "%", x.spent, x.over]), "Заметно подорожавших товаров нет.")}
+        ${p.goods_total > p.goods.length ? `<span class="muted">Показано ${p.goods.length} из ${p.goods_total}.</span>` : ""}` : ""}
+      <p class="muted" style="margin:0">Сравнение с таким же периодом до выбранного. Цена закупки — средняя по накладным iiko.</p></div>
+    <div class="card"><h2>6. Прогноз денег на ${f.days} дней</h2>
+      ${finTable([["Что", "text"], ["Сумма", "rub"]], [["Есть денег на " + dmy(f.from), f.money], ["Ожидаемая выручка (по дням недели за 8 недель)", f.income],
+        ...f.outs.map(o => ["− " + o.name, o.sum]), ["Останется через " + f.days + " дней", f.end]])}
+      <p style="margin:0">Долгов сейчас: ${rub(f.owe)}. Если закрыть их все, останется <b class="${f.after_debts < 0 ? "bad" : "good"}">${rub(f.after_debts)}</b>.</p>
+      <p class="muted" style="margin:0">Платежи взяты как в выбранном периоде, в пересчёте на ${f.days} дней.${f.short_period ? " Период короткий: аренда и зарплата могли в него не попасть, прогноз грубый." : ""} Выплаты собственникам (${rub(f.owners)}) в прогноз не входят: это ваше решение.</p></div>`;
+}
+function menuView(r) {
+  if (!r.rows.length) return `<div class="card"><p class="muted">За этот период продаж нет.</p></div>`;
+  const n1 = v => v === null || v === undefined ? "—" : String(v).replace(".", ","), pc = v => v === null || v === undefined ? "—" : n1(v) + "%";
+  const earn = r.has_cost ? "Заработок" : "Выручка", LEVEL = { star: "good", horse: "warn", puzzle: "warn", dog: "bad" };
+  const delta = x => x.delta === null ? "новое" : (x.delta > 0 ? "+" : "") + x.delta + "%";
+  const table = rows => finTable([["Блюдо", "text"], ["Раздел", "text"], ["Порций", "text"], ["В неделю", "text"], ["К прошлому периоду", "text"], ["Цена", "rub"],
+      ...(r.has_cost ? [["Себестоимость", "text"], ["С порции", "rub"], ["В среднем по разделу", "rub"]] : []), [earn + " всего", "rub"]],
+    rows.map(x => [x.name + (x.rare ? " · редко" : "") + (x.fell ? " · упало" : ""), x.group, n1(x.qty), n1(x.per_week), delta(x), x.price,
+      ...(r.has_cost ? [pc(x.food), x.margin_one, x.margin_avg] : []), x.margin]));
+  const block = k => { const part = r.rows.filter(x => x.kind === k), i = r.kinds[k];
+    return `<details class="sig"${k === "dog" ? " open" : ""}><summary><span><i class="dot ${LEVEL[k]}"></i><b>${esc(i.verdict)}</b> <span class="muted">блюд: ${i.count} · ${pc(i.margin_share)} ${r.has_cost ? "заработка" : "выручки"}</span></span><span class="sum">${rub(i.revenue)}</span></summary>
+      <div><span class="muted">${esc(i.why)}</span>${part.length ? table(k === "dog" ? [...part].sort((a, b) => a.margin - b.margin) : part) : `<p class="muted">Таких блюд нет.</p>`}</div></details>`; };
+  return `<div class="card"><h2>Блюда коротко</h2>
+      ${r.advice.length ? `<ol style="margin:0;padding-left:20px">${r.advice.map(a => `<li>${esc(a)}</li>`).join("")}</ol>` : `<p class="muted" style="margin:0">Меню ровное: явных кандидатов убрать нет.</p>`}
+      <p class="muted" style="margin:0">Блюдо сравнивается с соседями по своему разделу меню: популярное — если продаётся не реже 70% от среднего по разделу, выгодное — если с порции остаётся не меньше среднего. «Редко» — меньше ${r.rare_week} порций в неделю.${r.rows_total > r.rows.length ? ` Показано ${r.rows.length} блюд из ${r.rows_total}.` : ""}</p></div>
+    <div class="card"><h2>Что делать с каждым блюдом</h2>${["dog", "horse", "puzzle", "star"].map(block).join("")}</div>
+    ${r.gone.length ? `<div class="card"><h2>Перестали продаваться</h2><p class="muted" style="margin:0">В прошлом таком же периоде продавались, в этом — ни разу. Если блюдо сняли сами, всё в порядке.</p>
+      ${finTable([["Блюдо", "text"], ["Порций было", "text"]], r.gone.map(g => [g[0], n1(g[1])]))}</div>` : ""}
+    ${r.never && r.never.length ? `<div class="card"><h2>Не продавались вообще</h2>
+      <details class="art"><summary><span>Блюда из номенклатуры iiko без единой продажи за ${r.period.days * 2} дн. <span class="muted">${r.never_total}</span></span></summary>
+      <div class="inner"><p class="muted" style="margin:0">Здесь бывают и старые блюда, которых давно нет в меню: их стоит удалить из iiko, чтобы не мешали на кассе.</p>
+      ${finTable([["Блюдо", "text"]], r.never.map(n => [n]))}</div></details></div>` : ""}`;
+}
+function staffView(r) {
+  const n1 = v => v === null || v === undefined ? "—" : String(v).replace(".", ","), t = r.total;
+  const money = v => v === null || v === undefined ? "—" : rub(v);
+  const signals = r.signals.map(s => `<details class="sig"${s.level === "bad" ? " open" : ""}>
+      <summary><span><i class="dot ${s.level}"></i><b>${esc(s.title)}</b> <span class="muted">${s.rows_total}</span></span>${s.sum !== null ? `<span class="sum">${rub(s.sum)}</span>` : ""}</summary>
+      <div><span class="muted">${esc(s.text)}</span>${s.rows.length ? finTable(s.cols, s.rows) : ""}
+        ${s.rows_total > s.rows.length ? `<span class="muted">Показано ${s.rows.length} из ${s.rows_total}.</span>` : ""}</div></details>`).join("");
+  const dayRows = x => finTable([["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"], ["Ушёл", "text"], ["Часов", "text"], ...(r.has_schedule ? [["Опоздание, мин", "text"]] : [])],
+    x.rows.map(w => [w.name, w.role, w.in, w.out || w.state, w.out ? n1(w.hours) : "—", ...(r.has_schedule ? [w.late > 0 ? w.late : ""] : [])]), "Явок нет.");
+  const days = r.days.map(x => `<details class="art"><summary><span><b>${dmy(x.date)}</b> <span class="muted">${x.weekday} · ${x.people} чел. · ${n1(x.hours)} ч${x.cooks ? ` · поваров ${x.cooks}, блюд ${x.dishes}` : ""}${x.open ? ` · <span class="bad">без ухода: ${x.open}</span>` : ""}</span></span>
+      <span class="sum">${x.per_hour === null ? "—" : rub(x.per_hour) + "/ч"}</span></summary><div class="inner">${dayRows(x)}</div></details>`).join("");
+  return `<div class="stats">
+      <div class="stat"><b>${t.people}</b><span class="muted">человек выходили</span></div>
+      <div class="stat"><b>${n1(t.hours)} ч</b><span class="muted">отработано, смен: ${t.shifts}</span></div>
+      <div class="stat"><b>${rub(t.accrued)}</b><span class="muted">начислено, выдано ${rub(t.paid)}</span></div></div>
+    <div class="card"><h2>Что проверить</h2>
+      <p class="note muted">Это не доказательства, а повод посмотреть: у каждого пункта бывает честное объяснение. Проверяется сверкой с камерами в отмеченные дни.</p>
+      ${signals || `<p class="muted">Подозрительного в явках и зарплате не видно.</p>`}
+      ${r.advice.length ? `<ol style="margin:0;padding-left:20px">${r.advice.map(a => `<li>${esc(a)}</li>`).join("")}</ol>` : ""}
+      <p class="muted" style="margin:0">iiko не сообщает, как сделана отметка: отпечатком, картой или кодом. Поэтому ручные явки ищем по косвенным признакам: внесены задним числом или время ровное до секунды.${r.has_schedule ? "" : " График смен в iiko не ведётся: опоздания и прогулы не считаются."}</p></div>
+    <div class="card"><h2>Зарплата и выходы по людям</h2>
+      ${finTable([["Кто", "text"], ["Должность", "text"], ["Дней", "text"], ["Часов", "text"], ["Начислено", "rub"], ["Выдано", "rub"], ["За выход", "text"], ["За час", "text"], ["Опозданий", "text"]],
+        r.people.map(p => [p.name, p.role, p.days, n1(p.hours), p.accrued, p.paid, money(p.per_day), money(p.per_hour), p.late || ""]), "Нет ни явок, ни начислений.")}
+      <p class="muted" style="margin:0">Начислено — оклад, часы, премии и мотивация минус штрафы за период; выдано — выплаты и авансы. Оклады iiko начисляет в последний день месяца, поэтому сравнивать лучше за целый прошлый месяц.</p></div>
+    <div class="card"><h2>По дням</h2>${days}
+      <p class="muted" style="margin:0">Справа — выручка на час работы всех, кто был в смене.${r.cook_usual ? ` Обычно на час повара кухня отдаёт ${n1(r.cook_usual)} блюд.` : ""}</p></div>`;
 }
 function kitchenView(r) {
   if (!r.places.length) return `<div class="card"><p class="muted">За этот период продаж нет.</p></div>`;
