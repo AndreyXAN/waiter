@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import urllib.error
 from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -380,6 +381,39 @@ class FakeFinanceIiko:
                 "times": [{"CookingPlaceType": "Горячий цех", "Cooking.CookingDuration.Avg": 900}, {"CookingPlaceType": "Кондитерский цех",
                                                                                                     "Cooking.CookingDuration.Avg": 6}]}
 
+    @staticmethod
+    def xml(root, item, rows):
+        return ("<%s>%s</%s>" % (root, "".join("<%s>%s</%s>" % (item, "".join("<%s>%s</%s>" % (k, v, k) for k, v in r.items()), item) for r in rows), root)).encode()
+
+    @classmethod
+    def staff(cls):
+        """Явки за 01.10–07.10. Люди и суммы выдуманные: повар с ровными явками, явка задним числом, «мёртвая душа»."""
+        def att(eid, d, t0, t1, **more):
+            r = {"employeeId": eid, "roleId": "r-wait" if eid == "w1" else "r-cook", "dateFrom": "2026-10-%02dT%s+03:00" % (d, t0)}
+            if t1:
+                r["dateTo"] = "2026-10-%02dT%s+03:00" % (d, t1)
+            return dict(r, **more)
+        rows = [att("c1", d, "10:03:17", "22:05:41") for d in range(1, 8)]
+        rows += [att("c2", d, "10:00:00", "22:00:00") for d in range(1, 6)]
+        rows += [att("c3", 6, "09:58:12", "21:40:03", created="2026-10-09T12:00:00+03:00"), att("c3", 7, "10:01:44", None)]
+        rows += [att("w1", d, "11:02:11", "23:01:05") for d in range(1, 5)]
+        people = [("w1", "Официант Один_1000050", "r-wait"), ("c1", "Повар Один", "r-cook"), ("c2", "Повар Два", "r-cook"),
+                  ("c3", "Повар Три", "r-cook"), ("g1", "Мёртвая Душа", "r-cook")]
+        return {"/employees": cls.xml("employees", "employee", [{"id": i, "name": n, "mainRoleId": r} for i, n, r in people]),
+                "/employees/roles": cls.xml("employeeRoles", "role", [{"id": "r-wait", "name": "Официант"}, {"id": "r-cook", "name": "Повар"}]),
+                "/employees/attendance": cls.xml("attendances", "attendance", rows),
+                "/employees/schedule": cls.xml("schedules", "schedule", [
+                    {"employeeId": "w1", "dateFrom": "2026-10-01T10:00:00+03:00", "dateTo": "2026-10-01T23:00:00+03:00"},
+                    {"employeeId": "g1", "dateFrom": "2026-10-02T10:00:00+03:00", "dateTo": "2026-10-02T22:00:00+03:00"}]),
+                "revenue": [{"OpenDate.Typed": "2026-10-%02d" % d, "DishDiscountSumInt": 100000, "DishAmountInt": 100 if d == 6 else 240 if d < 6 else 120}
+                            for d in range(1, 8)],
+                "orders": [{"OpenDate.Typed": "2026-10-%02d" % d, "OrderWaiter.Name": "Официант Один_1000050", "UniqOrderId.OrdersCount": 12}
+                           for d in range(1, 4)],
+                "pay": [{"Counteragent.Id": i, "Counteragent.Name": n, "TransactionType": t, "Sum.Incoming": a, "Sum.Outgoing": b} for i, n, t, a, b in (
+                    ("c1", "Повар Один", "EMPLOYEE_PAYMENT", 0, 60000), ("c1", "Повар Один", "PAYOUT", 50000, 0), ("c1", "Повар Один", "PENALTY", 1000, 0),
+                    ("c2", "Повар Два", "EMPLOYEE_PAYMENT", 0, 40000), ("g1", "Мёртвая Душа", "EMPLOYEE_PAYMENT", 0, 30000),
+                    ("g1", "Мёртвая Душа", "PAYOUT", 30000, 0), ("w1", "Официант Один_1000050", "TARIFF_HOUR", 0, 20000))]}
+
     def __init__(self):
         self.calls = []
         acc = [("a-bank", "Банк Тест ", "CASH"), ("a-cash", "Касса резерва", "CASH"), ("a-acq", "Денежные средства, эквайринг", "CASH"),
@@ -517,7 +551,13 @@ class FakeFinanceIiko:
             return ok(self.shifts)
         if path == "/v2/reports/olap/columns":
             return ok(self.COLUMNS if q.get("reportType") == ["SALES"] else {})
+        if path.startswith("/employees"):
+            return ok(self.staff()[path])
         body = json.loads(req.data)
+        if body["groupByRowFields"] == finance.PAY_FIELDS:
+            return ok({"data": self.staff()["pay"]})
+        if body["reportType"] == "SALES" and body["groupByRowFields"][0] == "OpenDate.Typed":
+            return ok({"data": self.staff()["orders" if "OrderWaiter.Name" in body["groupByRowFields"] else "revenue"]})
         if body["reportType"] == "SALES":
             assert body["filters"]["Storned"] == {"filterType": "IncludeValues", "values": ["FALSE"]}, "кухня считает и возвраты"
             k = self.kitchen()
@@ -775,6 +815,47 @@ def check_finance(port, andrey, owner, admin, stranger):
                                   dt.date(2026, 10, 1), dt.date(2026, 10, 1))
         check(bare["places"][0]["name"] == "Без цеха" and bare["places"][0]["food"] is None and bare["advice"] == [],
               "нет себестоимости и цехов на сервере — отчёт без них, без ложных советов")
+
+        print("  Явки и зарплата")
+        n = len(fake.calls)
+        st, sr = andrey.call("GET", "finance/staff?from=2026-10-01&to=2026-10-07")
+        check(st == 200 and len(sr.get("days", [])) == 7, "владелец открыл явки и зарплату")
+        if st == 200:
+            sg = {x["title"]: x for x in sr["signals"]}
+            ppl = {x["name"]: x for x in sr["people"]}
+            check(ppl["Повар Один"]["days"] == 7 and ppl["Повар Один"]["hours"] == 84.3 and ppl["Повар Один"]["accrued"] == 59000
+                  and ppl["Повар Один"]["paid"] == 50000 and ppl["Повар Один"]["per_day"] == 8428.57,
+                  "по человеку: выходы, часы, начислено (минус штраф), выдано, за выход")
+            check(sg["Зарплата есть, а явок нет"]["rows"] == [["Мёртвая Душа", "Повар", 30000, 30000]] and sr["signals"][0]["level"] == "bad",
+                  "зарплата без единой явки — первый сигнал")
+            check(sg["Явки внесены задним числом"]["rows"][0][1] == "Повар Три" and sg["Явки внесены задним числом"]["rows"][0][5] == "09.10 12:00",
+                  "явка, внесённая через три дня, видна")
+            check({r[1] for r in sg["Время явок ровное до секунды"]["rows"]} == {"Повар Два"} and len(sg["Время явок ровное до секунды"]["rows"]) == 5,
+                  "ровные до секунды явки: только у того, у кого их много")
+            check(sg["Явка есть, а заказов нет"]["rows"] == [["2026-10-04", "Официант Один", "Официант", 12]],
+                  "официант: явка есть, а заказов за день нет (имя без номера карты)")
+            check(sg["Поваров много, а блюд мало"]["rows"] == [["2026-10-06", "вторник", 2, 23.7, 100, "4,2"]] and sr["cook_usual"] == 10,
+                  "повара: день, когда на час повара блюд заметно меньше обычного")
+            check(sg["Опоздания от 15 минут"]["rows"][0][4] == 62 and sg["По графику должен быть, а явки нет"]["rows"] == [["2026-10-02", "Мёртвая Душа", "10:00"]]
+                  and sg["Уход не отмечен"]["rows"][0][1] == "Повар Три", "опоздание и прогул против графика, незакрытая смена")
+            check(sr["total"] == {"people": 4, "accrued": 149000, "paid": 80000, "hours": 203.7, "shifts": 18, "per_hour": 3436.43}, "итоги периода")
+            check(all(finance.ALLOWED.get(p) == m for m, p in fake.calls[n:]) and fake.calls[n:].count(("GET", "/auth")) == 1,
+                  "явки: один вход и только чтение")
+        st, _ = owner.call("GET", "finance/staff?from=2026-10-01&to=2026-10-07")
+        check(st == 404, "явки и зарплата закрыты для всех, кроме владельца финансов")
+
+        def deny(req, timeout=None):
+            if "/employees" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"no rights"))
+            return fake(req, timeout)
+        server.opener = deny
+        try:
+            server.session(lambda k: finance.fetch_staff(server, k, dt.date(2026, 10, 1), dt.date(2026, 10, 7)))
+            said = ""
+        except finance.FinanceError as e:
+            said = str(e)
+        server.opener = fake
+        check("нет права смотреть" in said and "api_reports" in said, "нет прав на явки — понятно, какое право дать")
 
         cabinet.FINANCE = False
         st, body = andrey.call("GET", url)

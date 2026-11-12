@@ -40,6 +40,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 TIMEOUT = 120
@@ -92,6 +93,10 @@ ALLOWED = {
     "/v2/reports/olap": "POST",
     "/v2/cashshifts/list": "GET",
     "/v2/reports/olap/columns": "GET",       # какие поля есть в OLAP-отчёте (для кухни)
+    "/employees": "GET",                     # список сотрудников (имена для явок)
+    "/employees/roles": "GET",               # должности
+    "/employees/attendance": "GET",          # явки: кто когда пришёл и ушёл
+    "/employees/schedule": "GET",            # график смен
 }
 
 IO = ["Sum.Incoming", "Sum.Outgoing"]
@@ -1163,6 +1168,300 @@ def hours_text(hours):
     return " и ".join(spans)
 
 
+# ---------------------------------------------------------------- явки сотрудников (только чтение)
+STAFF_LATE_MIN = 15          # опоздание: пришёл позже графика на столько минут
+STAFF_LONG_HOURS = 14        # смена длиннее: скорее всего, уход забыли отметить
+STAFF_SHORT_MIN = 30         # смена короче: отметился и ушёл или ошибка
+STAFF_ROWS = 60              # строк в списках
+STAFF_BACKDATED_HOURS = 12   # явку внесли позже её начала на столько часов: задним числом, не отметкой на кассе
+STAFF_ROUND_MIN = 3          # ровных явок (10:00–22:00 до секунды) у человека от стольких: похоже на ручной ввод
+STAFF_PAY_HIGH = 1.5         # начислено за час в столько раз больше, чем у коллег по должности
+PAY_FIELDS = ["Counteragent.Id", "Counteragent.Name", "TransactionType"]
+COOK_WORDS = ("повар", "шеф", "кондитер", "пекар", "заготов", "пицц", "суши", "мангал")     # кухня: по названию должности
+COOK_LOW = 0.6               # блюд на час повара меньше обычного в столько раз
+ACCRUAL_TYPES = {"EMPLOYEE_PAYMENT", "TARIFF_HOUR", "BONUS", "INCENTIVE_PAYMENT", "PENALTY"}    # остальное — выплаты
+
+
+def xml_rows(text, what):
+    """Список словарей из ответа iiko в XML: по словарю на каждый элемент второго уровня."""
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        raise FinanceError("iiko вернула непонятный ответ (%s)." % what)
+    return [{c.tag: (c.text or "").strip() for c in item} for item in root]
+
+
+def staff_call(server, key, path, params, what):
+    try:
+        return xml_rows(server.call("GET", path, dict(params, key=key)), what)
+    except FinanceError as e:
+        if "ошибкой 403" in str(e) or "ошибкой 401" in str(e):
+            raise FinanceError("У учётки отчётов iiko нет права смотреть %s. Дайте сотруднику api_reports право на просмотр "
+                               "сотрудников и явок в iikoOffice (только просмотр)." % what)
+        raise
+
+
+def fetch_staff(server, key, d_from, d_to):
+    """Явки, график и имена одним входом. График и должности не обязательны: без них отчёт проще."""
+    span = {"from": d_from.isoformat(), "to": d_to.isoformat()}
+    raw = {"employees": staff_call(server, key, "/employees", {}, "сотрудников"),
+           "attendance": staff_call(server, key, "/employees/attendance", span, "явки"),
+           "roles": [], "schedule": [], "has_schedule": True}
+    try:
+        raw["roles"] = staff_call(server, key, "/employees/roles", {}, "должности")
+    except FinanceError:
+        pass
+    try:
+        raw["schedule"] = staff_call(server, key, "/employees/schedule", span, "график")
+    except FinanceError:
+        raw["has_schedule"] = False
+    raw["revenue"] = sales_olap(server, key, d_from, d_to, ["OpenDate.Typed"], ["DishDiscountSumInt", "DishAmountInt"])
+    try:      # кто в какие дни вёл заказы: явка без единого заказа у официанта — повод посмотреть
+        raw["orders"] = sales_olap(server, key, d_from, d_to, ["OpenDate.Typed", "OrderWaiter.Name"], ["UniqOrderId.OrdersCount"])
+    except FinanceError:
+        raw["orders"] = []
+    filters = {"DateTime.DateTyped": {"filterType": "DateRange", "periodType": "CUSTOM", "from": d_from.isoformat(),
+                                      "to": (d_to + datetime.timedelta(days=1)).isoformat(), "includeLow": True, "includeHigh": False},
+               "Account.Type": inc("EMPLOYEES_LIABILITY")}
+    res = server.call("POST", "/v2/reports/olap", {"key": key},
+                      {"reportType": "TRANSACTIONS", "buildSummary": "false", "groupByRowFields": PAY_FIELDS,
+                       "groupByColFields": [], "aggregateFields": IO, "filters": filters})
+    try:
+        raw["pay"] = json.loads(res)["data"]
+    except (ValueError, KeyError, TypeError):
+        raise FinanceError("iiko вернула непонятный отчёт по зарплате.")
+    return raw
+
+
+def stamp(v, tz):
+    """Время из iiko («2026-10-05T10:00:00+03:00» или без пояса) в часовом поясе ресторана, без пояса."""
+    if not v:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t.astimezone(tz).replace(tzinfo=None) if t.tzinfo else t
+
+
+def staff_of(raw, d_from, d_to, now, tz):
+    """Явки по дням и по людям: кто пришёл, сколько отработал, опоздания против графика, часы против выручки."""
+    names = {e.get("id"): person(e.get("name")) for e in raw["employees"]}
+    main_role = {e.get("id"): e.get("mainRoleId") or e.get("mainRoleCode") for e in raw["employees"]}
+    roles = {}
+    for r in raw["roles"]:
+        roles[r.get("id")] = roles[r.get("code")] = label(r.get("name"))
+    plan = {}
+    for r in raw["schedule"]:
+        t0, t1 = stamp(r.get("dateFrom"), tz), stamp(r.get("dateTo"), tz)
+        if t0:
+            plan.setdefault((r.get("employeeId"), t0.date().isoformat()), []).append((t0, t1))
+    revenue = {day(r.get("OpenDate.Typed")): num(r.get("DishDiscountSumInt")) for r in raw["revenue"]}
+    dishes = {day(r.get("OpenDate.Typed")): num(r.get("DishAmountInt")) for r in raw["revenue"]}
+    days, people, seen = {}, {}, set()
+    cur = d_from
+    while cur <= d_to:
+        days[cur.isoformat()] = {"date": cur.isoformat(), "weekday": WEEKDAYS[cur.weekday()], "people": set(), "hours": 0.0, "cooks": set(), "cook_hours": 0.0,
+                                 "late": 0, "open": 0, "rows": []}
+        cur += datetime.timedelta(days=1)
+    late_rows, open_rows, long_rows, short_rows, back_rows, round_rows, total_records = [], [], [], [], [], {}, 0
+    for r in raw["attendance"]:
+        t0, t1 = stamp(r.get("personalDateFrom") or r.get("dateFrom"), tz), stamp(r.get("personalDateTo") or r.get("dateTo"), tz)
+        if not t0 or t0.date().isoformat() not in days:
+            continue
+        eid, d = r.get("employeeId"), t0.date().isoformat()
+        name = names.get(eid, "Без имени")
+        role = roles.get(r.get("roleId")) or roles.get(main_role.get(eid)) or ""
+        on_shift = t1 is None and (now - t0).total_seconds() < STAFF_LONG_HOURS * 3600
+        hours = round((t1 - t0).total_seconds() / 3600, 2) if t1 else 0.0
+        late = None
+        slots = plan.get((eid, d))
+        if slots:
+            start = min(slots, key=lambda x: abs((x[0] - t0).total_seconds()))[0]
+            late = round((t0 - start).total_seconds() / 60)
+        seen.add((eid, d))
+        row = {"date": d, "name": name, "role": role, "in": t0.strftime("%H:%M"),
+               "out": t1.strftime("%H:%M") if t1 else "", "hours": hours, "late": late,
+               "state": "на смене" if on_shift else "уход не отмечен" if t1 is None else "", "comment": label(r.get("comment"))}
+        dd = days[d]
+        dd["people"].add(eid)
+        dd["hours"] += hours
+        if any(w in role.lower() for w in COOK_WORDS):
+            dd["cooks"].add(eid)
+            dd["cook_hours"] += hours
+        dd["rows"].append(row)
+        p = people.setdefault(eid, {"name": name, "role": role, "days": set(), "hours": 0.0, "late": 0, "late_min": 0, "open": 0, "long": 0})
+        p["days"].add(d)
+        p["hours"] += hours
+        if late is not None and late >= STAFF_LATE_MIN:
+            p["late"] += 1
+            p["late_min"] += late
+            dd["late"] += 1
+            late_rows.append([d, name, role, t0.strftime("%H:%M"), late])
+        if t1 is None and not on_shift:
+            p["open"] += 1
+            dd["open"] += 1
+            open_rows.append([d, name, role, t0.strftime("%H:%M")])
+        if hours > STAFF_LONG_HOURS:
+            p["long"] += 1
+            long_rows.append([d, name, role, row["in"], row["out"], hours])
+        if t1 is not None and hours * 60 < STAFF_SHORT_MIN:
+            short_rows.append([d, name, role, row["in"], row["out"]])
+        made = stamp(r.get("created"), tz)
+        if made and (made - t0).total_seconds() > STAFF_BACKDATED_HOURS * 3600:
+            back_rows.append([d, name, role, row["in"], row["out"], made.strftime("%d.%m %H:%M")])
+        total_records += 1
+        if t1 and not (t0.second or t1.second or t0.minute % 30 or t1.minute % 30):
+            round_rows.setdefault(eid, []).append([d, name, role, row["in"], row["out"]])
+    absent = sorted([d, names.get(eid, "Без имени"), slots[0][0].strftime("%H:%M")] for (eid, d), slots in plan.items()
+                    if d in days and (eid, d) not in seen and slots[0][0] < now)
+    out_days = []
+    for d in sorted(days):
+        x = days[d]
+        rev = revenue.get(d, 0.0)
+        out_days.append({"date": d, "weekday": x["weekday"], "people": len(x["people"]), "hours": round(x["hours"], 1),
+                         "late": x["late"], "open": x["open"], "revenue": money(rev),
+                         "per_hour": money(rev / x["hours"]) if x["hours"] >= 1 else None,
+                         "cooks": len(x["cooks"]), "cook_hours": round(x["cook_hours"], 1), "dishes": round(dishes.get(d, 0.0)),
+                         "per_cook_hour": round(dishes.get(d, 0.0) / x["cook_hours"], 1) if x["cook_hours"] >= 1 else None,
+                         "rows": sorted(x["rows"], key=lambda r: (r["in"], r["name"]))})
+    # зарплата: начислено и выдано за период по каждому человеку
+    pay, by_name = {}, {v: k for k, v in names.items()}
+    for r in raw["pay"]:
+        i, o = num(r.get("Sum.Incoming")), num(r.get("Sum.Outgoing"))
+        eid = str(r.get("Counteragent.Id") or "")
+        if eid not in names:
+            eid = by_name.get(person(r.get("Counteragent.Name")), eid)
+        x = pay.setdefault(eid, {"name": person(r.get("Counteragent.Name")), "accrued": 0.0, "paid": 0.0})
+        if r.get("TransactionType") in ACCRUAL_TYPES:
+            x["accrued"] += o - i
+        else:
+            x["paid"] += i - o
+    for eid, x in pay.items():
+        if eid not in people and (abs(x["accrued"]) >= 1 or abs(x["paid"]) >= 1):
+            people[eid] = {"name": names.get(eid, x["name"]), "role": roles.get(main_role.get(eid)) or "", "days": set(), "hours": 0.0,
+                           "late": 0, "late_min": 0, "open": 0, "long": 0}
+    out_people = []
+    for eid, p in people.items():
+        x, n = pay.get(eid, {"accrued": 0.0, "paid": 0.0}), len(p["days"])
+        out_people.append({"name": p["name"], "role": p["role"], "days": n, "hours": round(p["hours"], 1),
+                           "avg": round(p["hours"] / n, 1) if n else 0, "late": p["late"], "late_min": p["late_min"],
+                           "open": p["open"], "long": p["long"], "accrued": money(x["accrued"]), "paid": money(x["paid"]),
+                           "per_day": money(x["accrued"] / n) if n else None,
+                           "per_hour": money(x["accrued"] / p["hours"]) if p["hours"] >= 1 else None})
+    out_people.sort(key=lambda p: (-p["accrued"], -p["hours"]))
+    signals = []
+    ghosts = [[p["name"], p["role"], p["accrued"], p["paid"]] for p in out_people if not p["days"] and max(p["accrued"], p["paid"]) >= 1]
+    if ghosts and raw["attendance"]:
+        signals.append(signal("bad", "Зарплата есть, а явок нет", "Человеку за период начислили или выдали деньги, а на работу он "
+                              "по iiko не приходил ни разу. Честные причины: оклад без отметок (управляющий, бухгалтер), отпускные, "
+                              "расчёт уволенного. Но так же выглядит и «мёртвая душа»: проверьте каждого.",
+                              money(sum(max(g[2], g[3]) for g in ghosts)),
+                              [["Кто", "text"], ["Должность", "text"], ["Начислено", "rub"], ["Выдано", "rub"]],
+                              sorted(ghosts, key=lambda g: -max(g[2], g[3]))[:STAFF_ROWS]))
+    if back_rows:
+        signals.append(signal("bad", "Явки внесены задним числом", "Явка записана в iiko позже чем через %d часов после её начала: "
+                              "это не отметка на кассе, её внёс кто-то вручную. Спросите, кто и почему." % STAFF_BACKDATED_HOURS, None,
+                              [["Дата", "date"], ["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"], ["Ушёл", "text"], ["Когда внесли", "text"]],
+                              sorted(back_rows)[:STAFF_ROWS]))
+    rounded = [r for rows in round_rows.values() if len(rows) >= STAFF_ROUND_MIN for r in rows]
+    if rounded and len(rounded) < total_records / 2:       # если ровные почти все, iiko просто не хранит секунды
+        signals.append(signal("warn", "Время явок ровное до секунды", "Приход и уход ровно в :00 или :30, без секунд, и так от %d раз "
+                              "у одного человека. Отметка на кассе такой не бывает: похоже, явки вписаны вручную." % STAFF_ROUND_MIN, None,
+                              [["Дата", "date"], ["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"], ["Ушёл", "text"]],
+                              sorted(rounded, key=lambda r: (r[1], r[0]))[:STAFF_ROWS]))
+    sold = {}
+    for r in raw["orders"]:
+        if num(r.get("UniqOrderId.OrdersCount")) > 0:
+            sold.setdefault(person(r.get("OrderWaiter.Name")), set()).add(day(r.get("OpenDate.Typed")))
+    idle_rows = []
+    for p in people.values():
+        days_sold = sold.get(p["name"])
+        if days_sold and len(days_sold) >= 3:           # человек обычно ведёт заказы: день с явкой и без заказов заметен
+            for d in sorted(p["days"] - days_sold):
+                h = sum(r["hours"] for r in days[d]["rows"] if r["name"] == p["name"])
+                if h >= 2:
+                    idle_rows.append([d, p["name"], p["role"], round(h, 1)])
+    if idle_rows:
+        signals.append(signal("warn", "Явка есть, а заказов нет", "Сотрудник обычно ведёт заказы, а в эти дни отметился на смене, "
+                              "но не открыл ни одного. Бывает честно (стажировка, банкет, работа на раздаче), но так же выглядит "
+                              "смена, на которой человека не было.", None,
+                              [["Дата", "date"], ["Кто", "text"], ["Должность", "text"], ["Часов", "text"]], idle_rows[:STAFF_ROWS]))
+    by_role = {}
+    for p in out_people:
+        if p["per_hour"] and p["role"] and p["hours"] >= 20:
+            by_role.setdefault(p["role"], []).append(p)
+    costly = []
+    for role, ps in by_role.items():
+        if len(ps) >= 3:
+            mid = sorted(x["per_hour"] for x in ps)[len(ps) // 2]
+            costly += [[p["name"], role, p["hours"], p["accrued"], p["per_hour"], money(mid)] for p in ps if p["per_hour"] > mid * STAFF_PAY_HIGH]
+    if costly:
+        signals.append(signal("warn", "Начислено за час заметно больше, чем коллегам", "У человека на час работы начислено от %s раза "
+                              "больше, чем обычно у той же должности. Либо часов отмечено мало (работал без отметки), либо "
+                              "начислено лишнее." % str(STAFF_PAY_HIGH).replace(".", ","), None,
+                              [["Кто", "text"], ["Должность", "text"], ["Часов", "text"], ["Начислено", "rub"], ["За час", "rub"], ["Обычно за час", "rub"]],
+                              sorted(costly, key=lambda r: -r[4])[:STAFF_ROWS]))
+    unpaid = [[p["name"], p["role"], p["days"], p["hours"]] for p in out_people if p["days"] >= 3 and p["accrued"] < 1 and p["paid"] < 1]
+    if unpaid and any(p["accrued"] >= 1 for p in out_people):
+        signals.append(signal("info", "Ходит на работу, а зарплаты в iiko нет", "Явки есть, а начислений и выплат за период нет: "
+                              "зарплату платят мимо iiko или её ещё не начислили.", None,
+                              [["Кто", "text"], ["Должность", "text"], ["Дней", "text"], ["Часов", "text"]], unpaid[:STAFF_ROWS]))
+    if open_rows:
+        signals.append(signal("bad", "Уход не отмечен", "Сотрудник отметил приход, а ухода нет. Часы такой смены не посчитаны, "
+                              "и зарплата по часам за неё будет неверной, пока смену не закроют вручную.", None,
+                              [["Дата", "date"], ["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"]], sorted(open_rows)[:STAFF_ROWS]))
+    if long_rows:
+        signals.append(signal("warn", "Смены длиннее %d часов" % STAFF_LONG_HOURS, "Скорее всего, уход отметили не вовремя или "
+                              "смену закрыли на следующий день. Если оплата по часам, лишние часы оплачиваются.", None,
+                              [["Дата", "date"], ["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"], ["Ушёл", "text"], ["Часов", "text"]],
+                              sorted(long_rows, key=lambda r: -r[5])[:STAFF_ROWS]))
+    if late_rows:
+        signals.append(signal("warn", "Опоздания от %d минут" % STAFF_LATE_MIN, "Приход позже начала смены по графику iiko.", None,
+                              [["Дата", "date"], ["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"], ["Минут", "text"]],
+                              sorted(late_rows, key=lambda r: -r[4])[:STAFF_ROWS]))
+    if absent:
+        signals.append(signal("warn", "По графику должен быть, а явки нет", "Смена в графике есть, а отметки о приходе нет: "
+                              "не вышел или не отметился.", None, [["Дата", "date"], ["Кто", "text"], ["Начало по графику", "text"]],
+                              absent[:STAFF_ROWS]))
+    if short_rows:
+        signals.append(signal("info", "Смены короче %d минут" % STAFF_SHORT_MIN, "Отметился и почти сразу ушёл: обычно ошибка "
+                              "или проба отметки.", None,
+                              [["Дата", "date"], ["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"], ["Ушёл", "text"]],
+                              sorted(short_rows)[:STAFF_ROWS]))
+    loads = sorted(x["per_cook_hour"] for x in out_days if x["per_cook_hour"] is not None and x["dishes"] > 0)
+    cook_usual = loads[len(loads) // 2] if len(loads) >= 5 else None
+    if cook_usual:
+        slack = [[x["date"], x["weekday"], x["cooks"], x["cook_hours"], x["dishes"], str(x["per_cook_hour"]).replace(".", ",")]
+                 for x in out_days if x["per_cook_hour"] is not None and x["per_cook_hour"] < cook_usual * COOK_LOW]
+        if slack:
+            signals.append(signal("warn", "Поваров много, а блюд мало", "В эти дни на час работы повара кухня отдала заметно меньше блюд, "
+                                  "чем обычно (%s). Либо день был пустой и людей вышло слишком много, либо кто-то из отмеченных "
+                                  "не работал: сверьте с камерами, кто был на кухне." % str(cook_usual).replace(".", ","), None,
+                                  [["Дата", "date"], ["День", "text"], ["Поваров", "text"], ["Часов поваров", "text"], ["Блюд", "text"], ["Блюд на час повара", "text"]],
+                                  slack[:STAFF_ROWS]))
+    signals.sort(key=lambda x: {"bad": 0, "warn": 1, "info": 2}[x["level"]])
+    total_hours = sum(x["hours"] for x in out_days)
+    total_rev = sum(x["revenue"] for x in out_days if x["hours"] >= 1)
+    worked = [x for x in out_days if x["per_hour"] is not None and x["revenue"] > 0]
+    advice = []
+    if len(worked) >= 5:
+        avg = total_rev / total_hours
+        low = min(worked, key=lambda x: x["per_hour"])
+        if low["per_hour"] < avg * WEAK_DAY:
+            advice.append("%s (%s): на час работы пришлось %s выручки при обычных %s. В такие дни людей в смене больше, чем "
+                          "нужно: сверьте график с выручкой по дням недели." %
+                          (datetime.date.fromisoformat(low["date"]).strftime("%d.%m"), low["weekday"], rub(low["per_hour"]), rub(avg)))
+    if not raw["attendance"]:
+        advice.append("За период в iiko нет ни одной явки. Похоже, сотрудники не отмечают приход и уход: проверьте, что в "
+                      "настройках iiko включено открытие личной смены и что на кассе это делают.")
+    return {"days": out_days, "people": out_people, "signals": signals, "advice": advice, "has_schedule": bool(raw["schedule"]), "cook_usual": cook_usual,
+            "period": {"from": d_from.isoformat(), "to": d_to.isoformat(), "days": len(out_days)},
+            "total": {"people": sum(1 for p in out_people if p["days"]), "accrued": money(sum(p["accrued"] for p in out_people)),
+                      "paid": money(sum(p["paid"] for p in out_people)), "hours": round(total_hours, 1), "shifts": sum(len(x["rows"]) for x in out_days),
+                      "per_hour": money(total_rev / total_hours) if total_hours >= 1 else None}}
+
+
 class Finance:
     """Отчёты держим только в памяти: на диск финансы не попадают."""
 
@@ -1196,6 +1495,19 @@ class Finance:
             raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
         return self.cached(("kitchen", d_from, d_to), refresh,
                            lambda: kitchen_of(self.server.session(lambda k: fetch_kitchen(self.server, k, d_from, d_to)), d_from, d_to))
+
+    def staff(self, d_from, d_to, refresh=False):
+        """Явки сотрудников по дням (не длиннее MAX_DAYS)."""
+        if d_from > d_to:
+            d_from, d_to = d_to, d_from
+        d_to = min(d_to, self.today())
+        d_from = min(d_from, d_to)
+        if (d_to - d_from).days + 1 > MAX_DAYS:
+            raise FinanceError("Слишком длинный период: не больше %d дней." % MAX_DAYS)
+        now = datetime.datetime.now(self.server.tz).replace(tzinfo=None)
+        return self.cached(("staff", d_from, d_to), refresh,
+                           lambda: staff_of(self.server.session(lambda k: fetch_staff(self.server, k, d_from, d_to)),
+                                            d_from, d_to, now, self.server.tz))
 
     def cached(self, key, refresh, make):
         with self.lock:

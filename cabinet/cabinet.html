@@ -292,14 +292,14 @@ function finRange(kind) {
 }
 async function showFinance(refresh) {
   if (!finPeriod) finPeriod = finRange(localGet("finp") || "prevmonth");
-  if (!finMode) finMode = localGet("finm") === "kitchen" ? "kitchen" : "money";
+  if (!finMode) finMode = ["kitchen", "staff"].includes(localGet("finm")) ? localGet("finm") : "money";
   const seq = ++finSeq;
   cur = null;
   app.classList.add("wide");
   const pick = FIN_PERIODS.find(([k]) => finRange(k).join() === finPeriod.join());
   app.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center"><h1>Финансы</h1>
       <button class="small" id="back">К ресторанам</button></div>
-    <div class="chips">${[["money", "Деньги и итоги"], ["kitchen", "Кухня по цехам"]].map(([k, n]) => `<span class="chip ${finMode === k ? "on" : ""}" data-m="${k}">${n}</span>`).join("")}</div>
+    <div class="chips">${[["money", "Деньги и итоги"], ["kitchen", "Кухня по цехам"], ["staff", "Явки и зарплата"]].map(([k, n]) => `<span class="chip ${finMode === k ? "on" : ""}" data-m="${k}">${n}</span>`).join("")}</div>
     <div class="card"><div class="chips">${FIN_PERIODS.map(([k, n]) => `<span class="chip ${pick && pick[0] === k ? "on" : ""}" data-p="${k}">${n}</span>`).join("")}</div>
       <form id="fp" class="row"><label>С<input type="date" name="from" value="${finPeriod[0]}" required></label>
         <label>По<input type="date" name="to" value="${finPeriod[1]}" required></label><button>Показать</button></form>
@@ -312,14 +312,41 @@ async function showFinance(refresh) {
   app.querySelectorAll("[data-p]").forEach(c => c.onclick = () => { localSet("finp", c.dataset.p); finPeriod = finRange(c.dataset.p); showFinance(); });
   document.getElementById("fp").onsubmit = ev => { ev.preventDefault(); const f = fdata(ev.target); localSet("finp", ""); finPeriod = [f.from, f.to]; showFinance(); };
   let r;
-  try { r = await api("GET", `finance${finMode === "kitchen" ? "/kitchen" : ""}?from=${finPeriod[0]}&to=${finPeriod[1]}${refresh ? "&refresh=1" : ""}`); }
+  try { r = await api("GET", `finance${finMode === "money" ? "" : "/" + finMode}?from=${finPeriod[0]}&to=${finPeriod[1]}${refresh ? "&refresh=1" : ""}`); }
   catch (e) { if (seq === finSeq) document.getElementById("pane").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`; return; }
   if (seq !== finSeq || !document.getElementById("fupd")) return;      // пока читали, выбрали другой период или ушли со страницы
   finData = r;
   if (refresh) toast("Данные обновлены из iiko");
   const upd = new Date(r.updated * 1000).toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   document.getElementById("fupd").textContent = `Данные iiko на ${upd}. Обновляются раз в 10 минут.`;
-  document.getElementById("pane").innerHTML = finMode === "kitchen" ? kitchenView(r) : financeView(r);
+  document.getElementById("pane").innerHTML = finMode === "kitchen" ? kitchenView(r) : finMode === "staff" ? staffView(r) : financeView(r);
+}
+function staffView(r) {
+  const n1 = v => v === null || v === undefined ? "—" : String(v).replace(".", ","), t = r.total;
+  const money = v => v === null || v === undefined ? "—" : rub(v);
+  const signals = r.signals.map(s => `<details class="sig"${s.level === "bad" ? " open" : ""}>
+      <summary><span><i class="dot ${s.level}"></i><b>${esc(s.title)}</b> <span class="muted">${s.rows_total}</span></span>${s.sum !== null ? `<span class="sum">${rub(s.sum)}</span>` : ""}</summary>
+      <div><span class="muted">${esc(s.text)}</span>${s.rows.length ? finTable(s.cols, s.rows) : ""}
+        ${s.rows_total > s.rows.length ? `<span class="muted">Показано ${s.rows.length} из ${s.rows_total}.</span>` : ""}</div></details>`).join("");
+  const dayRows = x => finTable([["Кто", "text"], ["Должность", "text"], ["Пришёл", "text"], ["Ушёл", "text"], ["Часов", "text"], ...(r.has_schedule ? [["Опоздание, мин", "text"]] : [])],
+    x.rows.map(w => [w.name, w.role, w.in, w.out || w.state, w.out ? n1(w.hours) : "—", ...(r.has_schedule ? [w.late > 0 ? w.late : ""] : [])]), "Явок нет.");
+  const days = r.days.map(x => `<details class="art"><summary><span><b>${dmy(x.date)}</b> <span class="muted">${x.weekday} · ${x.people} чел. · ${n1(x.hours)} ч${x.cooks ? ` · поваров ${x.cooks}, блюд ${x.dishes}` : ""}${x.open ? ` · <span class="bad">без ухода: ${x.open}</span>` : ""}</span></span>
+      <span class="sum">${x.per_hour === null ? "—" : rub(x.per_hour) + "/ч"}</span></summary><div class="inner">${dayRows(x)}</div></details>`).join("");
+  return `<div class="stats">
+      <div class="stat"><b>${t.people}</b><span class="muted">человек выходили</span></div>
+      <div class="stat"><b>${n1(t.hours)} ч</b><span class="muted">отработано, смен: ${t.shifts}</span></div>
+      <div class="stat"><b>${rub(t.accrued)}</b><span class="muted">начислено, выдано ${rub(t.paid)}</span></div></div>
+    <div class="card"><h2>Что проверить</h2>
+      <p class="note muted">Это не доказательства, а повод посмотреть: у каждого пункта бывает честное объяснение. Проверяется сверкой с камерами в отмеченные дни.</p>
+      ${signals || `<p class="muted">Подозрительного в явках и зарплате не видно.</p>`}
+      ${r.advice.length ? `<ol style="margin:0;padding-left:20px">${r.advice.map(a => `<li>${esc(a)}</li>`).join("")}</ol>` : ""}
+      <p class="muted" style="margin:0">iiko не сообщает, как сделана отметка: отпечатком, картой или кодом. Поэтому ручные явки ищем по косвенным признакам: внесены задним числом или время ровное до секунды.${r.has_schedule ? "" : " График смен в iiko не ведётся: опоздания и прогулы не считаются."}</p></div>
+    <div class="card"><h2>Зарплата и выходы по людям</h2>
+      ${finTable([["Кто", "text"], ["Должность", "text"], ["Дней", "text"], ["Часов", "text"], ["Начислено", "rub"], ["Выдано", "rub"], ["За выход", "text"], ["За час", "text"], ["Опозданий", "text"]],
+        r.people.map(p => [p.name, p.role, p.days, n1(p.hours), p.accrued, p.paid, money(p.per_day), money(p.per_hour), p.late || ""]), "Нет ни явок, ни начислений.")}
+      <p class="muted" style="margin:0">Начислено — оклад, часы, премии и мотивация минус штрафы за период; выдано — выплаты и авансы. Оклады iiko начисляет в последний день месяца, поэтому сравнивать лучше за целый прошлый месяц.</p></div>
+    <div class="card"><h2>По дням</h2>${days}
+      <p class="muted" style="margin:0">Справа — выручка на час работы всех, кто был в смене.${r.cook_usual ? ` Обычно на час повара кухня отдаёт ${n1(r.cook_usual)} блюд.` : ""}</p></div>`;
 }
 function kitchenView(r) {
   if (!r.places.length) return `<div class="card"><p class="muted">За этот период продаж нет.</p></div>`;
