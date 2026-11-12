@@ -384,8 +384,15 @@ LISTEN_AGAIN = "Слушаю вас."
 # Звучит, только если ответа нет дольше THINK_DELAY_S (правила отвечают за сотые доли секунды — им фраза не нужна).
 # Фразы идут по очереди, у каждого стола своя очередь; озвучены один раз и лежат в кэше (бесплатно).
 # THINK_DELAY_S=0 в /etc/waiter/env — выключить.
+# короткие (~1 с) — когда ответит быстрая Pro 5.1; длинные (~2,5 с) — когда лёгкая модель (она думает дольше)
 THINK_PHRASES = ("Одну секундочку, я поищу.", "Так, дайте подумать.", "Одну минутку, загляну в меню.",
                  "Секунду, сейчас подскажу.", "Хороший вопрос, секунду.", "Сейчас посмотрю.")
+THINK_PHRASES_LONG = ("Одну секундочку, загляну в меню и всё вам расскажу.",
+                      "Хороший вопрос. Дайте мне минутку, я посмотрю, что у нас есть.",
+                      "Минутку, сверюсь с меню, чтобы ничего не напутать.",
+                      "Так, сейчас подумаю. Одну секундочку, пожалуйста.",
+                      "Сейчас всё посмотрю, буквально одну минутку.",
+                      "Дайте подумать секундочку, сейчас подскажу.")
 THINK_DELAY_S = float(os.environ.get("THINK_DELAY_S", "0.6"))
 THINK_SKIP = {"hello", "thanks", "bye", "goodbye", "decline", "complaint", "review", "review_wait", "sound_check",
               "tech", "about"}
@@ -2495,12 +2502,14 @@ def free_known(heard, before, sess):
     return known
 
 
-async def think_aloud(ws, table, think):
-    """Через THINK_DELAY_S без ответа модели — короткая фраза «Секунду, сейчас подскажу» (по очереди, без повторов)."""
+async def think_aloud(ws, table, think, long_=False):
+    """Через THINK_DELAY_S без ответа модели — фраза «Секунду, сейчас подскажу» (по очереди, без повторов).
+    long_: отвечает лёгкая модель, она думает дольше — фраза длиннее."""
     await asyncio.sleep(THINK_DELAY_S)
-    i = _think_next.get(table, random.randrange(len(THINK_PHRASES)))
-    _think_next[table] = (i + 1) % len(THINK_PHRASES)
-    think["said"] = THINK_PHRASES[i]
+    phrases, k = (THINK_PHRASES_LONG, (table, "long")) if long_ else (THINK_PHRASES, table)
+    i = _think_next.get(k, random.randrange(len(phrases)))
+    _think_next[k] = (i + 1) % len(phrases)
+    think["said"] = phrases[i]
     try:
         await speak(ws, think["said"])
     except Exception as err:      # обрыв связи и т. п.: ответ всё равно уйдёт обычным путём
@@ -2852,7 +2861,9 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         filler = None
         if src == "voice" and not dry and THINK_DELAY_S > 0 and USE_TTS and yandex.enabled and \
                 reply.intent not in THINK_SKIP and len(words(heard)) >= 3:
-            filler = asyncio.create_task(think_aloud(ws, table, think))
+            # три ступени: ступень известна до вызова модели — лёгкой (дольше) длинная фраза, Pro короткая
+            long_ = chat_key == "free3" and free_tier(heard, reply, before)[0] == "lite"
+            filler = asyncio.create_task(think_aloud(ws, table, think, long_))
         try:
             done = await step(heard, reply, state, before, sess, chat_key)
         finally:
