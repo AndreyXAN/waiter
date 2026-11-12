@@ -22,6 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import brain            # noqa: E402
 import chef             # noqa: E402
+import invoice          # noqa: E402
 import speech           # noqa: E402
 import stock            # noqa: E402
 
@@ -56,7 +57,10 @@ class Client:
         elif body is not None:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
-        c.request(method, "/chef/api/" + path, body=data, headers=h)
+        try:
+            c.request(method, "/chef/api/" + path, body=data, headers=h)
+        except (BrokenPipeError, ConnectionResetError):
+            pass          # сервер отказал большому запросу, не дочитав его: ответ уже отправлен, читаем его
         r = c.getresponse()
         payload = r.read()
         sc = r.getheader("Set-Cookie")
@@ -187,8 +191,11 @@ class FakeIiko:
         if path == "/v2/reports/olap":
             body = json.loads(req.data)
             assert body["reportType"] == "TRANSACTIONS" and body["filters"]["Account.Name"]["values"] == ["Склад кухня"]
-            assert not any("sum" in f.lower() for f in body["aggregateFields"]), "шефу суммы не нужны"
             rows = body["groupByRowFields"]
+            if "Sum.Incoming" in body["aggregateFields"]:      # прошлые цены: только для приёма накладных
+                assert body["filters"]["TransactionType"]["values"] == ["INVOICE"] and "Document" in rows
+                return io.BytesIO(json.dumps({"data": PRICES}).encode())
+            assert not any("sum" in f.lower() for f in body["aggregateFields"]), "шефу суммы не нужны"
             if "Document" in rows:
                 want = body["filters"]["Product.Name"]["values"]
                 return io.BytesIO(json.dumps({"data": [r for r in product_moves() if r["Product.Name"] in want]}).encode())
@@ -199,6 +206,82 @@ class FakeIiko:
                 return io.BytesIO(json.dumps({"data": purchase_moves()}).encode())
             return io.BytesIO(json.dumps({"data": MOVES}).encode())
         raise AssertionError("неизвестный адрес " + path)
+
+
+def price(pid, days, who, doc, qty, total):
+    return {"Product.Id": pid, "DateTime.DateTyped": ago(days), "Counteragent.Name": who, "Document": doc,
+            "Amount.In": qty, "Sum.Incoming": total}
+
+
+# прошлые приходы с суммами (данные выдуманные): судак у ИП Рыбак был по 500 за кг, сливки у ООО Молоко по 150 за литр
+PRICES = [price("p-sudak", 40, "ООО Старый", "11", 3, 1200), price("p-sudak", 7, "ИП Рыбак", "12", 5, 2500),
+          price("p-cream", 10, "ООО Молоко", "5", 10, 1500)]
+BILL = """ВИД: счёт
+ПОСТАВЩИК: ИП Рыбак Иван Иванович
+ИНН: 123456789012
+НОМЕР: 77
+ДАТА: 9 ноября 2026 г.
+ИТОГО: 4 460,00
+СТРОКИ:
+1 | 501 | Судак охл ВЕС | 5,000 | кг | 550,00 | | 2 750,00 |
+2 | 502 | Сливки кулинарные 33% 1л/шт | 6 | шт | 160,00 | | 960,00 | 5 шт
+3 | 503 | Соус неведомый 500гр/уп | 3 | шт | 250,00 | | 750,00 |"""
+UPD = """ВИД: УПД
+ПОСТАВЩИК: ИП Рыбак Иван Иванович
+ИНН: 123456789012
+НОМЕР: УПД-9
+ДАТА: 08.11.2026
+ИТОГО: 4 460,00
+СТРОКИ:
+1 | 501 | Судак охл ВЕС | 5,000 | кг | 500,00 | 2 500,00 | 2 750,00 |
+2 | 502 | Сливки кулинарные 33% 1л/шт | 6,000 | шт | 145,45 | 872,73 | 960,00 | 5 шт
+3 | 503 | Соус неведомый 500гр/уп | 3,000 | шт | 227,27 | 681,82 | 750,00 |"""
+UPD_TAIL = """ВИД: упд
+ПОСТАВЩИК:
+ИНН:
+НОМЕР: УПД-9
+ДАТА: 08.11.2026
+ИТОГО: 4 460,00
+СТРОКИ:
+3 | 503 | Соус неведомый 500гр/уп | 3,000 | шт | 227,27 | 681,82 | 750,00 |"""
+
+
+def photo(text):
+    """«Фото» листа для проверки: заголовок JPEG и текст, который вернёт подставной OCR."""
+    return b"\xff\xd8\xff" + text.encode()
+
+
+class FakeOcr:
+    """Подставной Yandex Vision OCR: отдаёт текст, зашитый в «фото», и таблицу (номера строк строками, как в ответе)."""
+
+    def __init__(self):
+        self.models = []
+        self.down = False
+
+    def __call__(self, req, timeout=None, **kw):
+        assert req.full_url == invoice.OCR_URL and req.get_header("Authorization") == "Api-Key ключ"
+        if self.down:
+            raise urllib.error.HTTPError(req.full_url, 403, "err", {}, io.BytesIO(b"Permission denied"))
+        body = json.loads(req.data)
+        self.models.append(body["model"])
+        import base64
+        text = base64.b64decode(body["content"])[3:].decode()
+        cells = [{"rowIndex": str(r), "columnIndex": str(c), "text": t.strip()}
+                 for r, line in enumerate(text.splitlines()) for c, t in enumerate(line.split("|")) if "|" in line]
+        return io.BytesIO(json.dumps({"result": {"textAnnotation": {"fullText": text, "tables": [{"cells": cells}]}}}).encode())
+
+
+class FakeInvoiceLLM:
+    """Подставная модель для накладных: «переписывает» лист — отдаёт то, что было на «фото»."""
+
+    def __init__(self):
+        self.broken = False
+
+    def _call_sync(self, system, user, max_tokens, temperature, model=None, timeout=None):
+        assert system == invoice.SYSTEM
+        if self.broken:
+            raise OSError("нет связи")
+        return "<think>читаю</think>\n" + user.split("ТЕКСТ ЛИСТА:\n", 1)[1].split("\n\nТАБЛИЦА:", 1)[0]
 
 
 class FakeLLM:
@@ -612,6 +695,155 @@ def check_moves(boss, stranger, fake):
     st, r = boss.call("POST", "ask", {"question": "давай напишем закупку на 5 дней"})
     check(st == 200 and r["type"] == "purchase" and r["purchase"]["cover"] == 5, "без ИИ: закупка и срок")
     chef.BRAIN = old
+    check_invoices(boss, stranger, fake)
+
+
+def wait_read(who, iid):
+    import time
+    for _ in range(100):
+        st, r = who.call("GET", "invoice?id=%d" % iid)
+        if st != 200 or r["state"] != "reading":
+            return st, r
+        time.sleep(0.05)
+    return st, r
+
+
+def shoot(who, pages):
+    st, r = who.call("POST", "invoice/new", {})
+    iid = r["id"]
+    for n, text in enumerate(pages, 1):
+        who.call("POST", "invoice/page?id=%d&n=%d&copy=orig" % (iid, n), raw=photo(text) + b"\x00" * 1200)
+        who.call("POST", "invoice/page?id=%d&n=%d&copy=read" % (iid, n), raw=photo(text))
+    who.call("POST", "invoice/read", {"id": iid})
+    return iid, wait_read(who, iid)[1]
+
+
+def check_invoices(boss, stranger, fake):
+    print("Накладные по фото: разбор листа")
+    check(invoice.number("1 240,00") == 1240.0 and invoice.number("2,968") == 2.968 and invoice.number("12.000") == 12.0
+          and invoice.number("1.863,64") == 1863.64 and invoice.number("нет") is None, "числа с листа: пробелы, запятые, точки")
+    check(invoice.iso_date("9 ноября 2026 г.") == "2026-11-09" and invoice.iso_date("06.11.26") == "2026-11-06"
+          and invoice.iso_date("2026-11-08") == "2026-11-08" and invoice.iso_date("31.02.2026") == "", "даты: словами, коротко, из поля даты")
+    check(invoice.factor_guess("Сыр тёртый 500гр/уп", "шт", "кг") == (0.5, True)
+          and invoice.factor_guess("Жир фритюрный 7,5 л/уп", "шт", "л") == (7.5, True)
+          and invoice.factor_guess("Яйцо куриное 180шт/кор", "кор", "шт") == (180.0, True)
+          and invoice.factor_guess("Соус соевый 20л/уп", "кг", "л") == (1.0, False)
+          and invoice.factor_guess("Судак", "кг", "кг") == (1.0, True), "единицы: фасовка из названия, литры и килограммы под вопросом")
+    sh = invoice.parse_sheet(UPD, UPD)
+    check(sh["kind"] == "упд" and sh["inn"] == "123456789012" and sh["date"] == "2026-11-08" and sh["total"] == 4460.0
+          and len(sh["rows"]) == 3 and not any(r["flags"] for r in sh["rows"]), "УПД: шапка и строки, арифметика сошлась")
+    check(sh["rows"][1]["gross"] == 960.0 and sh["rows"][1]["net"] == 872.73 and sh["rows"][1]["note"] == "5 шт", "УПД: сумма с НДС и пометка от руки")
+    bad = invoice.parse_sheet(BILL.replace("550,00", "560,00"), BILL)
+    check(set(bad["rows"][0]["flags"]) == {"digits", "math"}, "цифра, которой нет на листе, и несошедшаяся строка помечены")
+    one = invoice.merge([invoice.parse_sheet(BILL, BILL), invoice.parse_sheet(UPD, UPD)])
+    check(one["kind"] == "упд" and one["number"] == "УПД-9" and one["date"] == "2026-11-08" and len(one["rows"]) == 3
+          and one["notes"] and not one["warns"], "счёт и УПД на одну поставку: один приход, номер и дата из УПД, сверено со счётом")
+    part = invoice.merge([invoice.parse_sheet(UPD_TAIL, UPD_TAIL), invoice.parse_sheet(BILL, BILL)])
+    check(len(part["rows"]) == 3 and part["number"] == "УПД-9" and "не хватает листа" in part["warns"][0], "у УПД нет первого листа: строки из счёта и предупреждение")
+    twice = invoice.merge([invoice.parse_sheet(UPD, UPD), invoice.parse_sheet(UPD, UPD)])
+    check(len(twice["rows"]) == 3, "один лист, снятый дважды, строки не двоит")
+    check(invoice.merge([]) is None, "без листов накладной нет")
+
+    print("Накладные по фото: экран шефа")
+    ocr, model = FakeOcr(), FakeInvoiceLLM()
+    chef.READER = invoice.Reader([("модель", model, "m")], env={"YC_API_KEY": "ключ", "YC_FOLDER_ID": "папка"},
+                                 log=lambda *a: None, opener=ocr)
+    st, r = boss.call("GET", "me")
+    check(st == 200 and r["invoices"] is True, "кабинет знает про накладные")
+    st, _ = stranger.call("GET", "invoices")
+    check(st == 401, "без входа накладные закрыты")
+    st, r = boss.call("POST", "invoice/new", {})
+    first = r["id"]
+    st, r = boss.call("POST", "invoice/read", {"id": first})
+    check(st == 400, "без фото читать нечего")
+    st, r = boss.call("POST", "invoice/page?id=%d&n=2&copy=orig" % first, raw=photo(BILL) + b"\x00" * 1200)
+    check(st == 400, "листы добавляются по порядку")
+    st, r = boss.call("POST", "invoice/page?id=%d&n=1&copy=read" % first, raw=b"not a photo " * 300)
+    check(st == 400, "не фото отклонено")
+    boss.call("POST", "invoice/delete", {"id": first})
+    fake.paths.clear()
+    iid, r = shoot(boss, [BILL, UPD])
+    v = r.get("view") or {}
+    check(r["state"] == "draft" and r["pages"] == 2 and v.get("kind") == "УПД" and v.get("number") == "УПД-9", "два листа прочитаны в один приход")
+    check(ocr.models == ["table", "table"], "лист, где всё сошлось, читается одним проходом")
+    check(v["supplier"] == "ИП Рыбак" and v["supplier_how"] == "guess" and "ООО Молоко" in v["vendors"], "поставщик iiko подобран по названию и помечен")
+    rows = {x["i"]: x for x in v["rows"]}
+    check(rows[0]["product"] == "Судак" and rows[0]["how"] == "guess" and rows[0]["price"] == 550.0, "товар подобран по названию, цена с НДС")
+    check(rows[0]["cmp"] == {"old": 500.0, "date": ago(7)[:10], "pct": 10.0, "level": "red"} and v["red"] == 1, "цена выросла на 10% против прошлого прихода от этого поставщика: красным")
+    check(rows[1]["product"] == "Сливки кулинарные" and rows[1]["iiko_qty"] == 6 and rows[1]["iiko_unit"] == "л" and "note" in rows[1]["flags"]
+          and rows[1]["cmp"] is None, "штуки по литру пересчитаны в литры; пометка от руки спрошена; чужого поставщика не сравниваем")
+    check(rows[2]["product"] == "" and v["blockers"] and v["total"] == 4460.0, "незнакомый товар: накладную передать нельзя")
+    st, _ = boss.call("POST", "invoice/send", {"id": iid})
+    check(st == 400, "без товара iiko в строке не отправить")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "row": {"i": 1, "product": "Сливки кулинарные", "qty": 5, "gross": 960, "ok": True}})
+    x = r["view"]["rows"][1]
+    check(st == 200 and x["qty"] == 5 and x["gross"] == 800.0 and x["iiko_qty"] == 5 and x["flags"] == [] and x["how"] == "chef",
+          "пришло меньше: сумма пересчитана по цене листа, строка подтверждена")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "row": {"i": 2, "product": "Выдуманный товар"}})
+    check(st == 400, "товара не из iiko выбрать нельзя")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "row": {"i": 2, "product": "сахар - песок", "qty": 3, "iiko_qty": 3, "gross": 750, "ok": True}})
+    x = r["view"]["rows"][2]
+    check(st == 200 and x["product"] == "Сахар - песок" and x["iiko_qty"] == 1.5 and x["price"] == 500.0, "товар выбран шефом, 3 уп по 500 г = 1,5 кг")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "row": {"i": 2, "iiko_qty": 3}})
+    check(r["view"]["rows"][2]["iiko_qty"] == 3 and r["view"]["rows"][2]["price"] == 250.0, "количество в iiko шеф поправил сам")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "number": "12"})
+    check(any("уже есть в iiko" in w for w in r["view"]["warns"]), "накладная с таким номером от поставщика уже в iiko: предупреждение")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "number": "УПД-9", "date": "2026-11-09", "supplier": "ИП Рыбак"})
+    check(r["view"]["date"] == "2026-11-09" and r["view"]["supplier_how"] == "chef" and not r["view"]["blockers"], "шапка поправлена, поставщик подтверждён")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "add": {"name": "Лёд", "qty": 2, "unit": "кг", "gross": 100}})
+    check(len(r["view"]["rows"]) == 4 and r["view"]["blockers"], "строка, добавленная шефом")
+    st, r = boss.call("POST", "invoice/edit", {"id": iid, "row": {"i": 3, "skip": True}})
+    check(r["view"]["rows"][3]["skip"] and r["view"]["total"] == 4300.0 and not r["view"]["blockers"], "строку можно не вносить")
+    st, r = boss.call("POST", "invoice/send", {"id": iid})
+    k = r.get("iiko") or {}
+    check(st == 200 and r["state"] == "ready" and k["conducted"] is False and k["store"] == "Склад кухня" and k["supplier"] == "ИП Рыбак"
+          and k["sum"] == 4300.0 and [(i["product_id"], i["amount"], i["sum"]) for i in k["items"]]
+          == [("p-sudak", 5, 2750.0), ("p-cream", 5, 800.0), ("p-sugar", 3, 750.0)], "готовая накладная: что уйдёт в iiko, без проведения")
+    check(fake.paths and all(p in stock.READ_ONLY_PATHS for p in fake.paths), "в iiko ничего не записано: только чтение")
+    st, _ = boss.call("POST", "invoice/edit", {"id": iid, "number": "1"})
+    check(st == 409, "готовую накладную править нельзя, пока её не вернули")
+    st, _ = boss.call("POST", "invoice/delete", {"id": iid})
+    check(st == 409, "готовую накладную не удалить")
+    st, r = boss.call("GET", "invoices")
+    check(st == 200 and [(i["id"], i["state"], i["supplier"], i["total"]) for i in r["invoices"]] == [(iid, "ready", "ИП Рыбак", 4300.0)], "история накладных")
+    c = http.client.HTTPConnection("127.0.0.1", boss.port, timeout=30)
+    c.request("GET", "/chef/api/invoice/photo?id=%d&n=2" % iid, headers={"Cookie": boss.cookie})
+    resp = c.getresponse()
+    body = resp.read()
+    c.close()
+    check(resp.status == 200 and body == photo(UPD) + b"\x00" * 1200 and resp.getheader("Content-Type") == "image/jpeg", "исходное фото хранится и открывается из истории")
+    st, _ = stranger.call("GET", "invoice/photo?id=%d&n=1" % iid)
+    check(st == 401, "фото без входа не отдаётся")
+    st, r = boss.call("GET", "invoice/catalog")
+    check(st == 200 and {"name": "Лайм", "unit": "кг"} in r["catalog"] and not any(p["name"] == "Тирамису" for p in r["catalog"]), "для выбора — вся номенклатура товаров, без блюд")
+
+    print("Накладные по фото: память и сбои")
+    iid2, r = shoot(boss, [UPD])
+    v = r["view"]
+    check(v["supplier"] == "ИП Рыбак" and v["supplier_how"] == "known", "поставщик запомнен по ИНН")
+    check([x["how"] for x in v["rows"]] == ["guess", "known", "known"] and v["rows"][2]["iiko_qty"] == 3, "подтверждённые шефом товары и пересчёт запомнены, неподтверждённый — нет")
+    st, r = boss.call("POST", "invoice/reopen", {"id": iid})
+    check(st == 200 and r["state"] == "draft", "готовую накладную можно вернуть на правку")
+    st, r = boss.call("POST", "invoice/delete", {"id": iid2})
+    check(st == 200 and not os.path.exists(os.path.dirname(chef.photo_path(iid2, 1))), "черновик удаляется вместе с фото")
+    model.broken = True
+    iid3, r = shoot(boss, [BILL])
+    check(r["state"] == "error" and "ИИ не ответил" in r["error"], "ИИ не ответил: понятная ошибка, фото на месте")
+    model.broken = False
+    st, _ = boss.call("POST", "invoice/read", {"id": iid3})
+    r = wait_read(boss, iid3)[1]
+    check(r["state"] == "draft" and r["view"]["kind"] == "Счёт на оплату" and r["view"]["number"] == "77", "повторное чтение; один счёт без накладной тоже принимается")
+    ocr.down = True
+    iid4, r = shoot(boss, [BILL])
+    check(r["state"] == "error" and "403" in r["error"], "распознавание текста недоступно: причина показана")
+    ocr.down = False
+    old, chef.CACHE = chef.CACHE, False
+    st, r = boss.call("GET", "invoice?id=%d" % iid3)
+    check(st == 200 and "iiko" in r["view"]["warns"][0] and r["view"]["rows"][0]["product"] == "", "без iiko лист всё равно прочитан, товары не подставлены")
+    chef.CACHE = old
+    with open(os.path.join(HERE, "chef.html"), encoding="utf-8") as f:
+        page = f.read()
+    check("Накладная по фото" in page and 'capture="environment"' in page and "invoice/send" in page, "на странице есть экран накладных с камерой")
 
 
 if __name__ == "__main__":

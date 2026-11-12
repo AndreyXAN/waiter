@@ -40,6 +40,11 @@ import brain
 import speech
 import stock
 
+try:
+    import invoice          # приём накладных по фото; файл новый — на первой выкатке его может ещё не быть
+except ImportError:
+    invoice = None
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOST = os.environ.get("CHEF_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CHEF_PORT", "8790"))
@@ -56,11 +61,13 @@ EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 LOGIN_FAILS = {}            # ip или почта -> [время неудачных попыток]
 LOGIN_LIMIT = (10, 900)     # не больше 10 неудачных попыток за 15 минут
 REFRESH_GAP = 60            # «Обновить» не чаще раза в минуту: каждый поход в iiko занимает лицензию
+READ_STALE = 600            # чтение накладной дольше 10 минут — служба перезапускалась, можно читать заново
 MAX_PRODUCTS = 4            # движения и разбор — не больше 4 товаров за раз, иначе просим уточнить
 
 db = None
 CACHE = None                # остатки iiko (только чтение); из окружения, проверка подставляет свой
 BRAIN = None
+READER = None               # чтение накладных по фото (invoice.Reader); проверка подставляет свой
 RECOGNIZE = speech.recognize
 last_refresh = [0.0]
 classifying = threading.Lock()
@@ -100,6 +107,13 @@ CREATE TABLE IF NOT EXISTS kinds (product_id TEXT PRIMARY KEY, name TEXT NOT NUL
 CREATE TABLE IF NOT EXISTS asks (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, user_id INTEGER, question TEXT NOT NULL,
                                  voice INTEGER NOT NULL DEFAULT 0, model TEXT NOT NULL DEFAULT '', found INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS purchases (user_id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS invoices (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, user_id INTEGER NOT NULL, state TEXT NOT NULL,
+                                     supplier TEXT NOT NULL DEFAULT '', number TEXT NOT NULL DEFAULT '',
+                                     doc_date TEXT NOT NULL DEFAULT '', total REAL NOT NULL DEFAULT 0,
+                                     pages INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '{}');
+CREATE TABLE IF NOT EXISTS inv_links (supplier TEXT NOT NULL, item TEXT NOT NULL, product_id TEXT NOT NULL,
+                                      factor REAL NOT NULL DEFAULT 1, updated INTEGER NOT NULL, PRIMARY KEY (supplier, item));
+CREATE TABLE IF NOT EXISTS inv_vendors (supplier TEXT PRIMARY KEY, vendor TEXT NOT NULL, updated INTEGER NOT NULL);
 """
 
 
@@ -201,6 +215,35 @@ class Db:
         self.run("INSERT INTO purchases (user_id, ts, data) VALUES (?, ?, ?) ON CONFLICT(user_id) DO UPDATE SET "
                  "ts = excluded.ts, data = excluded.data", uid, int(time.time()), json.dumps(data, ensure_ascii=False))
 
+    # ---- накладные по фото: сама накладная, связки «товар поставщика -> товар iiko», «поставщик на бумаге -> в iiko»
+    def invoice(self, iid):
+        r = self.one("SELECT * FROM invoices WHERE id = ?", iid)
+        if r:
+            r["data"] = json.loads(r["data"])
+        return r
+
+    def new_invoice(self, uid):
+        return self.run("INSERT INTO invoices (ts, user_id, state) VALUES (?, ?, 'new')", int(time.time()), uid).lastrowid
+
+    def save_invoice(self, iid, data, **cols):
+        sets = "".join(", %s = ?" % k for k in cols)
+        self.run("UPDATE invoices SET data = ?%s WHERE id = ?" % sets, json.dumps(data, ensure_ascii=False), *cols.values(), iid)
+
+    def links(self):
+        return {(r["supplier"], r["item"]): r for r in self.all("SELECT * FROM inv_links")}
+
+    def vendor_links(self):
+        return {r["supplier"]: r["vendor"] for r in self.all("SELECT supplier, vendor FROM inv_vendors")}
+
+    def learn(self, supplier, vendor, rows):
+        now = int(time.time())
+        self.run("INSERT INTO inv_vendors (supplier, vendor, updated) VALUES (?, ?, ?) ON CONFLICT(supplier) DO UPDATE SET "
+                 "vendor = excluded.vendor, updated = excluded.updated", supplier, vendor, now)
+        for item, pid, factor in rows:
+            self.run("INSERT INTO inv_links (supplier, item, product_id, factor, updated) VALUES (?, ?, ?, ?, ?) "
+                     "ON CONFLICT(supplier, item) DO UPDATE SET product_id = excluded.product_id, factor = excluded.factor, "
+                     "updated = excluded.updated", supplier, item, pid, factor, now)
+
 
 class ApiError(Exception):
     def __init__(self, status, message):
@@ -246,6 +289,92 @@ def ai():
     if BRAIN is None:
         BRAIN = brain.Brain(brain.load_models(), log=log)
     return BRAIN
+
+
+def reader():
+    global READER
+    if READER is None:
+        READER = invoice.Reader(ai().models, log=log)
+    return READER
+
+
+def photo_path(iid, n, copy="orig"):
+    """Фото листа: orig — как снял шеф (хранится для истории), read — уменьшенная копия для распознавания."""
+    return os.path.join(DATA, "invoices", str(int(iid)), "%d.%s" % (int(n), "read" if copy == "read" else "jpg"))
+
+
+def invoice_ctx():
+    """Что нужно из iiko для накладной (только чтение): номенклатура, склад, прошлые приходы с ценами."""
+    c = cache()
+    if not c:
+        return [], {}, "", "Связь с iiko на сервере не настроена: товары и прошлые цены не подставятся."
+    try:
+        data = c.get()
+        return data.get("catalog") or [], invoice.price_history(c.price_rows(invoice.PRICE_LOOK)), data["store"], ""
+    except stock.StockError as e:
+        log("Накладная, iiko:", e)
+        return [], {}, "", "iiko сейчас не отвечает: товары и прошлые цены не подставились. %s" % e
+
+
+def invoice_view(inv):
+    catalog, hist, store, note = invoice_ctx()
+    view = invoice.screen(inv["data"], catalog, db.links(), db.vendor_links(), hist)
+    if note:
+        view["warns"].insert(0, note)
+    view["store"] = store
+    return view
+
+
+def invoice_out(inv):
+    """Накладная для экрана. Пока в iiko не пишем: у готовой показываем, что именно уйдёт."""
+    d = inv["data"]
+    stale = inv["state"] == "reading" and time.time() - d.get("started", 0) > READ_STALE
+    out = {"id": inv["id"], "ts": inv["ts"], "state": "error" if stale else inv["state"], "pages": inv["pages"],
+           "progress": d.get("progress", ""), "via": d.get("via", ""),
+           "error": "Чтение прервалось. Нажмите «Прочитать ещё раз»." if stale else d.get("error", "")}
+    if inv["state"] in ("draft", "ready"):
+        out["view"] = invoice_view(inv)
+        out["rise_red"] = invoice.RISE_RED
+        if inv["state"] == "ready":
+            out["iiko"] = invoice.for_iiko(out["view"], out["view"]["store"])
+            out["sent"] = d.get("sent")
+    return out
+
+
+def read_invoice(iid):
+    """Чтение листов в фоне: телефон тем временем спрашивает, как дела."""
+    inv = db.invoice(iid)
+    data = inv["data"]
+    try:
+        sheets, via, problems = [], [], []
+        for n in range(1, inv["pages"] + 1):
+            data["progress"] = "Читаю лист %d из %d…" % (n, inv["pages"])
+            db.save_invoice(iid, data)
+            path = photo_path(iid, n, "read")
+            with open(path if os.path.exists(path) else photo_path(iid, n), "rb") as f:
+                image = f.read()
+            try:
+                sheet, how = reader().read_page(image)
+                sheets.append(sheet)
+                via.append(how)
+            except invoice.ReadError as e:
+                problems.append("Лист %d: %s" % (n, e))
+        doc = invoice.merge(sheets)
+        if not doc:
+            data.update(error=" ".join(problems) or "На фото не нашлось документа с товарами. Снимите лист целиком и ровнее.")
+            db.save_invoice(iid, data, state="error")
+            return
+        doc["warns"] = problems + doc["warns"]
+        data.update(doc=doc, edits={}, via="; ".join(sorted(set(via))), error="", progress="")
+        db.save_invoice(iid, data, state="draft", supplier=doc["supplier"], number=doc["number"], doc_date=doc["date"],
+                        total=round(sum(r["gross"] or 0 for r in doc["rows"]), 2))
+        log("Накладная %d прочитана: %d строк, %s" % (iid, len(doc["rows"]), data["via"]))
+    except Exception as e:
+        log("ОШИБКА чтения накладной %d:" % iid, repr(e))
+        import traceback
+        traceback.print_exc()
+        data.update(error="Ошибка на сервере при чтении. Попробуйте ещё раз.")
+        db.save_invoice(iid, data, state="error")
 
 
 def classify_new(items):
@@ -393,12 +522,13 @@ class Handler(BaseHTTPRequestHandler):
         self.raw = b""
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            limit = MAX_AUDIO if path == PREFIX + "/api/ask-voice" else MAX_JSON
+            photo = invoice is not None and path == PREFIX + "/api/invoice/page"
+            limit = MAX_AUDIO if path == PREFIX + "/api/ask-voice" else invoice.MAX_PHOTO if photo else MAX_JSON
             if n > limit:
                 self.close_connection = True
                 raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                                "Слишком длинная запись: не больше %d секунд." % speech.MAX_SECONDS
-                               if limit == MAX_AUDIO else "Слишком большой запрос.")
+                               if limit == MAX_AUDIO else "Фото слишком большое." if photo else "Слишком большой запрос.")
             self.raw = self.rfile.read(n) if n > 0 else b""
             if method == "GET" and path in (PREFIX, PREFIX + "/", PREFIX + "/index.html"):
                 if path == PREFIX:
@@ -441,7 +571,8 @@ class Handler(BaseHTTPRequestHandler):
         need(self.user, "Войдите в кабинет.", HTTPStatus.UNAUTHORIZED)
         if what == "me" and method == "GET":
             return self.send(HTTPStatus.OK, {"name": self.user["name"], "email": self.user["email"],
-                                             "iiko": bool(cache()), "voice": speech.enabled(), "kinds": brain.KINDS})
+                                             "iiko": bool(cache()), "voice": speech.enabled(), "kinds": brain.KINDS,
+                                             "invoices": invoice is not None})
         if what == "stock" and method == "GET":
             return self.api_stock()
         if what == "ask" and method == "POST":
@@ -463,7 +594,149 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_purchase_add()
         if what == "purchase/new" and method == "POST":
             return self.api_purchase_new()
+        if invoice is not None and (what == "invoices" or what.startswith("invoice")):
+            return self.api_invoice(method, what)
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    # ---------------------------------------------------------------- накладные по фото
+    def the_invoice(self, iid, *states):
+        inv = db.invoice(int(iid)) if str(iid).isdigit() else None
+        need(inv, "Такой накладной нет.", HTTPStatus.NOT_FOUND)
+        need(not states or inv["state"] in states, "С этой накладной так уже нельзя.", HTTPStatus.CONFLICT)
+        return inv
+
+    def api_invoice(self, method, what):
+        q = lambda k: (self.query.get(k) or [""])[0]         # noqa: E731
+        if what == "invoices" and method == "GET":
+            rows = db.all("SELECT id, ts, state, supplier, number, doc_date, total, pages FROM invoices "
+                          "WHERE state != 'new' ORDER BY id DESC LIMIT 200")
+            return self.send(HTTPStatus.OK, {"invoices": rows})
+        if what == "invoice" and method == "GET":
+            return self.send(HTTPStatus.OK, invoice_out(self.the_invoice(q("id"))))
+        if what == "invoice/catalog" and method == "GET":
+            return self.send(HTTPStatus.OK, {"catalog": [{"name": p["name"], "unit": p["unit"]} for p in invoice_ctx()[0]]})
+        if what == "invoice/photo" and method == "GET":
+            inv = self.the_invoice(q("id"))
+            need(q("n").isdigit() and 1 <= int(q("n")) <= inv["pages"], "Такого листа нет.", HTTPStatus.NOT_FOUND)
+            with open(photo_path(inv["id"], q("n")), "rb") as f:
+                image = f.read()
+            return self.send(HTTPStatus.OK, image, "image/png" if invoice.mime_of(image) == "PNG" else "image/jpeg",
+                             [("Cache-Control", "private, max-age=86400")])
+        need(method == "POST", "Нет такого действия.", HTTPStatus.NOT_FOUND)
+        if what == "invoice/new":
+            return self.send(HTTPStatus.OK, {"id": db.new_invoice(self.user["id"])})
+        if what == "invoice/page":
+            return self.api_invoice_page(q("id"), q("n"), q("copy"))
+        body = self.json_body()
+        if what == "invoice/read":
+            inv = self.the_invoice(body.get("id"))
+            stale = inv["state"] == "reading" and time.time() - inv["data"].get("started", 0) > READ_STALE
+            need(inv["state"] in ("new", "error") or stale, "Эта накладная уже прочитана.", HTTPStatus.CONFLICT)
+            need(inv["pages"] > 0, "Сначала сфотографируйте хотя бы один лист.")
+            need(reader().enabled(), "Чтение накладных на сервере не настроено: нет ключей ИИ.")
+            db.save_invoice(inv["id"], dict(inv["data"], started=time.time(), progress="Читаю…", error=""), state="reading")
+            threading.Thread(target=read_invoice, args=(inv["id"],), daemon=True).start()
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "invoice/edit":
+            return self.api_invoice_edit(body)
+        if what == "invoice/send":
+            inv = self.the_invoice(body.get("id"), "draft")
+            view = invoice_view(inv)
+            need(not view["blockers"], "Пока нельзя: %s." % "; ".join(view["blockers"]))
+            db.learn(invoice.supplier_key(view["inn"], view["supplier_doc"]), view["supplier"],
+                     invoice.learned(dict(view, rows=[r for r in view["rows"] if r["how"] != "guess"])))
+            data = dict(inv["data"], sent={"ts": int(time.time()), "by": self.user["name"] or self.user["email"]})
+            db.save_invoice(inv["id"], data, state="ready", supplier=view["supplier"], number=view["number"],
+                            doc_date=view["date"], total=view["total"])
+            log("Накладная %d готова: %s № %s, %d строк" % (inv["id"], view["supplier"], view["number"], len(view["rows"])))
+            return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
+        if what == "invoice/reopen":
+            inv = self.the_invoice(body.get("id"), "ready")
+            db.save_invoice(inv["id"], inv["data"], state="draft")
+            return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
+        if what == "invoice/delete":
+            inv = self.the_invoice(body.get("id"), "new", "error", "draft")
+            db.run("DELETE FROM invoices WHERE id = ?", inv["id"])
+            import shutil
+            shutil.rmtree(os.path.dirname(photo_path(inv["id"], 1)), ignore_errors=True)
+            return self.send(HTTPStatus.OK, {"ok": True})
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def api_invoice_page(self, iid, n, copy):
+        """Фото одного листа: сначала как снято (хранится), затем уменьшенная копия для распознавания."""
+        inv = self.the_invoice(iid, "new", "error")
+        need(n.isdigit() and 1 <= int(n) <= invoice.MAX_PAGES, "Не больше %d листов в одной накладной." % invoice.MAX_PAGES)
+        need(int(n) <= inv["pages"] + 1, "Листы добавляются по порядку.")
+        kind = invoice.mime_of(self.raw)
+        need(kind in ("JPEG", "PNG") if copy == "read" else len(self.raw) > 1000, "Это не фото. Снимите лист камерой телефона.")
+        path = photo_path(inv["id"], n, copy)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(self.raw)
+        if copy != "read" and int(n) > inv["pages"]:
+            db.save_invoice(inv["id"], inv["data"], pages=int(n))
+        return self.send(HTTPStatus.OK, {"ok": True, "pages": max(inv["pages"], int(n) if copy != "read" else 0)})
+
+    def api_invoice_edit(self, body):
+        """Правки шефа: поставщик, номер, дата, строка (товар iiko, сколько пришло, сколько это в iiko, сумма) или новая строка."""
+        inv = self.the_invoice(body.get("id"), "draft")
+        data = inv["data"]
+        edits = data.setdefault("edits", {})
+        amount = lambda v: v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 10000000 else None   # noqa: E731
+        if "supplier" in body:
+            edits["supplier"] = str(body["supplier"] or "").strip()[:200]
+        if "number" in body:
+            edits["number"] = str(body["number"] or "").strip()[:40]
+        if "date" in body:
+            d = invoice.iso_date(str(body["date"] or "")[:20])
+            need(d, "Дата: день, месяц, год.")
+            edits["date"] = d
+        if isinstance(body.get("add"), dict):
+            a = body["add"]
+            name, qty, gross = str(a.get("name") or "").strip()[:200], amount(a.get("qty")), amount(a.get("gross"))
+            need(name and qty and gross is not None, "Новая строка: название, количество и сумма.")
+            data["doc"]["rows"].append({"n": "", "code": "", "name": name, "qty": qty, "unit": invoice.unit_of(str(a.get("unit") or "")[:10]),
+                                        "price": None, "net": None, "gross": round(gross, 2), "note": "", "flags": []})
+        if isinstance(body.get("row"), dict):
+            r = body["row"]
+            view = invoice_view(inv)
+            cur = next((x for x in view["rows"] if x["i"] == r.get("i")), None)
+            need(cur, "Такой строки нет.", HTTPStatus.NOT_FOUND)
+            e = edits.setdefault("rows", {}).setdefault(str(cur["i"]), {})
+            differs = lambda a, b: a is None or b is None or abs(a - b) > 0.0005      # noqa: E731
+            if "product" in r and stock.norm(str(r["product"])) != stock.norm(cur["product"]):
+                catalog = invoice_ctx()[0]
+                name = stock.norm(str(r["product"]))
+                prod = next((p for p in catalog if stock.norm(p["name"]) == name), None)
+                need(prod or not name, "Такого товара в iiko нет. Выберите из списка.")
+                e["product_id"] = prod["id"] if prod else ""
+                e.pop("factor", None)
+                cur = dict(cur, factor=None)
+            qty = cur["qty"]
+            if "qty" in r:
+                need(amount(r["qty"]), "Количество: число больше нуля.")
+                if differs(r["qty"], cur["qty"]):
+                    e["qty"] = qty = float(r["qty"])
+            if "gross" in r:
+                need(amount(r["gross"]) is not None, "Сумма: число.")
+                if differs(r["gross"], cur["gross"]):
+                    e["gross"] = round(float(r["gross"]), 2)
+            if "iiko_qty" in r and qty and cur["factor"] is not None:     # товар сменили — пересчёт подберётся заново
+                need(amount(r["iiko_qty"]), "Количество в iiko: число больше нуля.")
+                if differs(r["iiko_qty"], round(qty * cur["factor"], 3)):
+                    e["factor"] = float(r["iiko_qty"]) / qty
+            if "skip" in r:
+                e["skip"] = bool(r["skip"])
+            if r.get("ok"):
+                e["ok"] = True                 # шеф открыл строку и подтвердил: вопросов к ней больше нет
+                if "product_id" not in e and cur["product_id"]:
+                    e["product_id"] = cur["product_id"]
+        db.save_invoice(inv["id"], data)
+        inv = db.invoice(inv["id"])
+        view = invoice_view(inv)
+        db.save_invoice(inv["id"], inv["data"], supplier=view["supplier"] or view["supplier_doc"], number=view["number"],
+                        doc_date=view["date"], total=view["total"])
+        return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
 
     def api_login(self):
         body = self.json_body()

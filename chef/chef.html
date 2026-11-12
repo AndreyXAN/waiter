@@ -64,6 +64,16 @@
   details > summary .muted { font-weight: 400; }
   .showpw { display: flex; align-items: center; gap: 6px; font-size: 14px; color: var(--muted); cursor: pointer; user-select: none; }
   .showpw input { width: 18px; height: 18px; padding: 0; margin: 0; accent-color: var(--accent); }
+  .irow { padding: 10px 0; border-bottom: 1px solid var(--line); display: grid; gap: 3px; cursor: pointer; min-width: 0; }
+  .irow.skip { opacity: .45; text-decoration: line-through; }
+  .irow .to { font-weight: 600; }
+  .sum { display: flex; justify-content: space-between; gap: 10px; font-variant-numeric: tabular-nums; }
+  .rise { color: var(--bad); font-weight: 700; }
+  .pill { display: inline-block; border-radius: 999px; padding: 1px 8px; font-size: 13px; background: var(--flag); color: var(--warn); }
+  .pill.red { background: var(--bad); color: #fff; }
+  .thumbs { display: flex; gap: 8px; flex-wrap: wrap; }
+  .thumbs img { width: 72px; height: 96px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); }
+  .ied { background: var(--flag); border-radius: 10px; padding: 10px; display: grid; gap: 8px; cursor: default; }
   .narrow { max-width: 420px; margin: 40px auto 0; width: 100%; }
   .note { border-left: 3px solid var(--warn); padding-left: 10px; }
   a.prod { color: inherit; text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; }
@@ -169,7 +179,8 @@ function render() {
         <div class="muted" id="micnote">Нажмите и спросите: «сколько сёмги?», «когда пришло филе?», «почему минус по луку?», «давай напишем закупку»</div>` : `<p class="muted">Голос на сервере не настроен — спросите текстом.</p>`}
       <form id="qf" class="row"><input name="q" placeholder="или напишите вопрос" autocomplete="off" maxlength="300"><button class="primary">Спросить</button></form>
       <div class="chips" style="justify-content:center">${EXAMPLES.map(e => `<span class="chip" data-q="${esc(e)}">${esc(e)}</span>`).join("")}</div>
-      <button class="primary" id="buy" style="display:flex;align-items:center;justify-content:center;gap:8px"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M7 18a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm10 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM5.2 5l-.4-2H2v2h1.2l2.6 11.2A2 2 0 0 0 7.7 18H19v-2H7.7l-.4-2h10.9a2 2 0 0 0 1.9-1.4L22 5H5.2z"/></svg>Закупка</button></div>
+      <button class="primary" id="buy" style="display:flex;align-items:center;justify-content:center;gap:8px"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M7 18a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm10 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM5.2 5l-.4-2H2v2h1.2l2.6 11.2A2 2 0 0 0 7.7 18H19v-2H7.7l-.4-2h10.9a2 2 0 0 0 1.9-1.4L22 5H5.2z"/></svg>Закупка</button>
+      ${me.invoices ? `<button id="inv" style="display:flex;align-items:center;justify-content:center;gap:8px"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M9 3 7.2 5H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3.2L15 3H9zm3 5.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zm0 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"/></svg>Накладная по фото</button>` : ""}</div>
     <div id="answer"></div>
     <div class="card"><div class="row" style="justify-content:space-between"><h2>Склад кухни</h2>
         <span class="row"><button id="edit">Поправить виды</button><button class="primary" id="refresh">Обновить</button></span></div>
@@ -180,6 +191,7 @@ function render() {
   app.querySelectorAll("[data-q]").forEach(c => c.onclick = () => ask(c.dataset.q));
   if (me.voice) document.getElementById("mic").onclick = micClick;
   document.getElementById("buy").onclick = openBuy;
+  if (me.invoices) document.getElementById("inv").onclick = openInvoices;
   document.getElementById("refresh").onclick = () => loadStock(true);
   document.getElementById("edit").onclick = () => { editKinds = !editKinds; document.getElementById("edit").classList.toggle("primary", editKinds); drawStock(); };
   document.getElementById("find").oninput = ev => { filterText = ev.target.value.trim().toLowerCase(); drawStock(); };
@@ -296,7 +308,7 @@ function drawMoves(r) {
 const orderText = g => `Заказ:\n` + g.items.map(i => `${i.name} — ${amt(i.qty)} ${i.unit}`).join("\n");
 // ---------------------------------------------------------------- экран «Закупка»: у каждого поставщика свой список
 const buy = { on: false, p: null, supplier: "" };
-window.addEventListener("popstate", () => { if (buy.on) { buy.on = false; render(); } });
+window.addEventListener("popstate", () => { if (buy.on || inv.on) { buy.on = false; inv.on = false; clearTimeout(inv.timer); render(); } });
 async function openBuy() {
   showBuy();
   document.getElementById("buybody").innerHTML = `<p class="muted">Считаю закупку по данным iiko…</p>`;
@@ -374,6 +386,221 @@ async function drawBuy(r) {
     catch (e) { toast("Не удалось скопировать", 5000); }
   };
   if (share) share.onclick = () => navigator.share({ text: now() }).catch(() => {});
+}
+// ---------------------------------------------------------------- накладные по фото
+// Шеф снимает листы, сервер читает их и готовит приход. В iiko пока ничего не пишется: готовая накладная ждёт учётку.
+const inv = { on: false, id: null, pages: 0, cur: null, open: -1, catalog: null, timer: 0 };
+const rub = x => x == null ? "—" : Number(x).toLocaleString("ru-RU", { minimumFractionDigits: Number.isInteger(x) ? 0 : 2, maximumFractionDigits: 2 }) + " ₽";
+const qn = x => x == null ? "—" : Number(x).toLocaleString("ru-RU", { maximumFractionDigits: 3 });
+const dmy = d => d && d.length >= 10 ? `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}` : "";
+const STATES = { reading: "читается", draft: "черновик", ready: "готова, ждёт iiko", error: "не прочитана" };
+const FLAGS = { digits: "таких цифр на листе не видно: проверьте", math: "количество × цена не даёт суммы: проверьте цифры",
+                empty: "нет количества или суммы", unit: "единицы разные: проверьте, сколько это в iiko" };
+function invFrame(title, body) {
+  if (!inv.on) history.pushState(null, "", "#invoice");
+  inv.on = true;
+  clearTimeout(inv.timer);
+  app.innerHTML = `<div class="card"><div class="row" style="justify-content:space-between"><h1>${esc(title)}</h1><button id="back">← Назад</button></div>
+    <div id="invbody" style="display:grid;gap:12px;min-width:0">${body}</div></div>`;
+  return document.getElementById("invbody");
+}
+async function openInvoices() {
+  const box = invFrame("Накладные", `<p class="muted">Загрузка…</p>`);
+  document.getElementById("back").onclick = () => history.back();
+  inv.id = null; inv.pages = 0; inv.cur = null; inv.open = -1;
+  try {
+    const r = await api("GET", "invoices");
+    box.innerHTML = `<button class="primary" id="shoot" style="padding:14px">Сфотографировать накладную</button>
+      <span class="muted">Снимите все листы: накладную или УПД и счёт, если он есть. Сервер прочитает их, подберёт товары и покажет, где выросла цена. Фото сохраняются.</span>
+      <h2>История</h2>
+      ${r.invoices.length ? r.invoices.map(i => `<div class="irow" data-inv="${i.id}"><div class="sum"><b>${esc(i.supplier || "Поставщик не прочитан")}</b><span>${i.total ? rub(i.total) : ""}</span></div>
+        <span class="muted">${i.number ? "№ " + esc(i.number) + " · " : ""}${dmy(i.doc_date) || "без даты"} · листов: ${i.pages} · ${STATES[i.state] || ""}</span></div>`).join("")
+        : `<p class="muted" style="margin:0">Пока ни одной накладной.</p>`}`;
+    document.getElementById("shoot").onclick = newInvoice;
+    box.querySelectorAll("[data-inv]").forEach(d => d.onclick = () => showInvoice(+d.dataset.inv));
+  } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
+}
+function newInvoice() {
+  inv.id = null; inv.pages = 0;
+  drawShoot();
+}
+function drawShoot(note) {
+  const box = invFrame("Новая накладная", `
+    <div class="thumbs">${Array.from({ length: inv.pages }, (_, k) => `<img src="${API}invoice/photo?id=${inv.id}&n=${k + 1}&t=${Date.now()}" alt="Лист ${k + 1}">`).join("")}</div>
+    <input type="file" id="cam" accept="image/*" capture="environment" style="display:none">
+    <button class="primary" id="snap" style="padding:14px">${inv.pages ? "Снять ещё лист" : "Снять лист"}</button>
+    ${inv.pages ? `<button class="primary" id="go" style="padding:14px">Прочитать (листов: ${inv.pages})</button>` : ""}
+    <span class="muted" id="shootnote">${esc(note || "Положите лист ровно, чтобы вся таблица попала в кадр и не было бликов. Счёт и УПД на одну поставку снимайте вместе.")}</span>`);
+  document.getElementById("back").onclick = openInvoices;
+  const cam = document.getElementById("cam"), snap = document.getElementById("snap");
+  snap.onclick = () => cam.click();
+  cam.onchange = async () => {
+    const f = cam.files[0];
+    if (!f) return;
+    snap.disabled = true; snap.textContent = "Сохраняю фото…";
+    try {
+      if (!inv.id) inv.id = (await api("POST", "invoice/new", {})).id;
+      const n = inv.pages + 1;
+      await api("POST", `invoice/page?id=${inv.id}&n=${n}&copy=orig`, undefined, await f.arrayBuffer());
+      const small = await shrink(f);
+      if (small) await api("POST", `invoice/page?id=${inv.id}&n=${n}&copy=read`, undefined, small);
+      inv.pages = n;
+      drawShoot();
+    } catch (e) { drawShoot(e.message); toast(e.message, 6000); }
+  };
+  const go = document.getElementById("go");
+  if (go) go.onclick = async () => {
+    go.disabled = true;
+    try { await api("POST", "invoice/read", { id: inv.id }); showInvoice(inv.id); }
+    catch (e) { go.disabled = false; toast(e.message, 6000); }
+  };
+}
+// копия для распознавания: не больше 2600 точек по длинной стороне, JPEG; исходный снимок хранится отдельно
+async function shrink(file) {
+  try {
+    const img = await createImageBitmap(file);
+    const k = Math.min(1, 2600 / Math.max(img.width, img.height));
+    const c = document.createElement("canvas");
+    c.width = Math.round(img.width * k); c.height = Math.round(img.height * k);
+    c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+    const blob = await new Promise(res => c.toBlob(res, "image/jpeg", 0.88));
+    return blob ? await blob.arrayBuffer() : null;
+  } catch (e) { return null; }
+}
+async function showInvoice(id) {
+  inv.id = id; inv.open = -1;
+  const box = invFrame("Накладная", `<p class="muted">Загрузка…</p>`);
+  document.getElementById("back").onclick = openInvoices;
+  try { drawInvoice(await api("GET", "invoice?id=" + id)); }
+  catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
+}
+function photos(r) {
+  return `<div class="thumbs">${Array.from({ length: r.pages }, (_, k) => `<a href="${API}invoice/photo?id=${r.id}&n=${k + 1}" target="_blank" rel="noopener"><img src="${API}invoice/photo?id=${r.id}&n=${k + 1}" alt="Лист ${k + 1}" loading="lazy"></a>`).join("")}</div>`;
+}
+async function invSend(path, body) {
+  try { drawInvoice(await api("POST", path, Object.assign({ id: inv.id }, body))); return true; }
+  catch (e) { toast(e.message, 6000); return false; }
+}
+function cmpHtml(c, unit) {
+  if (!c || c.level === "same") return "";
+  const was = `было ${rub(c.old)} за ${esc(unit)} ${dmy(c.date).slice(0, 5)}`;
+  if (c.level === "red") return `<span class="rise">Цена выросла на ${qn(c.pct)}%: ${was}</span>`;
+  return `<span class="${c.level === "down" ? "good" : "muted"}">${c.level === "down" ? "Дешевле" : "Дороже"} на ${qn(Math.abs(c.pct))}%: ${was}</span>`;
+}
+function rowHtml(x, ro) {
+  const marks = x.flags.filter(f => FLAGS[f]).map(f => FLAGS[f]);
+  if (x.flags.includes("note")) marks.push(`рядом от руки: «${x.note}». Сколько пришло на самом деле?`);
+  if (x.how === "guess") marks.push("товар подобран по названию: проверьте");
+  const same = x.iiko_unit && x.unit === x.iiko_unit && x.factor === 1;
+  return `<div class="irow ${x.skip ? "skip" : ""}" data-row="${x.i}">
+    <span class="muted">${x.n ? esc(x.n) + ". " : ""}${esc(x.name)}${x.code ? ` · код ${esc(x.code)}` : ""}</span>
+    <span class="to">${x.product ? "→ " + esc(x.product) : `<span class="bad">→ выберите товар iiko</span>`}${x.how === "known" ? ` <span class="muted" style="font-weight:400">· запомнено</span>` : ""}</span>
+    <span class="sum"><span>${qn(x.qty)} ${esc(x.unit)}${x.product && !same ? ` = ${qn(x.iiko_qty)} ${esc(x.iiko_unit)}` : ""}${x.price ? ` · ${rub(x.price)} за ${esc(x.iiko_unit || x.unit)}` : ""}</span><b>${rub(x.gross)}</b></span>
+    ${x.skip ? "" : cmpHtml(x.cmp, x.iiko_unit)}
+    ${!ro && !x.skip ? marks.map(m => `<span class="warn" style="font-size:14px">⚠ ${esc(m)}</span>`).join("") : ""}
+    ${!ro && inv.open === x.i ? editHtml(x) : ""}</div>`;
+}
+function editHtml(x) {
+  return `<form class="ied" data-ed="${x.i}">
+    <label>Товар в iiko<input name="product" list="cat" value="${esc(x.product)}" autocomplete="off" placeholder="начните писать название"></label>
+    <div class="row"><label style="flex:1 1 110px">Пришло, ${esc(x.unit || "ед.")}<input name="qty" type="number" min="0" step="any" inputmode="decimal" value="${x.qty ?? ""}"></label>
+      <label style="flex:1 1 110px">В iiko${x.iiko_unit ? ", " + esc(x.iiko_unit) : ""}<input name="iiko_qty" type="number" min="0" step="any" inputmode="decimal" value="${x.iiko_qty ?? ""}"></label>
+      <label style="flex:1 1 110px">Сумма с НДС, ₽<input name="gross" type="number" min="0" step="any" inputmode="decimal" value="${x.gross ?? ""}"></label></div>
+    <div class="row"><button class="primary">Верно, сохранить</button><button type="button" data-skip="${x.i}">${x.skip ? "Вернуть строку" : "Не вносить строку"}</button></div></form>`;
+}
+function drawInvoice(r) {
+  const box = document.getElementById("invbody");
+  if (!box || !inv.on) return;
+  inv.cur = r; inv.id = r.id;
+  clearTimeout(inv.timer);
+  if (r.state === "reading") {
+    box.innerHTML = `${photos(r)}<p class="big center">${esc(r.progress || "Читаю…")}</p><p class="muted center">Большой лист читается около минуты. Экран можно не закрывать: всё появится само.</p>`;
+    inv.timer = setTimeout(async () => { try { const x = await api("GET", "invoice?id=" + r.id); if (inv.on && inv.id === r.id) drawInvoice(x); } catch (e) { toast(e.message); } }, 2500);
+    return;
+  }
+  if (r.state === "error" || r.state === "new") {
+    box.innerHTML = `${photos(r)}<p class="bad">${esc(r.error || "Накладная ещё не прочитана.")}</p>
+      <div class="row"><button class="primary" id="again">Прочитать ещё раз</button><button id="more">Добавить лист</button><button id="del">Удалить</button></div>`;
+    document.getElementById("again").onclick = async () => { try { await api("POST", "invoice/read", { id: r.id }); showInvoice(r.id); } catch (e) { toast(e.message, 6000); } };
+    document.getElementById("more").onclick = () => { inv.pages = r.pages; drawShoot(); };
+    document.getElementById("del").onclick = async () => { if (confirm("Удалить накладную вместе с фото?")) { await api("POST", "invoice/delete", { id: r.id }).catch(e => toast(e.message)); openInvoices(); } };
+    return;
+  }
+  const v = r.view, ro = r.state === "ready";
+  const unsure = v.supplier_how === "guess";
+  box.innerHTML = `${photos(r)}
+    ${ro ? `<div class="fact"><b>Накладная готова.</b><span>В iiko она появится без проведения, как только подключим учётку с правом создавать приходные накладные. Сейчас в iiko ничего не записано.</span>
+      <span class="muted">Склад: ${esc(r.iiko.store || "—")} · поставщик: ${esc(r.iiko.supplier)} · № ${esc(r.iiko.number || "без номера")} от ${dmy(r.iiko.date)} · строк: ${r.iiko.items.length} · ${rub(r.iiko.sum)}${r.sent ? ` · отправил ${esc(r.sent.by)}` : ""}</span></div>` : ""}
+    ${v.warns.map(w => `<p class="note bad" style="margin:0">${esc(w)}</p>`).join("")}
+    ${v.notes.map(w => `<p class="good" style="margin:0">${esc(w)}</p>`).join("")}
+    ${v.red && !ro ? `<p class="rise" style="margin:0">Цена выросла на ${qn(r.rise_red)}% и больше: строк ${v.red}. Они отмечены красным.</p>` : ""}
+    <div style="display:grid;gap:8px">
+      <span class="muted">${esc(v.kind)}${v.supplier_doc ? ` · на листе: ${esc(v.supplier_doc)}` : ""}${v.inn ? ` · ИНН ${esc(v.inn)}` : ""}</span>
+      ${ro ? `<b>${esc(v.supplier)}</b><span>№ ${esc(v.number || "без номера")} от ${dmy(v.date)}</span>` : `
+      <label>Поставщик в iiko${unsure ? ` <span class="pill">подобран по названию: проверьте</span>` : ""}<select id="ivend">
+        <option value="">— выберите —</option>${v.vendors.map(s => `<option ${s === v.supplier ? "selected" : ""}>${esc(s)}</option>`).join("")}
+        ${v.supplier && !v.vendors.includes(v.supplier) ? `<option selected>${esc(v.supplier)}</option>` : ""}<option value="+">Другой: написать название…</option></select></label>
+      <div class="row"><label style="flex:1 1 130px">Номер<input id="inum" value="${esc(v.number)}" maxlength="40" autocomplete="off"></label>
+        <label style="flex:1 1 130px">Дата<input id="idate" type="date" value="${esc(v.date)}"></label></div>`}</div>
+    <h2>Строки: ${v.rows.filter(x => !x.skip).length}${!ro && v.todo ? ` · <span class="warn">проверить: ${v.todo}</span>` : ""}</h2>
+    ${ro ? "" : `<span class="muted">Нажмите на строку, чтобы поправить товар, количество или сумму. Что подтвердите, запомнится для следующих накладных.</span>`}
+    <datalist id="cat">${(inv.catalog || []).map(p => `<option value="${esc(p.name)}">`).join("")}</datalist>
+    <div>${v.rows.map(x => rowHtml(x, ro)).join("")}</div>
+    <div class="sum big"><span>Итого с НДС</span><span>${rub(v.total)}</span></div>
+    ${v.total_doc != null && Math.abs(v.total_doc - v.total) > 0.1 ? `<span class="muted">На листе итог ${rub(v.total_doc)}</span>` : ""}
+    ${ro ? `<div class="row"><button id="reopen">Вернуть на правку</button></div>` : `
+    <form id="iadd" style="display:grid;gap:8px;min-width:0"><h2>Добавить строку</h2>
+      <input name="name" placeholder="Название, как на листе" maxlength="200" required>
+      <div class="row"><input name="qty" type="number" min="0" step="any" inputmode="decimal" placeholder="Сколько" required style="flex:1 1 80px;width:auto">
+        <input name="unit" placeholder="кг" maxlength="10" style="flex:0 1 70px;width:auto">
+        <input name="gross" type="number" min="0" step="any" inputmode="decimal" placeholder="Сумма, ₽" required style="flex:1 1 90px;width:auto"><button>Добавить</button></div></form>
+    ${v.blockers.length ? `<p class="warn" style="margin:0">Чтобы передать бухгалтеру: ${v.blockers.map(esc).join("; ")}.</p>` : ""}
+    <div class="row"><button class="primary" id="isend" style="flex:1 1 200px;padding:14px" ${v.blockers.length ? "disabled" : ""}>Готово, передать бухгалтеру</button><button id="del">Удалить</button></div>`}
+    <span class="muted">${r.via ? "Прочитано: " + esc(r.via) + ". " : ""}Цены с НДС. Сравнение — с прошлым приходом от этого же поставщика в iiko.</span>`;
+  if (ro) { document.getElementById("reopen").onclick = () => invSend("invoice/reopen", {}); return; }
+  if (!inv.catalog) api("GET", "invoice/catalog").then(c => { inv.catalog = c.catalog; const d = document.getElementById("cat"); if (d) d.innerHTML = c.catalog.map(p => `<option value="${esc(p.name)}">`).join(""); }).catch(() => {});
+  document.getElementById("ivend").onchange = ev => {
+    let s = ev.target.value;
+    if (s === "+") { s = (prompt("Название поставщика, как в iiko") || "").trim(); if (!s) return drawInvoice(r); }
+    invSend("invoice/edit", { supplier: s });
+  };
+  document.getElementById("inum").onchange = ev => invSend("invoice/edit", { number: ev.target.value });
+  document.getElementById("idate").onchange = ev => { if (ev.target.value) invSend("invoice/edit", { date: ev.target.value }); };
+  box.querySelectorAll("[data-row]").forEach(d => d.onclick = ev => {
+    if (ev.target.closest(".ied")) return;
+    inv.open = inv.open === +d.dataset.row ? -1 : +d.dataset.row;
+    drawInvoice(r);
+  });
+  box.querySelectorAll("[data-ed]").forEach(f => {      // поменяли «пришло» — «в iiko» идёт следом по тому же пересчёту
+    const cur = v.rows.find(x => x.i === +f.dataset.ed);
+    f.qty.oninput = () => { const q = parseFloat(f.qty.value); if (q >= 0 && cur.product_id) f.iiko_qty.value = Math.round(q * cur.factor * 1000) / 1000; };
+  });
+  box.querySelectorAll("[data-ed]").forEach(f => f.onsubmit = ev => {
+    ev.preventDefault();
+    const num = n => f[n].value === "" ? undefined : parseFloat(f[n].value);
+    once(f, async () => {
+      const row = { i: +f.dataset.ed, product: f.product.value.trim(), qty: num("qty"), gross: num("gross"), ok: true };
+      const cur = v.rows.find(x => x.i === row.i);
+      if (num("iiko_qty") !== undefined && (num("iiko_qty") !== cur.iiko_qty || row.qty === cur.qty)) row.iiko_qty = num("iiko_qty");
+      inv.open = -1;
+      if (!await invSend("invoice/edit", { row })) inv.open = row.i;
+    });
+  });
+  box.querySelectorAll("[data-skip]").forEach(b => b.onclick = () => {
+    const cur = v.rows.find(x => x.i === +b.dataset.skip);
+    inv.open = -1;
+    invSend("invoice/edit", { row: { i: cur.i, skip: !cur.skip } });
+  });
+  const add = document.getElementById("iadd");
+  add.onsubmit = ev => {
+    ev.preventDefault();
+    once(add, () => invSend("invoice/edit", { add: { name: add.name.value, qty: parseFloat(add.qty.value), unit: add.unit.value, gross: parseFloat(add.gross.value) } }));
+  };
+  document.getElementById("isend").onclick = () => {
+    if (v.todo && !confirm(`Не проверено строк: ${v.todo}. Бухгалтер увидит их как есть. Передать?`)) return;
+    invSend("invoice/send", {});
+  };
+  document.getElementById("del").onclick = async () => { if (confirm("Удалить накладную вместе с фото?")) { await api("POST", "invoice/delete", { id: r.id }).catch(e => toast(e.message)); openInvoices(); } };
 }
 function drawAnswer(r) {
   if (r.type === "moves" || r.type === "why") return drawMoves(r);
