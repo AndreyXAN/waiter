@@ -1340,6 +1340,12 @@ class Assistant:
                         else:
                             t = f"Нет, блюдо «{dish.name}» не отмечено как {label}."
                         return self.remember(Reply("contains", t), state, dish)
+                other = [c for c in self.match_categories([term]) if c != dish.category]
+                if other and not self.allergen_in(term) and has_word(toks, "есть", "имеется", "бывает"):
+                    # «пицца маргарита есть?» — нет такой пиццы (есть коктейль «Маргарита»), а не «пиццы в составе нет»
+                    t = (f"Такой позиции у нас нет: «{dish.name}» у нас только в разделе «{dish.category}». "
+                         f"Могу рассказать, что есть в разделе «{other[0]}».")
+                    return Reply("not_in_menu", t, [], [dish.id])
                 has, why = self.contains(dish, term)
                 if self.allergen_in(term):
                     # аллерген: говорим только «есть», никогда «нет» — это скажет официант
@@ -2472,7 +2478,8 @@ class Assistant:
             # «пицца маргарита есть?»: названа позиция, которой в разделе нет
             unknown = [t for t in dish_toks if t not in STOP and len(t) >= 4 and t not in FILLERS and
                        not asks([t]) and not has_word([t], "есть", "имеет", "посовет", "мяс", "меню", "хоч",
-                                                                         "хотел", "вариант",
+                                                                         "хотел", "вариант", "легк", "легон", "сытн", "сладк", "вкусн",
+                                                                         "необычн", "свеж", "небольш", "нибудь",
                                                                          "расскаж", "покаж", "назов", "перечисл") and
                        not (cats == [WINE_CATEGORY] and has_word([t], *[p for p, _ in WINE_STYLES], "полусух"))]
             if unknown and not found and has_word(toks, "есть", "имеет", "бывает"):
