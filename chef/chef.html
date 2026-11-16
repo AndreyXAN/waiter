@@ -409,14 +409,29 @@ async function openInvoices() {
   document.getElementById("back").onclick = () => history.back();
   inv.id = null; inv.pages = 0; inv.cur = null; inv.open = -1;
   try {
-    const r = await api("GET", "invoices");
+    const f = inv.from || "", t = inv.to || "";
+    const r = await api("GET", "invoices" + (f || t ? `?from=${f}&to=${t}` : ""));
+    const sum = r.invoices.reduce((s, i) => s + (i.total || 0), 0);
+    const shift = n => { const d = new Date(r.today + "T12:00:00"); d.setDate(d.getDate() + n); return d.toISOString().slice(0, 10); };
+    const on = (a, b) => (r.from === a && r.to === b ? ' class="primary"' : "");
     box.innerHTML = `<button class="primary" id="shoot" style="padding:14px">Сфотографировать накладную</button>
       <span class="muted">Снимите все листы: накладную или УПД и счёт, если он есть. Сервер прочитает их, подберёт товары и покажет, где выросла цена. Фото сохраняются.</span>
-      <h2>История</h2>
+      <h2>История по датам</h2>
+      <div class="row"><button data-days=""${on("", "")}>Все</button><button data-days="0"${on(shift(0), shift(0))}>Сегодня</button><button data-days="1"${on(shift(-1), shift(-1))}>Вчера</button><button data-days="6"${on(shift(-6), shift(0))}>7 дней</button></div>
+      <div class="row"><label style="flex:1 1 130px">День или с<input type="date" id="hfrom" value="${r.from}" max="${r.today}"></label>
+        <label style="flex:1 1 130px">по (если несколько дней)<input type="date" id="hto" value="${r.to !== r.from ? r.to : ""}" max="${r.today}"></label></div>
+      ${r.from ? `<span class="muted">${r.from === r.to ? "За " + dmy(r.from) : "С " + dmy(r.from) + " по " + dmy(r.to)}: накладных ${r.invoices.length}${sum ? ", на " + rub(sum) : ""}. Считается и дата документа, и день, когда сняли.</span>` : ""}
       ${r.invoices.length ? r.invoices.map(i => `<div class="irow" data-inv="${i.id}"><div class="sum"><b>${esc(i.supplier || "Поставщик не прочитан")}</b><span>${i.total ? rub(i.total) : ""}</span></div>
-        <span class="muted">${i.number ? "№ " + esc(i.number) + " · " : ""}${dmy(i.doc_date) || "без даты"} · листов: ${i.pages} · ${STATES[i.state] || ""}</span></div>`).join("")
-        : `<p class="muted" style="margin:0">Пока ни одной накладной.</p>`}`;
+        <span class="muted">${i.number ? "№ " + esc(i.number) + " · " : ""}${dmy(i.doc_date) || "без даты"} · снята ${dmy(i.shot)} · листов: ${i.pages} · ${STATES[i.state] || ""}</span></div>`).join("")
+        : `<p class="muted" style="margin:0">${r.from ? "За эти дни накладных нет." : "Пока ни одной накладной."}</p>`}`;
     document.getElementById("shoot").onclick = newInvoice;
+    box.querySelectorAll("[data-days]").forEach(d => d.onclick = () => {
+      const n = d.dataset.days;
+      inv.from = n === "" ? "" : n === "1" ? shift(-1) : shift(-n); inv.to = n === "" ? "" : n === "1" ? shift(-1) : shift(0);
+      openInvoices();
+    });
+    const pick = () => { inv.from = document.getElementById("hfrom").value; inv.to = document.getElementById("hto").value; openInvoices(); };
+    document.getElementById("hfrom").onchange = pick; document.getElementById("hto").onchange = pick;
     box.querySelectorAll("[data-inv]").forEach(d => d.onclick = () => showInvoice(+d.dataset.inv));
   } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
 }
