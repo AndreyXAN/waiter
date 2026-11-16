@@ -279,10 +279,13 @@ class FakeInvoiceLLM:
         self.broken = False
         self.limit = 100000        # самый длинный ответ, который модель согласна дать
         self.asked = []
+        self.reply = None          # что модель скажет вместо ответа (отказ, болтовня)
 
     def _call_sync(self, system, user, max_tokens, temperature, model=None, timeout=None):
         assert system == invoice.SYSTEM
         self.asked.append(max_tokens)
+        if self.reply is not None:
+            return self.reply
         if self.broken:
             raise OSError("нет связи")
         if max_tokens > self.limit:
@@ -756,6 +759,31 @@ def check_invoices(boss, stranger, fake):
     sh2 = invoice.parse_sheet(fancy, UPD)
     check(sh2["kind"] == "упд" and sh2["number"] == "УПД-9" and sh2["total"] == 4460.0 and [r["gross"] for r in sh2["rows"]] == [2750.0, 960.0, 750.0]
           and not any(r["flags"] for r in sh2["rows"]), "ответ модели с оформлением (жирный, таблица, без слова «СТРОКИ») разобран")
+    js = 'Вот результат:\n```json\n' + json.dumps({
+        "вид": "счёт-фактура", "продавец": "ИП Рыбак", "инн": "123456789012", "номер": "УПД-9", "дата": "08.11.2026", "итого": "4 460,00",
+        "строки": [{"номер": 1, "код": "501", "название": "Судак охл ВЕС", "количество": "5,000", "единица": "кг", "цена": "500,00",
+                    "сумма без ндс": "2 500,00", "сумма с ндс": "2 750,00", "пометка": None},
+                   [2, "502", "Сливки кулинарные 33% 1л/шт", "6,000", "шт", "145,45", "872,73", "960,00", "5 шт"]]}, ensure_ascii=False) + "\n```"
+    sh3 = invoice.parse_sheet(js, UPD)
+    check(sh3["kind"] == "упд" and sh3["supplier"] == "ИП Рыбак" and sh3["number"] == "УПД-9" and sh3["total"] == 4460.0
+          and [r["gross"] for r in sh3["rows"]] == [2750.0, 960.0] and sh3["rows"][1]["note"] == "5 шт" and not any(r["flags"] for r in sh3["rows"]),
+          "ответ модели в JSON разобран; счёт-фактура считается УПД")
+    loose = UPD.replace("ВИД:", "Вид документа:").replace("ПОСТАВЩИК:", "Продавец:").replace("СТРОКИ:\n", "").replace(" | ", "\t")
+    sh4 = invoice.parse_sheet(loose, UPD)
+    check(sh4["kind"] == "упд" and sh4["supplier"] and len(sh4["rows"]) == 3 and not any(r["flags"] for r in sh4["rows"]),
+          "другие названия полей, табуляция вместо черты, без слова «СТРОКИ»: разобрано")
+    check(invoice.parse_sheet("Извините, я не могу обсуждать эту тему.", UPD)["rows"] == [], "отказ модели строками не считается")
+    grid = ("ТЕКСТ ЛИСТА:\nСчет-фактура № УПД-9 от 08.11.2026\nПродавец ИП Рыбак ИНН/КПП 123456789012\n\nТАБЛИЦА:\n"
+            "№ п/п | Код товара | Наименование товара | Единица измерения |  | Количество | Цена | Стоимость без налога | Налоговая ставка | Стоимость с налогом\n"
+            " |  |  | код | условное обозначение |  |  |  |  | \n"
+            "1 | 501 | Судак охл ВЕС | 166 | кг | 5,000 | 500,00 | 2 500,00 | 10% | 2 750,00\n"
+            "2 | 502 | Сливки кулинарные 33% 1л/шт | 796 | шт | 6,000 | 145,45 | 872,73 | 10% | 960,00\n"
+            " |  | Всего к оплате |  |  |  |  | 3 372,73 |  | 3 710,00")
+    ts = invoice.table_sheet(grid)
+    check(ts and ts["kind"] == "упд" and ts["number"] == "УПД-9" and ts["date"] == "2026-11-08" and ts["inn"] == "123456789012"
+          and [(r["code"], r["qty"], r["unit"], r["net"], r["gross"]) for r in ts["rows"]] == [("501", 5.0, "кг", 2500.0, 2750.0), ("502", 6.0, "шт", 872.73, 960.0)]
+          and not any(r["flags"] for r in ts["rows"]), "без модели: строки из таблицы распознавания по заголовкам колонок")
+    check(invoice.table_sheet("ТЕКСТ ЛИСТА:\nпросто текст") is None, "нет таблицы с товарами: запасной разбор молчит")
     twice = invoice.merge([invoice.parse_sheet(UPD, UPD), invoice.parse_sheet(UPD, UPD)])
     check(len(twice["rows"]) == 3, "один лист, снятый дважды, строки не двоит")
     check(invoice.merge([]) is None, "без листов накладной нет")
@@ -849,6 +877,15 @@ def check_invoices(boss, stranger, fake):
     with open(chef.photo_path(iid3, 1) + ".txt", encoding="utf-8") as f:
         check("ТЕКСТ table:" in f.read(), "что вернуло распознавание, сохранено рядом с фото для разбора сбоя")
     model.broken = False
+    model.reply = "Извините, я не могу обсуждать эту тему. Давайте поговорим о чём-нибудь ещё."
+    iid4, r = shoot(boss, [BILL])
+    check(r["state"] == "error" and "не в том виде: «Извините, я не могу обсуждать" in r["error"], "модель ответила не по делу: начало её ответа видно на экране")
+    st, t = boss.call("GET", "invoice/trace?id=%d" % iid4)
+    check(st == 200 and t["text"].startswith("ЛИСТ 1\nОТВЕТ модель:\nИзвините") and "ТЕКСТ table:" in t["text"] and "ИП Рыбак" in t["text"],
+          "«Что прочитал ИИ»: ответ модели и текст листа открываются с экрана")
+    st, _ = stranger.call("GET", "invoice/trace?id=%d" % iid4)
+    check(st == 401, "без входа записи о чтении закрыты")
+    model.reply = None
     model.limit, model.asked = 3000, []
     iid5, r = shoot(boss, [UPD])
     check(r["state"] == "draft" and model.asked == [6000, 2000], "модель отказала в длинном ответе: повтор с коротким прошёл")

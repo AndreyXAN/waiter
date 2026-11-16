@@ -508,6 +508,19 @@ function editHtml(x) {
       <label style="flex:1 1 110px">Сумма с НДС, ₽<input name="gross" type="number" min="0" step="any" inputmode="decimal" value="${x.gross ?? ""}"></label></div>
     <div class="row"><button class="primary">Верно, сохранить</button><button type="button" data-skip="${x.i}">${x.skip ? "Вернуть строку" : "Не вносить строку"}</button></div></form>`;
 }
+const traceHtml = `<div class="row"><button id="trace">Что прочитал ИИ</button><button id="tracecopy" hidden>Скопировать всё</button></div><pre id="tracebox" hidden style="white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.25;max-height:60vh;overflow:auto;border:1px solid var(--line,#8884);border-radius:10px;padding:8px;margin:0"></pre>`;
+function traceWire(r) {
+  const b = document.getElementById("trace"), c = document.getElementById("tracecopy"), box = document.getElementById("tracebox");
+  if (!b) return;
+  b.onclick = async () => {
+    try {
+      const x = await api("GET", "invoice/trace?id=" + r.id);
+      box.textContent = x.text || "Записи о чтении нет: нажмите «Прочитать ещё раз».";
+      box.hidden = false; c.hidden = !x.text;
+    } catch (e) { toast(e.message, 6000); }
+  };
+  c.onclick = async () => { try { await navigator.clipboard.writeText(box.textContent); toast("Скопировано: вставьте в переписку"); } catch (e) { toast("Не скопировалось: выделите текст пальцем"); } };
+}
 function drawInvoice(r) {
   const box = document.getElementById("invbody");
   if (!box || !inv.on) return;
@@ -520,7 +533,8 @@ function drawInvoice(r) {
   }
   if (r.state === "error" || r.state === "new") {
     box.innerHTML = `${photos(r)}<p class="bad">${esc(r.error || "Накладная ещё не прочитана.")}</p>
-      <div class="row"><button class="primary" id="again">Прочитать ещё раз</button><button id="more">Добавить лист</button><button id="del">Удалить</button></div>`;
+      <div class="row"><button class="primary" id="again">Прочитать ещё раз</button><button id="more">Добавить лист</button><button id="del">Удалить</button></div>${traceHtml}`;
+    traceWire(r);
     document.getElementById("again").onclick = async () => { try { await api("POST", "invoice/read", { id: r.id }); showInvoice(r.id); } catch (e) { toast(e.message, 6000); } };
     document.getElementById("more").onclick = () => { inv.pages = r.pages; drawShoot(); };
     document.getElementById("del").onclick = async () => { if (confirm("Удалить накладную вместе с фото?")) { await api("POST", "invoice/delete", { id: r.id }).catch(e => toast(e.message)); openInvoices(); } };
