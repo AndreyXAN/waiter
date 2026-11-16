@@ -850,6 +850,14 @@ def check_invoices(boss, stranger, fake):
     check(st == 409, "готовую накладную не удалить")
     st, r = boss.call("GET", "invoices")
     check(st == 200 and [(i["id"], i["state"], i["supplier"], i["total"]) for i in r["invoices"]] == [(iid, "ready", "ИП Рыбак", 4300.0)], "история накладных")
+    today = stock.venue_now().date()
+    ids = lambda path: [i["id"] for i in boss.call("GET", path)[1]["invoices"]]
+    far = (today - datetime.timedelta(days=40)).isoformat()
+    check(ids("invoices?from=2026-11-09") == [iid] and ids("invoices?from=2026-11-01&to=2026-11-09") == [iid]
+          and ids("invoices?to=2026-11-09&from=2026-11-10") == [iid], "история по датам: день документа, несколько дней, даты в любом порядке")
+    check(ids("invoices?from=%s" % today.isoformat()) == [iid] and ids("invoices?from=%s&to=%s" % (far, far)) == []
+          and ids("invoices?from=2026-11-07") == [] and ids("invoices?from=abc") == [iid],
+          "история по датам: день, когда сняли, тоже подходит; пустой день пуст; кривая дата — вся история")
     c = http.client.HTTPConnection("127.0.0.1", boss.port, timeout=30)
     c.request("GET", "/chef/api/invoice/photo?id=%d&n=2" % iid, headers={"Cookie": boss.cookie})
     resp = c.getresponse()

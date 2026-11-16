@@ -613,9 +613,17 @@ class Handler(BaseHTTPRequestHandler):
     def api_invoice(self, method, what):
         q = lambda k: (self.query.get(k) or [""])[0]         # noqa: E731
         if what == "invoices" and method == "GET":
-            rows = db.all("SELECT id, ts, state, supplier, number, doc_date, total, pages FROM invoices "
-                          "WHERE state != 'new' ORDER BY id DESC LIMIT 200")
-            return self.send(HTTPStatus.OK, {"invoices": rows})
+            # история по датам: один день (from) или несколько (from..to); подходит и дата документа, и день, когда сняли
+            day = lambda v: v if re.fullmatch(r"\d{4}-\d{2}-\d{2}", v or "") else ""
+            a, b = day(q("from")), day(q("to"))
+            a, b = (a or b), (b or a)
+            if a > b:
+                a, b = b, a
+            shift = int((stock.venue_now() - datetime.datetime.utcnow()).total_seconds() / 60 + 0.5) * 60     # время ресторана
+            rows = db.all("SELECT id, ts, state, supplier, number, doc_date, total, pages, date(ts + ?, 'unixepoch') AS shot "
+                          "FROM invoices WHERE state != 'new' AND (? = '' OR doc_date BETWEEN ? AND ? "
+                          "OR date(ts + ?, 'unixepoch') BETWEEN ? AND ?) ORDER BY id DESC LIMIT 500", shift, a, a, b, shift, a, b)
+            return self.send(HTTPStatus.OK, {"invoices": rows, "from": a, "to": b, "today": stock.venue_now().date().isoformat()})
         if what == "invoice" and method == "GET":
             return self.send(HTTPStatus.OK, invoice_out(self.the_invoice(q("id"))))
         if what == "invoice/catalog" and method == "GET":
