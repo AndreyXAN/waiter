@@ -276,11 +276,16 @@ class FakeInvoiceLLM:
 
     def __init__(self):
         self.broken = False
+        self.limit = 100000        # самый длинный ответ, который модель согласна дать
+        self.asked = []
 
     def _call_sync(self, system, user, max_tokens, temperature, model=None, timeout=None):
         assert system == invoice.SYSTEM
+        self.asked.append(max_tokens)
         if self.broken:
             raise OSError("нет связи")
+        if max_tokens > self.limit:
+            raise urllib.error.HTTPError("https://модель", 400, "err", {}, io.BytesIO("max_tokens слишком велик".encode()))
         return "<think>читаю</think>\n" + user.split("ТЕКСТ ЛИСТА:\n", 1)[1].split("\n\nТАБЛИЦА:", 1)[0]
 
 
@@ -740,6 +745,12 @@ def check_invoices(boss, stranger, fake):
           and one["notes"] and not one["warns"], "счёт и УПД на одну поставку: один приход, номер и дата из УПД, сверено со счётом")
     part = invoice.merge([invoice.parse_sheet(UPD_TAIL, UPD_TAIL), invoice.parse_sheet(BILL, BILL)])
     check(len(part["rows"]) == 3 and part["number"] == "УПД-9" and "не хватает листа" in part["warns"][0], "у УПД нет первого листа: строки из счёта и предупреждение")
+    fancy = "Вот данные листа:\n\n" + "\n".join(
+        "| " + ln + " |" if "|" in ln else "**%s:** %s" % tuple(ln.split(": ", 1)) if ": " in ln else "### " + ln
+        for ln in UPD.splitlines()).replace("**СТРОКИ:**", "").replace("### СТРОКИ:", "| № | код | название | кол-во | ед | цена | без НДС | с НДС | пометка |\n|---|---|---|---|---|---|---|---|---|")
+    sh2 = invoice.parse_sheet(fancy, UPD)
+    check(sh2["kind"] == "упд" and sh2["number"] == "УПД-9" and sh2["total"] == 4460.0 and [r["gross"] for r in sh2["rows"]] == [2750.0, 960.0, 750.0]
+          and not any(r["flags"] for r in sh2["rows"]), "ответ модели с оформлением (жирный, таблица, без слова «СТРОКИ») разобран")
     twice = invoice.merge([invoice.parse_sheet(UPD, UPD), invoice.parse_sheet(UPD, UPD)])
     check(len(twice["rows"]) == 3, "один лист, снятый дважды, строки не двоит")
     check(invoice.merge([]) is None, "без листов накладной нет")
@@ -828,8 +839,20 @@ def check_invoices(boss, stranger, fake):
     check(st == 200 and not os.path.exists(os.path.dirname(chef.photo_path(iid2, 1))), "черновик удаляется вместе с фото")
     model.broken = True
     iid3, r = shoot(boss, [BILL])
-    check(r["state"] == "error" and "ИИ не ответил" in r["error"], "ИИ не ответил: понятная ошибка, фото на месте")
+    check(r["state"] == "error" and "ИИ не ответил" in r["error"] and "модель: " in r["error"] and "нет связи" in r["error"],
+          "ИИ не ответил: на экране причина по модели, фото на месте")
+    with open(chef.photo_path(iid3, 1) + ".txt", encoding="utf-8") as f:
+        check("ТЕКСТ table:" in f.read(), "что вернуло распознавание, сохранено рядом с фото для разбора сбоя")
     model.broken = False
+    model.limit, model.asked = 3000, []
+    iid5, r = shoot(boss, [UPD])
+    check(r["state"] == "draft" and model.asked == [6000, 2000], "модель отказала в длинном ответе: повтор с коротким прошёл")
+    model.limit = 100
+    iid6, r = shoot(boss, [UPD])
+    check(r["state"] == "error" and "ошибка 400" in r["error"] and "max_tokens" in r["error"], "отказ модели показан с её причиной")
+    model.limit = 100000
+    for x in (iid5, iid6):
+        boss.call("POST", "invoice/delete", {"id": x})
     st, _ = boss.call("POST", "invoice/read", {"id": iid3})
     r = wait_read(boss, iid3)[1]
     check(r["state"] == "draft" and r["view"]["kind"] == "Счёт на оплату" and r["view"]["number"] == "77", "повторное чтение; один счёт без накладной тоже принимается")

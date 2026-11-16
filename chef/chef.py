@@ -359,6 +359,11 @@ def read_invoice(iid):
                 via.append(how)
             except invoice.ReadError as e:
                 problems.append("Лист %d: %s" % (n, e))
+            finally:           # что вернули распознавание и модель — рядом с фото, чтобы разобрать сбой чтения
+                trace = getattr(reader(), "trace", None)
+                if trace:
+                    with open(photo_path(iid, n) + ".txt", "w", encoding="utf-8") as f:
+                        f.write("\n\n".join(trace))
         doc = invoice.merge(sheets)
         if not doc:
             data.update(error=" ".join(problems) or "На фото не нашлось документа с товарами. Снимите лист целиком и ровнее.")

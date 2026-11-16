@@ -36,6 +36,7 @@ PRICE_LOOK = 180          # прошлые приходы для сравнен�
 OCR_URL = "https://ocr.api.cloud.yandex.net/ocr/v1/recognizeText"
 OCR_TIMEOUT = 60
 LLM_TIMEOUT = 150
+ANSWER_TOKENS = (6000, 2000)     # длина ответа модели: сначала с запасом на большой лист; отказала — просим короче
 DOC_KINDS = ("упд", "торг-12", "накладная")
 KIND_NAMES = {"упд": "УПД", "торг-12": "ТОРГ-12", "накладная": "Накладная", "счёт": "Счёт на оплату", "": "Документ"}
 MONTHS = {"январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6, "июл": 7, "август": 8, "сентябр": 9,
@@ -153,16 +154,17 @@ def parse_sheet(out, source=None):
     out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S)
     head, lines, in_rows = {}, [], False
     for line in out.splitlines():
-        line = line.strip().strip("`")
-        if not line:
+        # модели любят оформление: «**ВИД:** упд», «- НОМЕР: 5», таблицу с «|---|» — снимаем его
+        line = re.sub(r"^[\s>\-•–—]+(?=\S)", "", re.sub(r"[*`#]", "", line)).strip()
+        if not line or re.fullmatch(r"[|\s:\-]+", line):
             continue
-        m = re.match(r"^(ВИД|ПОСТАВЩИК|ИНН|НОМЕР|ДАТА|ИТОГО|СТРОКИ)\s*:\s*(.*)$", line, re.I)
+        m = re.match(r"^(ВИД|ПОСТАВЩИК|ИНН|НОМЕР|ДАТА|ИТОГО|СТРОКИ)[^:|]{0,20}:\s*(.*)$", line, re.I)
         if m and not (in_rows and line.count("|") >= 4):
             in_rows = m.group(1).upper() == "СТРОКИ"
             if not in_rows:
                 head[m.group(1).upper()] = m.group(2).strip()
             continue
-        if in_rows and line.count("|") >= 4:
+        if line.count("|") >= (4 if in_rows else 7):       # строки товара узнаём и без слова «СТРОКИ»
             lines.append([c.strip() for c in line.strip("|").split("|")])
     kind = norm(head.get("ВИД", ""))
     kind = ("упд" if "упд" in kind or "универсальн" in kind else "торг-12" if "торг" in kind else
@@ -508,6 +510,7 @@ class Reader:
                        (env.get("CHEF_VISION_MODELS") or "giga:GigaChat-2-Max,yandex:gemma-3-27b-it").split(",") if ":" in p]
         self.log = log
         self.opener = opener or urllib.request.urlopen
+        self.reasons, self.trace = [], []
 
     def enabled(self):
         return bool(self.models and (self.key or self.vision))
@@ -538,16 +541,37 @@ class Reader:
     # ---- модель раскладывает текст по полям
     def ask(self, text):
         for name, llm, model in self.models:
-            try:
-                out = llm._call_sync(SYSTEM, text[:60000], 8000, 0.0, model=model, timeout=LLM_TIMEOUT)
-            except Exception as e:
-                self.log("Накладная: %s не ответила: %r" % (name, e))
+            out = None
+            for tokens in ANSWER_TOKENS:
+                try:
+                    out = llm._call_sync(SYSTEM, text[:60000], tokens, 0.0, model=model, timeout=LLM_TIMEOUT)
+                    break
+                except Exception as e:
+                    self.fail(name, e)
+            if out is None:
                 continue
+            self.trace.append("ОТВЕТ %s:\n%s" % (name, out))
             sheet = parse_sheet(out, text)
             if sheet["rows"] or sheet["kind"]:
                 return sheet, name
+            self.reasons.append("%s ответила не в том виде" % name)
             self.log("Накладная: %s вернула непонятный ответ: %r" % (name, (out or "")[:200]))
         return None, ""
+
+    def fail(self, name, e):
+        """Причина отказа модели — в журнал и шефу на экран (коротко, без ключей: в ответах сервисов их нет)."""
+        if isinstance(e, urllib.error.HTTPError):
+            try:
+                body = re.sub(r"\s+", " ", e.read().decode("utf-8", "replace"))[:160]
+            except Exception:
+                body = ""
+            why = "ошибка %d %s" % (e.code, body)
+        elif "timed out" in repr(e).lower() or isinstance(e, TimeoutError):
+            why = "не ответила за %d с" % LLM_TIMEOUT
+        else:
+            why = re.sub(r"\s+", " ", repr(e))[:160]
+        self.reasons.append("%s: %s" % (name, why.strip()))
+        self.log("Накладная: %s не ответила: %s" % (name, why))
 
     # ---- запасной путь: модель с картинкой
     def look(self, image):
@@ -573,8 +597,9 @@ class Reader:
                                {"model": "gpt://%s/%s" % (llm.folder_id, model), "messages": msgs, "max_tokens": 8000,
                                 "temperature": 0}, self.opener)
             except Exception as e:
-                self.log("Накладная: %s (картинка) не ответила: %r" % (model, e))
+                self.fail(model + " по фото", e)
                 continue
+            self.trace.append("ОТВЕТ %s по фото:\n%s" % (model, out))
             sheet = parse_sheet(out)
             if sheet["rows"]:
                 return sheet, model + " по фото"
@@ -582,7 +607,8 @@ class Reader:
 
     def read_page(self, image):
         """Один лист -> (лист, чем прочитан). Берём вариант, где больше строк сошлось по арифметике."""
-        best, why = None, ""
+        best, why, empty = None, "", True
+        self.reasons, self.trace = [], []           # почему не вышло и что именно ответили сервисы (для разбора сбоев)
         for model in self.ocr_models:
             try:
                 text = self.ocr(image, model)
@@ -590,8 +616,10 @@ class Reader:
                 why = str(e)
                 self.log("Накладная:", why)
                 break
+            self.trace.append("ТЕКСТ %s:\n%s" % (model, text))
             if not text.strip():
                 continue
+            empty = False
             sheet, name = self.ask(text)
             if sheet:
                 good = sum(1 for r in sheet["rows"] if not r["flags"])
@@ -604,7 +632,9 @@ class Reader:
             if sheet:
                 return sheet, name
         if best is None:
-            raise ReadError(why or "Лист не прочитан: ИИ не ответил. Попробуйте ещё раз через минуту.")
+            if not why and empty:
+                why = "На фото не нашлось текста. Снимите лист ближе и ровнее, без бликов."
+            raise ReadError(why or "Лист не прочитан: ИИ не ответил. %s" % "; ".join(dict.fromkeys(self.reasons))[:500])
         return best[0], best[1]
 
 
