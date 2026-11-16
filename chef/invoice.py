@@ -64,7 +64,12 @@ SYSTEM = (
     "В УПД и ТОРГ-12 «стоимость без налога» — это «сумма без НДС», «стоимость с налогом» — «сумма с НДС». "
     "«Пометка от руки» — то, что дописано ручкой рядом со строкой (другое количество, вес); галочки не пиши. "
     "Строки «Итого», «Всего к оплате», пустые строки бланка и строки без количества не пиши. "
-    "Если на листе нет шапки (это продолжение таблицы), оставь поля шапки пустыми.")
+    "Если на листе нет шапки (это продолжение таблицы), оставь поля шапки пустыми. "
+    "Лист мог быть снят боком, и текст идёт вперемешку: строки товаров бери из таблиц после слова «ТАБЛИЦА». "
+    "Никаких пояснений, вступлений, JSON и оформления: только эти строки. Образец ответа:\n"
+    "ВИД: упд\nПОСТАВЩИК: ООО Пример\nИНН: 0000000000\nНОМЕР: 15\nДАТА: 01.02.2026\nИТОГО: 330,00\nСТРОКИ:\n"
+    "1 | 00123 | Товар первый 1 кг | 2 | кг | 100,00 | 200,00 | 220,00 | \n"
+    "2 |  | Товар второй | 1 | шт | 100,00 | 100,00 | 110,00 | 0,9")
 
 
 class ReadError(Exception):
@@ -149,26 +154,79 @@ def seen(value, tokens):
     return value is None or tokens is None or round(value, 3) in tokens
 
 
+HEAD_KEYS = (("ВИД", ("вид", "тип")), ("ПОСТАВЩИК", ("поставщик", "продавец", "supplier", "seller", "vendor")),
+             ("ИНН", ("инн", "inn")), ("НОМЕР", ("номер", "№", "number")), ("ДАТА", ("дата", "date")),
+             ("ИТОГО", ("итого", "всего", "total")), ("СТРОКИ", ("строки", "товары", "позиции", "rows", "items", "lines")))
+ROW_KEYS = (("n", "номер", "№", "п/п"), ("code", "код", "артикул"), ("name", "название", "наименование", "товар"),
+            ("qty", "количество", "кол-во", "кол", "quantity"), ("unit", "единица", "ед"), ("price", "цена"),
+            ("net", "сумма без ндс", "без ндс", "стоимость без налога"),
+            ("gross", "сумма с ндс", "с ндс", "стоимость с налогом", "сумма", "стоимость"),
+            ("note", "пометка от руки", "пометка", "примечание"))
+
+
+def head_key(word):
+    """Как модель ни назови поле («Вид документа», «Продавец», "supplier") — наше название или ''."""
+    w = norm(re.sub(r"[\"'«»_]", " ", str(word))).strip()
+    return next((k for k, names in HEAD_KEYS if any(w.startswith(n) for n in names)), "")
+
+
+def from_json(out):
+    """Модель ответила JSON вместо строк — переписываем его в наш вид; не JSON -> ''."""
+    a, b = out.find("{"), out.rfind("}")
+    if a < 0 or b <= a:
+        return ""
+    try:
+        data = json.loads(out[a:b + 1])
+    except ValueError:
+        return ""
+    if not isinstance(data, dict):
+        return ""
+    lines, rows = [], []
+    for k, v in data.items():
+        key = head_key(k)
+        if key == "СТРОКИ" and isinstance(v, list):
+            rows = v
+        elif key and not isinstance(v, (dict, list)):
+            lines.append("%s: %s" % (key, "" if v is None else v))
+    lines.append("СТРОКИ:")
+    for r in rows:
+        if isinstance(r, dict):
+            low = {norm(str(k)).replace("_", " ").strip(): v for k, v in r.items()}
+            r = [next((low[n] for n in names if low.get(n) is not None), "") for names in ROW_KEYS]
+        if isinstance(r, list):
+            lines.append(" | ".join(re.sub(r"[|\n]", " ", "" if c is None else str(c)) for c in r))
+    return "\n".join(lines)
+
+
 def parse_sheet(out, source=None):
     """Ответ модели -> лист {"kind", "supplier", "inn", "number", "date", "total", "rows"}. source — текст OCR для сверки."""
     out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S)
+    out = from_json(out) or out
     head, lines, in_rows = {}, [], False
     for line in out.splitlines():
         # модели любят оформление: «**ВИД:** упд», «- НОМЕР: 5», таблицу с «|---|» — снимаем его
         line = re.sub(r"^[\s>\-•–—]+(?=\S)", "", re.sub(r"[*`#]", "", line)).strip()
         if not line or re.fullmatch(r"[|\s:\-]+", line):
             continue
-        m = re.match(r"^(ВИД|ПОСТАВЩИК|ИНН|НОМЕР|ДАТА|ИТОГО|СТРОКИ)[^:|]{0,20}:\s*(.*)$", line, re.I)
-        if m and not (in_rows and line.count("|") >= 4):
-            in_rows = m.group(1).upper() == "СТРОКИ"
-            if not in_rows:
-                head[m.group(1).upper()] = m.group(2).strip()
+        if line.count("|") < 4:                            # поля через табуляцию или «;» вместо «|»
+            for sep in ("\t", ";"):
+                if line.count(sep) >= 4:
+                    line = line.replace(sep, "|")
+                    break
+        m = re.match(r"^\|?\s*([^:|]{1,30}?)\s*[:|]\s*(.*)$", line)
+        key = head_key(m.group(1)) if m and line.count("|") <= 2 else ""
+        if key:
+            in_rows = key == "СТРОКИ"
+            if not in_rows and key not in head:
+                head[key] = m.group(2).strip(" |")
             continue
-        if line.count("|") >= (4 if in_rows else 7):       # строки товара узнаём и без слова «СТРОКИ»
-            lines.append([c.strip() for c in line.strip("|").split("|")])
+        if line.count("|") >= 4:                           # строки товара узнаём и без слова «СТРОКИ»
+            cells = [c.strip() for c in line.strip("|").split("|")]
+            if in_rows or sum(1 for c in cells if number(c) is not None) >= 2:
+                lines.append(cells)
     kind = norm(head.get("ВИД", ""))
-    kind = ("упд" if "упд" in kind or "универсальн" in kind else "торг-12" if "торг" in kind else
-            "счёт" if "счет" in kind and "фактур" not in kind else "накладная" if "накладн" in kind else "")
+    kind = ("упд" if "упд" in kind or "универсальн" in kind or "фактур" in kind else "торг-12" if "торг" in kind else
+            "счёт" if "счет" in kind else "накладная" if "накладн" in kind else "")
     tokens = digits_in(source) if source else None
     rows = []
     for c in lines:
@@ -188,6 +246,62 @@ def parse_sheet(out, source=None):
     return {"kind": kind, "supplier": re.sub(r"\s+", " ", head.get("ПОСТАВЩИК", ""))[:200],
             "inn": inn if len(inn) in (10, 12) else "", "number": re.sub(r"^№\s*", "", head.get("НОМЕР", ""))[:40],
             "date": iso_date(head.get("ДАТА", "")), "total": number(head.get("ИТОГО", "")), "rows": rows}
+
+
+COLS = (("name", ("наименован", "назван", "товар")), ("qty", ("кол",)), ("unit", ("ед",)), ("price", ("цена",)),
+        ("net", ("без ндс", "без налога", "без учета")), ("gross", ("с ндс", "с налогом", "с учетом", "всего", "сумма", "стоимость")),
+        ("code", ("код", "артикул")), ("n", ("№", "п/п", "номер")))
+
+
+def table_sheet(text):
+    """Запасной путь без модели: строки товаров прямо из таблицы OCR, по заголовкам колонок. Шапку заполняет шеф."""
+    best = []
+    for part in (text or "").split("ТАБЛИЦА:\n")[1:]:
+        grid = [[c.strip() for c in ln.split("|")] for ln in part.split("\n\n")[0].splitlines()]
+        top = next((k for k, r in enumerate(grid[:12]) if any(norm(c).startswith(("наименован", "товар", "назван")) for c in r)), None)
+        if top is None:
+            continue
+        under = []                                  # вторая строка заголовка: «код | условное обозначение»
+        for r in grid[top + 1:top + 3]:
+            if sum(1 for c in r if number(c) is not None) >= 2:
+                break
+            under.append(r)
+        sub = [norm(" ".join(r[k] for r in under if k < len(r))) for k in range(len(grid[top]))]
+        titles = [norm(t) for t in grid[top]]
+        cols = {}
+        for key, names in COLS:
+            for name in names:
+                k = next((k for k, t in enumerate(titles) if k not in cols.values() and (t.startswith(name) if len(name) < 4 else name in t)
+                          and not (key == "gross" and name in ("сумма", "стоимость") and ("налога" in t or "ндс" in t))
+                          and not (key == "code" and "вид" in t)), None)
+                if k is not None:
+                    if key == "unit" and "код" in sub[k] and k + 1 < len(titles) and not titles[k + 1]:
+                        k += 1                      # УПД: под «Единица измерения» две колонки, нужна вторая
+                    cols[key] = k
+                    break
+        if not {"name", "qty"} <= set(cols):
+            continue
+        rows = []
+        for r in grid[top + 1:]:
+            get = lambda key: r[cols[key]] if key in cols and cols[key] < len(r) else ""
+            name, qty = get("name"), number(get("qty"))
+            if not re.search(r"[А-Яа-яA-Za-z]{3}", name) or qty is None or norm(name).startswith(("итого", "всего")):
+                continue
+            rows.append(check_row({"n": get("n")[:8], "code": re.sub(r"\s+", "", get("code"))[:40], "name": name[:200], "qty": qty,
+                                   "unit": unit_of(get("unit")), "price": number(get("price")), "net": number(get("net")),
+                                   "gross": number(get("gross")), "note": "", "flags": []}))
+        if sum(1 for r in rows if not r["flags"]) > sum(1 for r in best if not r["flags"]):
+            best = rows
+    if not best:
+        return None
+    full = text.split("ТАБЛИЦА:")[0]
+    m = re.search(r"№\s*([^\s,;]{1,30})\s+от\s+([^\n]{6,24})", full)
+    inn = re.search(r"ИНН[^\d]{0,12}(\d{10,12})", full)
+    low = norm(full[:600])
+    kind = ("упд" if "универсальн" in low or "фактур" in low else "торг-12" if "торг-12" in low or "товарная накладная" in low else
+            "счёт" if "счет на оплату" in low or "счет №" in low else "накладная")
+    return {"kind": kind, "supplier": "", "inn": inn.group(1) if inn and len(inn.group(1)) in (10, 12) else "",
+            "number": m.group(1) if m else "", "date": iso_date(m.group(2)) if m else "", "total": None, "rows": best}
 
 
 def check_row(row):
@@ -536,6 +650,8 @@ class Reader:
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise ReadError("Распознавание текста не ответило: %s" % getattr(e, "reason", e))
         ann = ((data.get("result") or data).get("textAnnotation")) or {}
+        if ann.get("rotate") not in (None, "", "ANGLE_0"):
+            self.trace.append("ПОВОРОТ листа по мнению распознавания: %s" % ann.get("rotate"))
         return ocr_text(ann)
 
     # ---- модель раскладывает текст по полям
@@ -554,7 +670,8 @@ class Reader:
             sheet = parse_sheet(out, text)
             if sheet["rows"] or sheet["kind"]:
                 return sheet, name
-            self.reasons.append("%s ответила не в том виде" % name)
+            start = re.sub(r"\s+", " ", out or "").strip()[:140]
+            self.reasons.append("%s ответила не в том виде: «%s»" % (name, start) if start else "%s вернула пустой ответ" % name)
             self.log("Накладная: %s вернула непонятный ответ: %r" % (name, (out or "")[:200]))
         return None, ""
 
@@ -628,13 +745,17 @@ class Reader:
                 if sheet["rows"] and good == len(sheet["rows"]):
                     break                          # всё сошлось: второй проход не нужен
         if best is None or not best[0]["rows"]:
+            for block in self.trace:                # модели не справились: строки прямо из таблицы распознавания
+                sheet = table_sheet(block) if block.startswith("ТЕКСТ ") else None
+                if sheet and any(not r["flags"] for r in sheet["rows"]):
+                    return sheet, "таблица листа без ИИ: шапку и строки проверьте"
             sheet, name = self.look(image)
             if sheet:
                 return sheet, name
         if best is None:
             if not why and empty:
                 why = "На фото не нашлось текста. Снимите лист ближе и ровнее, без бликов."
-            raise ReadError(why or "Лист не прочитан: ИИ не ответил. %s" % "; ".join(dict.fromkeys(self.reasons))[:500])
+            raise ReadError(why or "Лист не прочитан: ИИ не ответил. %s" % "; ".join(dict.fromkeys(self.reasons))[:900])
         return best[0], best[1]
 
 

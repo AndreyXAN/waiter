@@ -620,6 +620,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, invoice_out(self.the_invoice(q("id"))))
         if what == "invoice/catalog" and method == "GET":
             return self.send(HTTPStatus.OK, {"catalog": [{"name": p["name"], "unit": p["unit"]} for p in invoice_ctx()[0]]})
+        if what == "invoice/trace" and method == "GET":       # что прочитало распознавание и что ответили модели
+            inv = self.the_invoice(q("id"))
+            parts = []
+            for n in range(1, inv["pages"] + 1):
+                try:
+                    with open(photo_path(inv["id"], n) + ".txt", encoding="utf-8") as f:
+                        blocks = re.split(r"(?m)^(?=(?:ОТВЕТ|ТЕКСТ|ПОВОРОТ) )", f.read())
+                except OSError:
+                    continue
+                blocks = sorted((b.strip() for b in blocks if b.strip()), key=lambda b: not b.startswith("ОТВЕТ"))   # ответы моделей — первыми
+                parts.append("ЛИСТ %d\n%s" % (n, "\n\n".join(b[:6000] for b in blocks)))
+            return self.send(HTTPStatus.OK, {"text": "\n\n".join(parts)[:40000]})
         if what == "invoice/photo" and method == "GET":
             inv = self.the_invoice(q("id"))
             need(q("n").isdigit() and 1 <= int(q("n")) <= inv["pages"], "Такого листа нет.", HTTPStatus.NOT_FOUND)
