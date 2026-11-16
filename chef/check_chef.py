@@ -163,12 +163,30 @@ class FakeIiko:
     def __init__(self):
         self.paths = []
         self.password_ok = True
+        self.write = ""            # как «iiko» встретит накладную: "", timeout, denied, invalid
+        self.docs = []             # накладные, которые «iiko» приняла
 
     def __call__(self, req, timeout=None):
         u = urlparse(req.full_url)
         path = u.path.split("/resto/api", 1)[1]
         q = parse_qs(u.query)
         self.paths.append(path)
+        if path == "/auth" and q.get("login") == ["api_invoices"]:      # отдельная учётка для записи накладных
+            if q.get("pass") != [hashlib.sha1("секрет".encode()).hexdigest()]:
+                raise urllib.error.HTTPError(req.full_url, 401, "err", {}, io.BytesIO(b"Wrong login or password"))
+            return io.BytesIO(b"key-1")
+        if path == "/suppliers":
+            return io.BytesIO("<employees><employee><id>s-old</id><name>ИП Рыбак</name><deleted>true</deleted></employee><employee><id>s-fish</id><name>ИП  рыбак</name><deleted>false</deleted></employee></employees>".encode())
+        if path == "/documents/import/incomingInvoice":
+            assert req.get_method() == "POST" and req.get_header("Content-type") == "application/xml"
+            if self.write == "timeout":
+                raise OSError("timed out")
+            if self.write == "denied":
+                raise urllib.error.HTTPError(req.full_url, 403, "err", {}, io.BytesIO(b"Permission denied"))
+            if self.write == "invalid":
+                return io.BytesIO("<documentValidationResult><valid>false</valid><errorMessage>Период закрыт</errorMessage></documentValidationResult>".encode())
+            self.docs.append(req.data.decode("utf-8"))
+            return io.BytesIO(b"<documentValidationResult><valid>true</valid><warning>false</warning><documentNumber>IN-7</documentNumber></documentValidationResult>")
         if path == "/auth":
             if not self.password_ok:
                 raise urllib.error.HTTPError(req.full_url, 401, "err", {}, io.BytesIO(b"Wrong login or password"))
@@ -914,6 +932,56 @@ def check_invoices(boss, stranger, fake):
     st, r = boss.call("GET", "invoice?id=%d" % iid3)
     check(st == 200 and "iiko" in r["view"]["warns"][0] and r["view"]["rows"][0]["product"] == "", "без iiko лист всё равно прочитан, товары не подставлены")
     chef.CACHE = old
+    print("Накладные по фото: запись в iiko отдельной учёткой")
+    writes = lambda: [p for p in fake.paths if p not in stock.READ_ONLY_PATHS]
+    check(writes() == [] and not os.path.exists(chef.account_path()), "пока учётки для накладных нет, в iiko ничего не писалось")
+    os.environ["IIKO_SERVER_URL"], chef.WRITE_OPENER = "https://iiko.test/resto", fake
+    st, r = boss.call("GET", "me")
+    check(r["owner"] is True and not chef.is_owner({"id": 999}), "учётку задаёт только владелец кабинета (вошёл первым)")
+    st, r = boss.call("POST", "invoice/account", {"login": "api_reports", "password": "пароль"})
+    check(st == 400 and "отчётов" in r["error"], "учётку для отчётов под запись не принять")
+    st, r = boss.call("POST", "invoice/account", {"login": "api_invoices", "password": "не тот"})
+    check(st == 400 and "не пустила" in r["error"] and not os.path.exists(chef.account_path()), "неверный пароль: учётка не сохранена")
+    st, r = boss.call("POST", "invoice/account", {"login": "api_invoices", "password": " секрет "})
+    check(st == 200 and r == {"set": True, "login": "api_invoices"} and oct(os.stat(chef.account_path()).st_mode & 0o777) == "0o600",
+          "учётка проверена входом в iiko и сохранена в закрытый файл")
+    st, r = boss.call("POST", "invoice/account", {"check": True})
+    check(r == {"set": True, "login": "api_invoices"} and "секрет" not in json.dumps(r, ensure_ascii=False), "экран показывает логин, пароль не отдаётся")
+    fake.write = "timeout"
+    st, r = boss.call("POST", "invoice/send", {"id": iid})
+    check(st == 200 and r["state"] == "ready" and r["iiko_doc"]["ok"] is False and r["iiko_doc"]["unclear"] is True, "iiko не ответила: накладная готова, исход неизвестен")
+    st, _ = boss.call("POST", "invoice/iiko", {"id": iid})
+    st2, _ = boss.call("POST", "invoice/reopen", {"id": iid})
+    check(st == 409 and st2 == 409, "после неясной отправки нет ни слепого повтора, ни правки")
+    fake.write = "denied"
+    st, r = boss.call("POST", "invoice/iiko", {"id": iid, "again": True})
+    check(r["iiko_doc"]["ok"] is False and not r["iiko_doc"]["unclear"] and "нет права" in r["iiko_doc"]["error"], "у учётки нет права: причина на экране")
+    fake.write = "invalid"
+    st, r = boss.call("POST", "invoice/iiko", {"id": iid})
+    check("Период закрыт" in r["iiko_doc"]["error"] and fake.docs == [], "iiko отклонила накладную: её слова на экране")
+    fake.write = ""
+    st, r = boss.call("POST", "invoice/iiko", {"id": iid})
+    check(st == 200 and r["iiko_doc"]["ok"] is True and r["iiko_doc"]["number"] == "IN-7" and len(fake.docs) == 1, "накладная создана в iiko, номер показан")
+    import xml.etree.ElementTree as ET
+    d = ET.fromstring(fake.docs[0])
+    check(d.findtext("status") == "NEW" and d.findtext("supplier") == "s-fish" and d.findtext("defaultStore") == KITCHEN
+          and d.findtext("dateIncoming") == "09.11.2026" and d.findtext("documentNumber") == "ФОТО-%d" % iid,
+          "в iiko ушла накладная БЕЗ проведения: статус NEW, действующий поставщик, склад кухни, дата документа")
+    its = [(i.findtext("product"), float(i.findtext("amount")), float(i.findtext("sum")), float(i.findtext("price")), i.findtext("store")) for i in d.iter("item")]
+    check(its == [("p-sudak", 5.0, 2750.0, 550.0, KITCHEN), ("p-cream", 5.0, 800.0, 160.0, KITCHEN), ("p-sugar", 3.0, 750.0, 250.0, KITCHEN)],
+          "строки: товар iiko, количество в единицах iiko, сумма и цена с НДС")
+    st, _ = boss.call("POST", "invoice/iiko", {"id": iid, "again": True})
+    st2, _ = boss.call("POST", "invoice/reopen", {"id": iid})
+    check(st == 409 and st2 == 409 and len(fake.docs) == 1, "вторую такую же накладную в iiko не создать, готовую в iiko не править")
+    check(set(writes()) <= invoice.WRITE_PATHS and "PROCESSED" not in fake.docs[0], "запись в iiko: только создание приходной, проведения нет")
+    try:
+        invoice.Writer("https://iiko.test/resto", "api_invoices", "секрет", opener=fake).call("POST", "/documents/import/outgoingInvoice", {})
+        check(False, "чужой адрес записи отклонён")
+    except invoice.IikoRefused:
+        check(True, "чужой адрес записи отклонён")
+    st, r = boss.call("POST", "invoice/account", {"off": True})
+    check(r["set"] is False and not os.path.exists(chef.account_path()), "учётку можно убрать: запись в iiko выключена")
+    chef.WRITE_OPENER = None
     with open(os.path.join(HERE, "chef.html"), encoding="utf-8") as f:
         page = f.read()
     check("Накладная по фото" in page and 'capture="environment"' in page and "invoice/send" in page, "на странице есть экран накладных с камерой")

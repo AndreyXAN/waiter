@@ -393,7 +393,7 @@ const inv = { on: false, id: null, pages: 0, cur: null, open: -1, catalog: null,
 const rub = x => x == null ? "—" : Number(x).toLocaleString("ru-RU", { minimumFractionDigits: Number.isInteger(x) ? 0 : 2, maximumFractionDigits: 2 }) + " ₽";
 const qn = x => x == null ? "—" : Number(x).toLocaleString("ru-RU", { maximumFractionDigits: 3 });
 const dmy = d => d && d.length >= 10 ? `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}` : "";
-const STATES = { reading: "читается", draft: "черновик", ready: "готова, ждёт iiko", error: "не прочитана" };
+const STATES = { reading: "читается", draft: "черновик", ready: "готова", error: "не прочитана" };
 const FLAGS = { digits: "таких цифр на листе не видно: проверьте", math: "количество × цена не даёт суммы: проверьте цифры",
                 empty: "нет количества или суммы", unit: "единицы разные: проверьте, сколько это в iiko" };
 function invFrame(title, body) {
@@ -416,6 +416,7 @@ async function openInvoices() {
     const on = (a, b) => (r.from === a && r.to === b ? ' class="primary"' : "");
     box.innerHTML = `<button class="primary" id="shoot" style="padding:14px">Сфотографировать накладную</button>
       <span class="muted">Снимите все листы: накладную или УПД и счёт, если он есть. Сервер прочитает их, подберёт товары и покажет, где выросла цена. Фото сохраняются.</span>
+      ${me.owner ? `<button id="acc">Учётка iiko для накладных</button>` : ""}
       <h2>История по датам</h2>
       <div class="row"><button data-days=""${on("", "")}>Все</button><button data-days="0"${on(shift(0), shift(0))}>Сегодня</button><button data-days="1"${on(shift(-1), shift(-1))}>Вчера</button><button data-days="6"${on(shift(-6), shift(0))}>7 дней</button></div>
       <div class="row"><label style="flex:1 1 130px">День или с<input type="date" id="hfrom" value="${r.from}" max="${r.today}"></label>
@@ -425,6 +426,7 @@ async function openInvoices() {
         <span class="muted">${i.number ? "№ " + esc(i.number) + " · " : ""}${dmy(i.doc_date) || "без даты"} · снята ${dmy(i.shot)} · листов: ${i.pages} · ${STATES[i.state] || ""}</span></div>`).join("")
         : `<p class="muted" style="margin:0">${r.from ? "За эти дни накладных нет." : "Пока ни одной накладной."}</p>`}`;
     document.getElementById("shoot").onclick = newInvoice;
+    if (me.owner) document.getElementById("acc").onclick = openAccount;
     box.querySelectorAll("[data-days]").forEach(d => d.onclick = () => {
       const n = d.dataset.days;
       inv.from = n === "" ? "" : n === "1" ? shift(-1) : shift(-n); inv.to = n === "" ? "" : n === "1" ? shift(-1) : shift(0);
@@ -536,6 +538,38 @@ function traceWire(r) {
   };
   c.onclick = async () => { try { await navigator.clipboard.writeText(box.textContent); toast("Скопировано: вставьте в переписку"); } catch (e) { toast("Не скопировалось: выделите текст пальцем"); } };
 }
+// запись в iiko: только приходная без проведения, только когда задана отдельная учётка
+const iikoLocked = r => !!(r.iiko_doc && (r.iiko_doc.ok || r.iiko_doc.unclear));
+const iikoCan = r => r.iiko_on && !(r.iiko_doc && r.iiko_doc.ok);
+function iikoNote(r) {
+  const d = r.iiko_doc;
+  if (d && d.ok) return `Создана в iiko под номером ${esc(d.number)}. Бухгалтер проверит суммы и проведёт её в iikoOffice.`;
+  if (d && d.unclear) return `<span class="bad">iiko не ответила, и неизвестно, создалась ли накладная. Посмотрите в iikoOffice приходные накладные за ${dmy(r.iiko.date)}. Если её там нет, отправьте ещё раз. ${esc(d.error)}</span>`;
+  if (d) return `<span class="bad">В iiko не ушла. ${esc(d.error)}</span>`;
+  if (r.iiko_on) return "В iiko ещё не отправлена. Она уйдёт без проведения.";
+  return "В iiko она появится без проведения, как только будет задана учётка с правом создавать приходные накладные. Сейчас в iiko ничего не записано.";
+}
+async function openAccount() {
+  const box = invFrame("Учётка iiko", `<p class="muted">Загрузка…</p>`);
+  document.getElementById("back").onclick = openInvoices;
+  const draw = (a, note) => {
+    box.innerHTML = `<div class="fact"><b>${a.set ? "Учётка задана: " + esc(a.login) : "Учётка не задана"}</b><span>${a.set ? "Готовые накладные уходят в iiko без проведения." : "Пока её нет, в iiko ничего не пишется."}</span></div>
+      <span class="muted">Нужен отдельный сотрудник iiko только с правами: вход в систему, просмотр справочников, создание приходных накладных. Без права проведения. Учётку для отчётов сюда не вводить.</span>
+      <form id="accf" class="ied" autocomplete="off"><label>Логин сотрудника iiko<input name="login" autocomplete="off" autocapitalize="none" value="${esc(a.login || "")}"></label>
+        <label>Пароль<input name="password" type="password" autocomplete="new-password"></label>
+        <div class="row"><button class="primary">Проверить и сохранить</button>${a.set ? `<button type="button" id="accoff">Убрать учётку</button>` : ""}</div></form>
+      ${note ? `<p class="${note.bad ? "bad" : "good"}" style="margin:0">${esc(note.text)}</p>` : ""}`;
+    document.getElementById("accf").onsubmit = async ev => {
+      ev.preventDefault();
+      const f = new FormData(ev.target);
+      try { draw(await api("POST", "invoice/account", { login: f.get("login"), password: f.get("password") }), { text: "iiko пустила эту учётку. Сохранено." }); }
+      catch (e) { draw(a, { bad: true, text: e.message }); }
+    };
+    const off = document.getElementById("accoff");
+    if (off) off.onclick = async () => { if (confirm("Убрать учётку? Накладные перестанут уходить в iiko.")) draw(await api("POST", "invoice/account", { off: true }), { text: "Учётка убрана." }); };
+  };
+  try { draw(await api("POST", "invoice/account", { check: true })); } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; }
+}
 function drawInvoice(r) {
   const box = document.getElementById("invbody");
   if (!box || !inv.on) return;
@@ -558,7 +592,7 @@ function drawInvoice(r) {
   const v = r.view, ro = r.state === "ready";
   const unsure = v.supplier_how === "guess";
   box.innerHTML = `${photos(r)}
-    ${ro ? `<div class="fact"><b>Накладная готова.</b><span>В iiko она появится без проведения, как только подключим учётку с правом создавать приходные накладные. Сейчас в iiko ничего не записано.</span>
+    ${ro ? `<div class="fact"><b>${r.iiko_doc && r.iiko_doc.ok ? "Накладная в iiko, не проведена." : "Накладная готова."}</b><span>${iikoNote(r)}</span>
       <span class="muted">Склад: ${esc(r.iiko.store || "—")} · поставщик: ${esc(r.iiko.supplier)} · № ${esc(r.iiko.number || "без номера")} от ${dmy(r.iiko.date)} · строк: ${r.iiko.items.length} · ${rub(r.iiko.sum)}${r.sent ? ` · отправил ${esc(r.sent.by)}` : ""}</span></div>` : ""}
     ${v.warns.map(w => `<p class="note bad" style="margin:0">${esc(w)}</p>`).join("")}
     ${v.notes.map(w => `<p class="good" style="margin:0">${esc(w)}</p>`).join("")}
@@ -577,7 +611,7 @@ function drawInvoice(r) {
     <div>${v.rows.map(x => rowHtml(x, ro)).join("")}</div>
     <div class="sum big"><span>Итого с НДС</span><span>${rub(v.total)}</span></div>
     ${v.total_doc != null && Math.abs(v.total_doc - v.total) > 0.1 ? `<span class="muted">На листе итог ${rub(v.total_doc)}</span>` : ""}
-    ${ro ? `<div class="row"><button id="reopen">Вернуть на правку</button></div>` : `
+    ${ro ? `<div class="row">${iikoCan(r) ? `<button class="primary" id="toiiko">${r.iiko_doc && r.iiko_doc.unclear ? "В iikoOffice её нет, отправить ещё раз" : "Отправить в iiko без проведения"}</button>` : ""}${iikoLocked(r) ? "" : `<button id="reopen">Вернуть на правку</button>`}</div>` : `
     <form id="iadd" style="display:grid;gap:8px;min-width:0"><h2>Добавить строку</h2>
       <input name="name" placeholder="Название, как на листе" maxlength="200" required>
       <div class="row"><input name="qty" type="number" min="0" step="any" inputmode="decimal" placeholder="Сколько" required style="flex:1 1 80px;width:auto">
@@ -586,7 +620,12 @@ function drawInvoice(r) {
     ${v.blockers.length ? `<p class="warn" style="margin:0">Чтобы передать бухгалтеру: ${v.blockers.map(esc).join("; ")}.</p>` : ""}
     <div class="row"><button class="primary" id="isend" style="flex:1 1 200px;padding:14px" ${v.blockers.length ? "disabled" : ""}>Готово, передать бухгалтеру</button><button id="del">Удалить</button></div>`}
     <span class="muted">${r.via ? "Прочитано: " + esc(r.via) + ". " : ""}Цены с НДС. Сравнение — с прошлым приходом от этого же поставщика в iiko.</span>`;
-  if (ro) { document.getElementById("reopen").onclick = () => invSend("invoice/reopen", {}); return; }
+  if (ro) {
+    const re = document.getElementById("reopen"), go = document.getElementById("toiiko");
+    if (re) re.onclick = () => invSend("invoice/reopen", {});
+    if (go) go.onclick = async () => { go.disabled = true; go.textContent = "Отправляю в iiko…"; await invSend("invoice/iiko", { again: !!(r.iiko_doc && r.iiko_doc.unclear) }); };
+    return;
+  }
   if (!inv.catalog) api("GET", "invoice/catalog").then(c => { inv.catalog = c.catalog; const d = document.getElementById("cat"); if (d) d.innerHTML = c.catalog.map(p => `<option value="${esc(p.name)}">`).join(""); }).catch(() => {});
   document.getElementById("ivend").onchange = ev => {
     let s = ev.target.value;
