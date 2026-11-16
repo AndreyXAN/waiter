@@ -430,7 +430,7 @@ def from_iiko(fn, *args):
 def product_answer(picked, days, want_why, data):
     """Движения товаров и, если просят, разбор «почему не хватает»; один поход в iiko на всех."""
     rows, inventories = from_iiko(cache().moves, [i["raw"] for i in picked])
-    today = datetime.date.today()
+    today = stock.venue_today()
     out = []
     for item in picked:
         rs = stock.clean(rows, item["raw"])
@@ -444,7 +444,7 @@ def product_answer(picked, days, want_why, data):
 def new_purchase(query, data, draft=None, supplier=None):
     cover, window = query.get("cover") or stock.COVER, query.get("window") or stock.WINDOW
     rows = from_iiko(cache().purchase_rows)
-    today = datetime.date.today()
+    today = stock.venue_today()
     p = stock.purchase(data["items"], rows, cover, window, query.get("since_last"), today)
     return stock.purchase_merge(draft, p, supplier) if draft and draft.get("made") == today.isoformat() else p
 
@@ -452,7 +452,7 @@ def new_purchase(query, data, draft=None, supplier=None):
 def purchase_view(p):
     """Закупка для экрана: без служебной карты поставщиков."""
     return dict({k: v for k, v in p.items() if k != "suppliers"}, vendors=stock.vendors(p),
-                fresh=p.get("made") == datetime.date.today().isoformat())
+                fresh=p.get("made") == stock.venue_today().isoformat())
 
 
 def order_amount(body):

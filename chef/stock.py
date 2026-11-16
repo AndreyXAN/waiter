@@ -16,6 +16,8 @@
     IIKO_SERVER_LOGIN     логин сотрудника только для просмотра (api_reports)
     IIKO_SERVER_PASSWORD  его пароль
     CHEF_STORE            название склада, по умолчанию «Склад кухня»
+    REPORTS_TZ            часовой пояс ресторана, по умолчанию Europe/Moscow (сервер кабинета живёт по UTC,
+                          а iiko понимает время запроса как время ресторана)
 """
 import datetime
 import hashlib
@@ -29,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
 
 TIMEOUT = 90
 DAYS = 14                    # за сколько дней считаем средний расход
@@ -52,6 +55,20 @@ class StockError(Exception):
 
 class WriteRefused(StockError):
     """Попытка вызвать адрес не из списка чтения."""
+
+
+def venue_now():
+    """Время ресторана. Сервер кабинета живёт по UTC, а iiko понимает время в запросе как своё (московское):
+    с datetime.now() остатки приходили на 3 часа назад, а после полуночи «сегодня» было ещё вчера."""
+    try:
+        tz = ZoneInfo((os.environ.get("REPORTS_TZ") or "").strip() or "Europe/Moscow")
+    except Exception:         # нет базы часовых поясов: московское время
+        tz = datetime.timezone(datetime.timedelta(hours=3))
+    return datetime.datetime.now(tz).replace(tzinfo=None)
+
+
+def venue_today():
+    return venue_now().date()
 
 
 def norm(s):
@@ -116,7 +133,7 @@ class Server:
 
     def olap(self, key, rows, days, fields=("Amount.In", "Amount.Out"), **filters):
         """Отчёт по проводкам склада кухни за days дней, включая сегодня."""
-        today = datetime.date.today()
+        today = venue_today()
         flt = {"DateTime.DateTyped": {"filterType": "DateRange", "periodType": "CUSTOM",
                                       "from": (today - datetime.timedelta(days=days)).isoformat(),
                                       "to": (today + datetime.timedelta(days=1)).isoformat(),
@@ -166,7 +183,7 @@ class Server:
         if not store:
             raise StockError("В iiko нет склада «%s». Есть: %s." % (self.store, ", ".join(sorted(stores.values()))))
         self.store = stores[store]        # как записано в iiko: отчёты фильтруют по точному названию
-        now = datetime.datetime.now()
+        now = venue_now()
         try:
             balance = json.loads(self.call("GET", "/v2/reports/balance/stores",
                                            {"key": key, "timestamp": now.strftime("%Y-%m-%dT%H:%M:%S")}))
@@ -185,7 +202,7 @@ def num(v):
 
 def build(products, balance, moves, store_id, store_name, stores=None, today=None):
     """Товары склада: остаток, единица, расход в день и на сколько дней хватит; others — остаток на других складах."""
-    today = today or datetime.date.today()
+    today = today or venue_today()
     since, amount, out, used, seen, others = (today - datetime.timedelta(days=DAYS)).isoformat(), {}, {}, set(), set(), {}
     for r in balance:
         if r.get("store") == store_id:

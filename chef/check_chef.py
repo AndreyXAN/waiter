@@ -187,6 +187,7 @@ class FakeIiko:
             return io.BytesIO(("<productDtoes>%s</productDtoes>" % xml).encode())
         if path == "/v2/reports/balance/stores":
             assert q.get("timestamp"), "остатки без времени"
+            self.stamp = q["timestamp"][0]
             return io.BytesIO(json.dumps(BALANCE).encode())
         if path == "/v2/reports/olap":
             body = json.loads(req.data)
@@ -427,6 +428,10 @@ def run(port):
     check(fake.paths == ["/auth", "/corporation/stores", "/products", "/v2/reports/balance/stores",
                          "/v2/reports/olap", "/logout"], "один вход в iiko на всё и выход после него (лицензия)")
     check(all(p in stock.READ_ONLY_PATHS for p in fake.paths), "в iiko ушли только запросы на чтение")
+    msk = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=3))).replace(tzinfo=None)
+    sent = datetime.datetime.strptime(getattr(fake, "stamp", "2000-01-01T00:00:00"), "%Y-%m-%dT%H:%M:%S")
+    check(abs((sent - msk).total_seconds()) < 600,
+          "остатки просим на московское время, а не на время сервера (UTC): иначе iiko отдаёт их на 3 часа назад")
 
     print("Разметка по видам")
     for _ in range(50):                      # разметка идёт в фоне: ждём, пока закончится
