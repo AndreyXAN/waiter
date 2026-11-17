@@ -560,25 +560,15 @@ class Handler(BaseHTTPRequestHandler):
     def shared(self, parts):
         """Листы накладной по секретной ссылке, без входа: только фото и шапка, ничего менять нельзя."""
         inv = shared_invoice(parts[0])
-        if len(parts) == 2 and parts[1] == "all.zip":       # все листы одним архивом (просьба Андрея 17.11.2026)
-            import io
-            import zipfile
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:      # JPEG уже сжат: архив без сжатия
-                for n in range(1, inv["pages"] + 1):
-                    with open(photo_path(inv["id"], n), "rb") as f:
-                        image = f.read()
-                    z.writestr("list-%d.%s" % (n, "png" if invoice.mime_of(image) == "PNG" else "jpg"), image)
-            d = inv["doc_date"] or ""
-            name = "nakladnaya-%d%s.zip" % (inv["id"], "-" + d if d else "")
-            return self.send(HTTPStatus.OK, buf.getvalue(), "application/zip",
-                             [("Content-Disposition", 'attachment; filename="%s"' % name)])
         if len(parts) == 2:
             need(parts[1].isdigit() and 1 <= int(parts[1]) <= inv["pages"], "Нет такой страницы.", HTTPStatus.NOT_FOUND)
             with open(photo_path(inv["id"], parts[1]), "rb") as f:
                 image = f.read()
-            return self.send(HTTPStatus.OK, image, "image/png" if invoice.mime_of(image) == "PNG" else "image/jpeg",
-                             [("Cache-Control", "private, max-age=86400")])
+            ext = "png" if invoice.mime_of(image) == "PNG" else "jpg"
+            heads = [("Cache-Control", "private, max-age=86400")]
+            if "dl=1" in (self.path.split("?", 1) + [""])[1]:      # кнопка «Скачать все листы»: сохранить файлом
+                heads.append(("Content-Disposition", 'attachment; filename="nakladnaya-%d-list-%s.%s"' % (inv["id"], parts[1], ext)))
+            return self.send(HTTPStatus.OK, image, "image/png" if ext == "png" else "image/jpeg", heads)
         need(len(parts) == 1, "Нет такой страницы.", HTTPStatus.NOT_FOUND)
         esc = lambda v: str(v or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
         d = inv["doc_date"]
@@ -593,8 +583,12 @@ class Handler(BaseHTTPRequestHandler):
                 '.dl{display:inline-block;margin:0 0 16px;padding:12px 18px;border-radius:12px;background:var(--accent);color:#1E1B22;'
                 'text-decoration:none;font-weight:500}'
                 '</style><div class="brand-hd"><span class="brand"></span><span class="sub">Накладная по фото</span></div>'
-                '<h1>%s</h1><a class="dl" href="%s/all.zip" download>Скачать все листы (%d)</a>'
-                '<p>Нажмите на лист, чтобы открыть его крупно.</p>%s</html>' % (esc(title), parts[0], inv["pages"], imgs))
+                '<h1>%s</h1><a class="dl" id="dl" href="#">Скачать все листы (%d)</a>'
+                '<p>Нажмите на лист, чтобы открыть его крупно.</p>%s'
+                '<script>document.getElementById("dl").onclick=function(e){e.preventDefault();'   # каждый лист отдельным файлом, по очереди
+                'for(var n=1;n<=%d;n++)(function(n){setTimeout(function(){var a=document.createElement("a");'
+                'a.href="%s/"+n+"?dl=1";a.download="";document.body.appendChild(a);a.click();a.remove();},(n-1)*700);})(n);};'
+                '</script></html>' % (esc(title), inv["pages"], imgs, inv["pages"], parts[0]))
         return self.send(HTTPStatus.OK, page, "text/html; charset=utf-8")
 
     def send(self, status, body, ctype="application/json; charset=utf-8", headers=()):
