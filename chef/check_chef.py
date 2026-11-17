@@ -979,6 +979,12 @@ def check_invoices(boss, stranger, fake):
     check(link.startswith("https://127.0.0.1") and got[0][0] == 200 and "ИП Рыбак" in got[0][1].decode() and got[1][0] == 200
           and got[1][1][:3] == b"\xff\xd8\xff" and got[2][0] == 404 and got[3][0] == 404,
           "в примечании iiko ссылка на фото: листы открываются без входа, чужая ссылка не открывает ничего")
+    c.request("GET", "/chef/p/%s/2?dl=1" % tail)
+    resp = c.getresponse()
+    body, disp = resp.read(), resp.getheader("Content-Disposition") or ""
+    check(resp.status == 200 and body[:3] == b"\xff\xd8\xff" and "attachment" in disp and "list-2.jpg" in disp
+          and "Скачать все листы (2)" in got[0][1].decode() and "?dl=1" in got[0][1].decode() and not got[1][0] != 200,
+          "«Скачать все листы»: каждый лист скачивается отдельным файлом, без архива")
     its = [(i.findtext("product"), float(i.findtext("amount")), float(i.findtext("sum")), float(i.findtext("price")), i.findtext("store")) for i in d.iter("item")]
     check(its == [("p-sudak", 5.0, 2750.0, 550.0, KITCHEN), ("p-cream", 5.0, 800.0, 160.0, KITCHEN), ("p-sugar", 3.0, 750.0, 250.0, KITCHEN)],
           "строки: товар iiko, количество в единицах iiko, сумма и цена с НДС")
