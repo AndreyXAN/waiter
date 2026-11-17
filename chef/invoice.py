@@ -19,12 +19,16 @@
 """
 import base64
 import datetime
+import hashlib
 import json
 import os
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
+import xml.etree.ElementTree as ET
+from xml.sax.saxutils import escape
 
 from stock import day, norm, num, same_word, words
 
@@ -779,3 +783,100 @@ def giga_upload(llm, image, mime, opener):
         "Authorization": "Bearer " + llm._token()})
     with opener(req, timeout=OCR_TIMEOUT, context=llm.ctx) as r:
         return json.loads(r.read().decode("utf-8"))["id"]
+
+
+# ---------------------------------------------------------------- запись в iiko: приходная накладная БЕЗ проведения
+# Единственное место, где кабинет шефа пишет в iiko. Отдельная учётка iiko с одним правом «создавать приходные накладные»
+# (решение Андрея 12.11.2026); учётка api_reports сюда не подставляется. Адреса — только эти четыре.
+WRITE_PATHS = {"/auth", "/logout", "/suppliers", "/documents/import/incomingInvoice"}
+IMPORT_PATH = "/documents/import/incomingInvoice"
+STATUS_NEW = "NEW"          # NEW — не проведена; проводит бухгалтер в iikoOffice. Другого статуса программа не шлёт.
+WRITE_TIMEOUT = 90
+
+
+class IikoRefused(Exception):
+    """iiko не приняла накладную. unclear — ответа не дождались: накладная могла создаться, повтор только после проверки."""
+
+    def __init__(self, message, unclear=False):
+        Exception.__init__(self, message)
+        self.unclear = unclear
+
+
+def invoice_xml(doc):
+    """Приходная накладная для iiko (resto API, XML). Статус всегда NEW: без проведения."""
+    items = []
+    for n, it in enumerate(doc["items"], 1):
+        amount, total = float(it["amount"]), float(it["sum"])
+        items.append("<item><num>%d</num><product>%s</product><store>%s</store><amount>%s</amount><actualAmount>%s</actualAmount>"
+                     "<price>%s</price><sum>%s</sum></item>" % (
+                         n, escape(it["product_id"]), escape(doc["store_id"]), ("%.3f" % amount), ("%.3f" % amount),
+                         ("%.2f" % (total / amount)), ("%.2f" % total)))
+    d = datetime.date.fromisoformat(doc["date"])
+    return ("<document><items>%s</items><comment>%s</comment><documentNumber>%s</documentNumber><dateIncoming>%s</dateIncoming>"
+            "<useDefaultDocumentTime>true</useDefaultDocumentTime><incomingDocumentNumber>%s</incomingDocumentNumber>"
+            "<defaultStore>%s</defaultStore><supplier>%s</supplier><status>%s</status></document>" % (
+                "".join(items), escape(doc.get("comment", "")), escape(doc["doc_number"]), d.strftime("%d.%m.%Y"),
+                escape(doc.get("number", "")), escape(doc["store_id"]), escape(doc["supplier_id"]), STATUS_NEW))
+
+
+class Writer:
+    def __init__(self, url, login, password, opener=None, log=print):
+        self.url = url.rstrip("/") + "/api"
+        self.login = login
+        self.pass_hash = hashlib.sha1(password.encode()).hexdigest()
+        self.opener = opener or urllib.request.urlopen
+        self.log = log
+
+    def call(self, method, path, params, body=None):
+        if path not in WRITE_PATHS:
+            raise IikoRefused("Запрос %s в iiko не разрешён." % path)
+        req = urllib.request.Request(self.url + path + "?" + urllib.parse.urlencode(params), data=body, method=method)
+        if body is not None:
+            req.add_header("Content-Type", "application/xml")
+        try:
+            with self.opener(req, timeout=WRITE_TIMEOUT) as r:
+                return r.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as e:
+            text = re.sub(r"\s+", " ", e.read().decode("utf-8", "replace")).strip()[:300]
+            if path == "/auth":
+                raise IikoRefused("iiko не пустила учётку %s (%d): %s. Проверьте логин, пароль и право входа." % (self.login, e.code, text or "нет ответа"))
+            if e.code in (401, 403):
+                raise IikoRefused("У учётки %s в iiko нет права на это действие (%d, %s): %s" % (self.login, e.code, path, text or "нет ответа"))
+            raise IikoRefused("iiko ответила ошибкой %d (%s): %s" % (e.code, path, text or "нет ответа"), unclear=path == IMPORT_PATH and e.code >= 500)
+        except (urllib.error.URLError, OSError) as e:
+            raise IikoRefused("Нет связи с сервером iiko: %s" % getattr(e, "reason", e), unclear=path == IMPORT_PATH)
+
+    def session(self, fn):
+        key = self.call("GET", "/auth", {"login": self.login, "pass": self.pass_hash}).strip()
+        try:
+            return fn(key)
+        finally:
+            try:
+                self.call("GET", "/logout", {"key": key})
+            except IikoRefused:
+                pass
+
+    def check(self):
+        """Учётка входит в iiko? Только вход и выход, ничего не меняет."""
+        return self.session(lambda key: True)
+
+    def send(self, doc):
+        """Создаёт приходную накладную без проведения; возвращает номер документа в iiko."""
+        def work(key):
+            try:
+                people = ET.fromstring(self.call("GET", "/suppliers", {"key": key}))
+            except ET.ParseError:
+                raise IikoRefused("iiko вернула непонятный список поставщиков.")
+            found = [e.findtext("id") for e in people.iter("employee")
+                     if norm(e.findtext("name") or "") == norm(doc["supplier"]) and (e.findtext("deleted") or "false") != "true"]
+            if not found:
+                raise IikoRefused("В справочнике iiko нет поставщика «%s». Заведите его в iiko или выберите другого." % doc["supplier"])
+            out = self.call("POST", IMPORT_PATH, {"key": key}, invoice_xml(dict(doc, supplier_id=found[0])).encode("utf-8"))
+            try:
+                res = ET.fromstring(out)
+            except ET.ParseError:
+                raise IikoRefused("iiko ответила непонятно: %s" % out[:300], unclear=True)
+            if (res.findtext("valid") or "").strip() != "true":
+                raise IikoRefused("iiko не приняла накладную: %s" % re.sub(r"\s+", " ", (res.findtext("errorMessage") or out))[:400])
+            return (res.findtext("documentNumber") or doc["doc_number"]).strip()
+        return self.session(work)

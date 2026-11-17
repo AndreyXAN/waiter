@@ -298,6 +298,71 @@ def reader():
     return READER
 
 
+WRITE_OPENER = None                # проверка подставляет сюда свой «сервер iiko»
+SENDING = threading.Lock()        # в iiko уходит одна накладная за раз: двойное нажатие не создаст две
+
+
+def account_path():
+    return os.path.join(DATA, "iiko-invoice.json")
+
+
+def account():
+    """Учётка iiko для накладных: строки IIKO_INVOICE_LOGIN/PASSWORD или то, что владелец ввёл на экране. Не api_reports."""
+    login, pw = (os.environ.get("IIKO_INVOICE_LOGIN") or "").strip(), os.environ.get("IIKO_INVOICE_PASSWORD") or ""
+    if not login:
+        try:
+            with open(account_path(), encoding="utf-8") as f:
+                saved = json.load(f)
+            login, pw = saved.get("login") or "", saved.get("password") or ""
+        except (OSError, ValueError):
+            pass
+    return (login, pw) if login and pw else None
+
+
+def writer(acc=None):
+    """Тот, кто пишет накладные в iiko; None — учётки нет, в iiko ничего не уходит."""
+    acc = acc or account()
+    url = (os.environ.get("IIKO_SERVER_URL") or "").strip()
+    return invoice.Writer(url, acc[0], acc[1], opener=WRITE_OPENER, log=log) if acc and url and invoice else None
+
+
+def is_owner(user):
+    """Владелец кабинета — тот, кто вошёл в него первым. Только он задаёт учётку iiko для накладных."""
+    first = db.all("SELECT MIN(id) AS id FROM users")[0]["id"]
+    return bool(user) and user["id"] == first
+
+
+def push_iiko(iid, who, again=False):
+    """Готовая накладная -> iiko, без проведения. Итог (номер или причина отказа) остаётся при накладной."""
+    with SENDING:
+        inv = db.invoice(iid)
+        done = inv["data"].get("iiko_doc") or {}
+        need(inv["state"] == "ready", "Сначала проверьте накладную и нажмите «Передать».", HTTPStatus.CONFLICT)
+        need(not done.get("ok"), "Эта накладная уже в iiko: № %s." % done.get("number", ""), HTTPStatus.CONFLICT)
+        need(not done.get("unclear") or again, "Прошлая отправка осталась без ответа. Сначала посмотрите в iikoOffice, нет ли там этой накладной.", HTTPStatus.CONFLICT)
+        w = writer()
+        need(w, "Учётка iiko для накладных не задана: в iiko ничего не отправлено.", HTTPStatus.CONFLICT)
+        view = invoice_view(inv)
+        need(not view["blockers"], "Пока нельзя: %s." % "; ".join(view["blockers"]))
+        try:
+            c = cache()
+            store_id = (c.get().get("store_id") if c else "") or ""
+        except stock.StockError:
+            store_id = ""
+        need(store_id, "Склад в iiko не найден: накладная не отправлена.", HTTPStatus.CONFLICT)
+        doc = dict(invoice.for_iiko(view, view["store"]), store_id=store_id, doc_number="ФОТО-%d" % iid,
+                   comment="Накладная по фото %d, внёс %s. Не проведена: проверить и провести." % (iid, who))
+        try:
+            number = w.send(doc)
+            result = {"ok": True, "number": number, "ts": int(time.time()), "by": who}
+            log("Накладная %d создана в iiko без проведения: № %s" % (iid, number))
+        except invoice.IikoRefused as e:
+            result = {"ok": False, "error": str(e), "unclear": e.unclear, "ts": int(time.time())}
+            log("Накладная %d в iiko не ушла: %s" % (iid, e))
+        db.save_invoice(iid, dict(inv["data"], iiko_doc=result))
+        return result
+
+
 def photo_path(iid, n, copy="orig"):
     """Фото листа: orig — как снял шеф (хранится для истории), read — уменьшенная копия для распознавания."""
     return os.path.join(DATA, "invoices", str(int(iid)), "%d.%s" % (int(n), "read" if copy == "read" else "jpg"))
@@ -338,6 +403,8 @@ def invoice_out(inv):
         if inv["state"] == "ready":
             out["iiko"] = invoice.for_iiko(out["view"], out["view"]["store"])
             out["sent"] = d.get("sent")
+            out["iiko_doc"] = d.get("iiko_doc")
+            out["iiko_on"] = bool(writer())
     return out
 
 
@@ -577,7 +644,7 @@ class Handler(BaseHTTPRequestHandler):
         if what == "me" and method == "GET":
             return self.send(HTTPStatus.OK, {"name": self.user["name"], "email": self.user["email"],
                                              "iiko": bool(cache()), "voice": speech.enabled(), "kinds": brain.KINDS,
-                                             "invoices": invoice is not None})
+                                             "invoices": invoice is not None, "owner": is_owner(self.user)})
         if what == "stock" and method == "GET":
             return self.api_stock()
         if what == "ask" and method == "POST":
@@ -674,9 +741,48 @@ class Handler(BaseHTTPRequestHandler):
             db.save_invoice(inv["id"], data, state="ready", supplier=view["supplier"], number=view["number"],
                             doc_date=view["date"], total=view["total"])
             log("Накладная %d готова: %s № %s, %d строк" % (inv["id"], view["supplier"], view["number"], len(view["rows"])))
+            if writer():                  # учётка задана: сразу создаём приходную в iiko, без проведения
+                try:
+                    push_iiko(inv["id"], self.user["name"] or self.user["email"])
+                except ApiError as e:
+                    db.save_invoice(inv["id"], dict(data, iiko_doc={"ok": False, "error": e.message, "unclear": False, "ts": int(time.time())}))
             return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
+        if what == "invoice/iiko":        # повторная отправка готовой накладной (не ушла или готова до появления учётки)
+            inv = self.the_invoice(body.get("id"), "ready")
+            push_iiko(inv["id"], self.user["name"] or self.user["email"], again=bool(body.get("again")))
+            return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
+        if what == "invoice/account":     # учётка iiko для накладных: задаёт только владелец кабинета
+            need(is_owner(self.user), "Нет такого действия.", HTTPStatus.NOT_FOUND)
+            login, pw = str(body.get("login") or "").strip()[:80], password_of(body)[:200]
+            if body.get("off"):
+                try:
+                    os.remove(account_path())
+                except OSError:
+                    pass
+                log("Учётка iiko для накладных убрана")
+                return self.send(HTTPStatus.OK, {"set": bool(account()), "login": (account() or ("",))[0]})
+            if "check" in body:
+                acc = account()
+                return self.send(HTTPStatus.OK, {"set": bool(acc), "login": acc[0] if acc else ""})
+            need(login and pw, "Введите логин и пароль сотрудника iiko.")
+            reports = {(os.environ.get("IIKO_SERVER_LOGIN") or "").strip().lower(), (cache().server.login if cache() else "").lower()}
+            need(login.lower() not in reports, "Это учётка для отчётов. Нужна отдельная, только с правом создавать приходные накладные.")
+            w = writer((login, pw))
+            need(w, "Адрес сервера iiko на сервере не настроен.", HTTPStatus.CONFLICT)
+            try:
+                w.check()
+            except invoice.IikoRefused as e:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Не сохранено. %s" % e)
+            os.makedirs(DATA, exist_ok=True)
+            fd = os.open(account_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"login": login, "password": pw}, f)
+            log("Учётка iiko для накладных задана: %s" % login)
+            return self.send(HTTPStatus.OK, {"set": True, "login": login})
         if what == "invoice/reopen":
             inv = self.the_invoice(body.get("id"), "ready")
+            done = inv["data"].get("iiko_doc") or {}
+            need(not (done.get("ok") or done.get("unclear")), "Накладная уже ушла в iiko: правьте её в iikoOffice.", HTTPStatus.CONFLICT)
             db.save_invoice(inv["id"], inv["data"], state="draft")
             return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
         if what == "invoice/delete":

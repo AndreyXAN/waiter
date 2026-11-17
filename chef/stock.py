@@ -237,7 +237,7 @@ def build(products, balance, moves, store_id, store_name, stores=None, today=Non
     catalog = sorted(({"id": pid, "name": re.sub(r"\s+", " ", p.get("name") or "").strip(), "unit": (p.get("mainUnit") or "").strip()}
                       for pid, p in products.items() if p.get("productType") == "GOODS" and p.get("deleted") != "true"
                       and (p.get("name") or "").strip()), key=lambda p: norm(p["name"]))
-    return {"store": store_name, "updated": int(time.time()), "items": items, "idle": idle, "catalog": catalog}
+    return {"store": store_name, "store_id": store_id, "updated": int(time.time()), "items": items, "idle": idle, "catalog": catalog}
 
 
 class Cache:
