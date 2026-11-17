@@ -979,6 +979,18 @@ def check_invoices(boss, stranger, fake):
     check(link.startswith("https://127.0.0.1") and got[0][0] == 200 and "ИП Рыбак" in got[0][1].decode() and got[1][0] == 200
           and got[1][1][:3] == b"\xff\xd8\xff" and got[2][0] == 404 and got[3][0] == 404,
           "в примечании iiko ссылка на фото: листы открываются без входа, чужая ссылка не открывает ничего")
+    c.request("GET", "/chef/p/%s/all.zip" % tail)
+    resp = c.getresponse()
+    body, kind, disp = resp.read(), resp.getheader("Content-Type"), resp.getheader("Content-Disposition") or ""
+    import zipfile
+    z = zipfile.ZipFile(io.BytesIO(body)) if resp.status == 200 else None
+    check(z is not None and kind == "application/zip" and "attachment" in disp and "all.zip" in got[0][1].decode()
+          and z.namelist() == ["list-1.jpg", "list-2.jpg"] and all(z.read(x)[:3] == b"\xff\xd8\xff" for x in z.namelist()),
+          "«Скачать все листы»: архив со всеми фото накладной, как их снял шеф")
+    c.request("GET", "/chef/p/%s/all.zip" % ("x" * 24))
+    resp = c.getresponse()
+    resp.read()
+    check(resp.status == 404, "архив по чужой ссылке не отдаётся")
     its = [(i.findtext("product"), float(i.findtext("amount")), float(i.findtext("sum")), float(i.findtext("price")), i.findtext("store")) for i in d.iter("item")]
     check(its == [("p-sudak", 5.0, 2750.0, 550.0, KITCHEN), ("p-cream", 5.0, 800.0, 160.0, KITCHEN), ("p-sugar", 3.0, 750.0, 250.0, KITCHEN)],
           "строки: товар iiko, количество в единицах iiko, сумма и цена с НДС")

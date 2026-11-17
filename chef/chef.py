@@ -560,6 +560,19 @@ class Handler(BaseHTTPRequestHandler):
     def shared(self, parts):
         """Листы накладной по секретной ссылке, без входа: только фото и шапка, ничего менять нельзя."""
         inv = shared_invoice(parts[0])
+        if len(parts) == 2 and parts[1] == "all.zip":       # все листы одним архивом (просьба Андрея 17.11.2026)
+            import io
+            import zipfile
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED) as z:      # JPEG уже сжат: архив без сжатия
+                for n in range(1, inv["pages"] + 1):
+                    with open(photo_path(inv["id"], n), "rb") as f:
+                        image = f.read()
+                    z.writestr("list-%d.%s" % (n, "png" if invoice.mime_of(image) == "PNG" else "jpg"), image)
+            d = inv["doc_date"] or ""
+            name = "nakladnaya-%d%s.zip" % (inv["id"], "-" + d if d else "")
+            return self.send(HTTPStatus.OK, buf.getvalue(), "application/zip",
+                             [("Content-Disposition", 'attachment; filename="%s"' % name)])
         if len(parts) == 2:
             need(parts[1].isdigit() and 1 <= int(parts[1]) <= inv["pages"], "Нет такой страницы.", HTTPStatus.NOT_FOUND)
             with open(photo_path(inv["id"], parts[1]), "rb") as f:
@@ -577,8 +590,11 @@ class Handler(BaseHTTPRequestHandler):
                 '<style>:root{--bg:#F6EFE5;--text:#1E1B22;--accent:#E9A85C}@media(prefers-color-scheme:dark){:root{--bg:#1E1B22;--text:#F6EFE5}}'
                 'body{margin:0;padding:16px;background:var(--bg);color:var(--text);font-family:Jost,system-ui,sans-serif}'
                 'h1{font-family:Forum,serif;font-weight:400;font-size:22px;margin:12px 0}img{display:block;max-width:100%%;margin:0 0 12px;border-radius:10px}'
+                '.dl{display:inline-block;margin:0 0 16px;padding:12px 18px;border-radius:12px;background:var(--accent);color:#1E1B22;'
+                'text-decoration:none;font-weight:500}'
                 '</style><div class="brand-hd"><span class="brand"></span><span class="sub">Накладная по фото</span></div>'
-                '<h1>%s</h1><p>Листов: %d. Нажмите на лист, чтобы открыть его крупно.</p>%s</html>' % (esc(title), inv["pages"], imgs))
+                '<h1>%s</h1><a class="dl" href="%s/all.zip" download>Скачать все листы (%d)</a>'
+                '<p>Нажмите на лист, чтобы открыть его крупно.</p>%s</html>' % (esc(title), parts[0], inv["pages"], imgs))
         return self.send(HTTPStatus.OK, page, "text/html; charset=utf-8")
 
     def send(self, status, body, ctype="application/json; charset=utf-8", headers=()):
