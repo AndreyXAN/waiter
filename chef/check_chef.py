@@ -6,6 +6,7 @@
 Запуск:  python3 check_chef.py
 """
 import datetime
+import re
 import hashlib
 import http.client
 import io
@@ -967,6 +968,17 @@ def check_invoices(boss, stranger, fake):
     check(d.findtext("status") == "NEW" and d.findtext("supplier") == "s-fish" and d.findtext("defaultStore") == KITCHEN
           and d.findtext("dateIncoming") == "09.11.2026" and d.findtext("documentNumber") == "ФОТО-%d" % iid,
           "в iiko ушла накладная БЕЗ проведения: статус NEW, действующий поставщик, склад кухни, дата документа")
+    link = re.search(r"Фото: (https://\S+)", d.findtext("comment")).group(1)
+    tail = link.split("/chef/p/")[1]
+    c = http.client.HTTPConnection("127.0.0.1", boss.port, timeout=30)
+    got = []
+    for path in ("/chef/p/" + tail, "/chef/p/%s/2" % tail, "/chef/p/%s/9" % tail, "/chef/p/" + "x" * 24):
+        c.request("GET", path)                      # без входа: как бухгалтер из iikoOffice
+        resp = c.getresponse()
+        got.append((resp.status, resp.read()))
+    check(link.startswith("https://127.0.0.1") and got[0][0] == 200 and "ИП Рыбак" in got[0][1].decode() and got[1][0] == 200
+          and got[1][1][:3] == b"\xff\xd8\xff" and got[2][0] == 404 and got[3][0] == 404,
+          "в примечании iiko ссылка на фото: листы открываются без входа, чужая ссылка не открывает ничего")
     its = [(i.findtext("product"), float(i.findtext("amount")), float(i.findtext("sum")), float(i.findtext("price")), i.findtext("store")) for i in d.iter("item")]
     check(its == [("p-sudak", 5.0, 2750.0, 550.0, KITCHEN), ("p-cream", 5.0, 800.0, 160.0, KITCHEN), ("p-sugar", 3.0, 750.0, 250.0, KITCHEN)],
           "строки: товар iiko, количество в единицах iiko, сумма и цена с НДС")
