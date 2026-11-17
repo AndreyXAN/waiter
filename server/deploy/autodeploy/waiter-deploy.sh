@@ -11,6 +11,7 @@
 #   0. До всего этого — кабинет ресторанов (папка cabinet/, служба waiter-cabinet), если он установлен
 #      (cabinet/deploy/install.sh): своя проверка check_cabinet.py, своя копия, перезапуск только кабинета, откат.
 #      Так же — кабинет управляющего (manager/), кабинет шефа (chef/) и игра-тренажёр (quiz/), каждый своей службой.
+#   Каждую минуту, ещё до проверки GitHub, — свои домены (embiant.ru, эмбиант.рф): см. sync_domains.
 #   5. Пишет итог в /var/lib/waiter-deploy/public/deploy-status.txt (виден по https, без секретов).
 #
 # Ручной запуск:  sudo /usr/local/sbin/waiter-deploy        (обновить, если есть новое)
@@ -54,6 +55,7 @@ status() {   # status ИТОГ КОММИТ "пояснение" [файл с п
     [ -n "$MGR_NOTE" ] && echo "manager: $MGR_NOTE"
     [ -n "$CHEF_NOTE" ] && echo "chef: $CHEF_NOTE"
     [ -n "$QUIZ_NOTE" ] && echo "quiz: $QUIZ_NOTE"
+    [ -s "$DOM_NOTE_FILE" ] && echo "domains: $(cat "$DOM_NOTE_FILE")"
     if [ -n "${4:-}" ] && [ -f "$4" ]; then
       echo "----"
       # на всякий случай вырезаем всё похожее на пароли из адресов
@@ -65,6 +67,165 @@ status() {   # status ИТОГ КОММИТ "пояснение" [файл с п
   logger -t waiter-deploy "$1 $2 $3"
   echo "$1 $2 $3"
 }
+
+# ---------------------------------------------------------------- свои домены (решение Андрея 17.11.2026)
+# embiant.ru — все кабинеты: добавляется к сайту Кати в Caddy рядом со старым адресом sslip.io (старый
+# продолжает работать: на нём платы, установленные на телефоны приложения, ссылки в старых накладных iiko).
+# Когда embiant.ru открывается по https с настоящим сертификатом, PUBLIC_URL (ссылки-приглашения, ссылки в
+# примечаниях накладных iiko) переключается на него, и перезапускаются только кабинеты и игра; Катя возьмёт
+# новый адрес при своём следующем обновлении. эмбиант.рф (рекламный сайт) и www-адреса ставятся каждый сам,
+# как только его A-запись ведёт на этот сервер и нет чужой AAAA-записи. Работает каждую минуту, до проверки
+# GitHub; когда всё уже сделано, только читает Caddyfile. Итог — строка «domains:» в deploy-status.txt.
+MAIN_DOMAIN=embiant.ru
+SITE_DOMAIN=xn--80abvoi4a1e.xn--p1ai          # эмбиант.рф
+SITE_DIR=/var/www/embiant-site                 # страница рекламного сайта (папка site/ репозитория)
+PORTAL_DIR=/var/www/embiant-portal             # главная embiant.ru с выбором кабинета (папка portal/)
+DOM_NOTE_FILE=$STATE/domains-note
+CF=/etc/caddy/Caddyfile
+
+dom_note() {   # запомнить итог и сразу поправить строку «domains:» в deploy-status.txt
+  [ "$(cat "$DOM_NOTE_FILE" 2>/dev/null)" = "$1" ] && return 0
+  echo "$1" > "$DOM_NOTE_FILE"
+  logger -t waiter-deploy "domains: $1"
+  local st="$PUB/deploy-status.txt"
+  [ -f "$st" ] || return 0
+  awk -v n="domains: $1" '/^domains: /{next} /^----$/ && !d {print n; d=1} {print} END{if(!d) print n}' "$st" > "$st.tmp" \
+    && chmod 644 "$st.tmp" && mv -f "$st.tmp" "$st"
+}
+
+my_ips() {     # адреса этого сервера: из имени sslip.io в Caddyfile и с сетевых карт
+  local h
+  h="$(awk '/^[^#{[:space:]].*\{[[:space:]]*$/{sub(/[ ,{].*/, ""); print; exit}' "$CF")"
+  [[ "$h" =~ ^([0-9]+)-([0-9]+)-([0-9]+)-([0-9]+)\.sslip\.io$ ]] && echo "${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}.${BASH_REMATCH[4]}"
+  hostname -I 2>/dev/null | tr ' ' '\n' | grep -v '^$'
+}
+
+dns_ready() {  # dns_ready ИМЯ → пусто, если имя ведёт сюда; иначе причина
+  python3 - "$1" "$(my_ips | sort -u | tr '\n' ' ')" <<'PY'
+import socket, sys
+name, mine = sys.argv[1], set(sys.argv[2].split())
+def addrs(fam):
+    try:
+        return sorted({a[4][0] for a in socket.getaddrinfo(name, 443, fam, socket.SOCK_STREAM)})
+    except OSError:
+        return []
+v4, v6 = addrs(socket.AF_INET), addrs(socket.AF_INET6)
+if not v4:
+    print("нет A-записи")
+elif not set(v4) <= mine:
+    print("A-запись ведёт на %s, а не сюда" % ", ".join(v4))
+elif [a for a in v6 if a not in mine and not a.startswith("::ffff:")]:
+    print("удалите AAAA-запись %s (из-за неё не выдают сертификат)" % ", ".join(a for a in v6 if a not in mine))
+PY
+}
+
+caddy_apply() {  # caddy_apply НОВЫЙ_ФАЙЛ → поставить, проверить, перезагрузить Caddy; при ошибке вернуть прежний
+  local bk
+  bk="$CF.bak.$(date +%Y%m%d-%H%M%S)"
+  cp -a "$CF" "$bk"
+  cat "$1" > "$CF"
+  if caddy validate --config "$CF" --adapter caddyfile >"$STATE/caddy.log" 2>&1 && systemctl reload caddy >>"$STATE/caddy.log" 2>&1; then
+    return 0
+  fi
+  cat "$bk" > "$CF"
+  systemctl reload caddy >/dev/null 2>&1
+  return 1
+}
+
+https_ok() {   # https_ok ИМЯ → сайт отвечает по https с настоящим сертификатом
+  [ "$(curl -s -o /dev/null -w '%{http_code}' -m 10 --resolve "$1:443:127.0.0.1" "https://$1/deploy-status.txt")" = "200" ]
+}
+
+switch_public_url() {  # PUBLIC_URL → https://embiant.ru у Кати, кабинетов и игры
+  local url="https://$MAIN_DOMAIN" f s changed=0
+  for f in /etc/waiter/env /etc/waiter/cabinet.env /etc/waiter/manager.env /etc/waiter/chef.env /etc/waiter/quiz.env; do
+    [ -f "$f" ] && grep -qE '^PUBLIC_URL=' "$f" || continue
+    grep -qxF "PUBLIC_URL=$url" "$f" && continue
+    [ -f "$f.before-domain" ] || cp -a "$f" "$f.before-domain"
+    sed -i -E "s#^PUBLIC_URL=.*#PUBLIC_URL=$url#" "$f"
+    changed=1
+  done
+  [ "$changed" = 1 ] || return 0
+  for s in waiter-cabinet waiter-manager waiter-chef waiter-quiz; do
+    systemctl is-active --quiet "$s" && systemctl restart "$s"
+  done
+  logger -t waiter-deploy "PUBLIC_URL переключён на $url (кабинеты и игра перезапущены, Катя — при следующем обновлении)"
+}
+
+sync_domains() {
+  [ -f "$CF" ] && command -v caddy >/dev/null || return 0
+  local tmp why note="" w
+  tmp=$(mktemp)
+  # главная embiant.ru (папка portal/) и рекламный сайт (папка site/, пока заглушка) — просто файлы
+  local d
+  for d in "portal:$PORTAL_DIR" "site:$SITE_DIR"; do
+    if [ -d "$REPO/${d%%:*}" ] && ! diff -rq "$REPO/${d%%:*}" "${d#*:}" >/dev/null 2>&1; then
+      install -d -m 755 "${d#*:}" && cp -a "$REPO/${d%%:*}"/. "${d#*:}"/ && chmod -R a+rX "${d#*:}"
+    fi
+  done
+
+  # 1. embiant.ru — тот же сайт, что и sslip.io (дописываем к первой строке-адресу Caddyfile)
+  if ! grep -qE "^([^#{[:space:]][^{]*[ ,])?${MAIN_DOMAIN//./\\.}[ ,{]" "$CF"; then
+    why="$(dns_ready "$MAIN_DOMAIN")"
+    if [ -n "$why" ]; then
+      note="$MAIN_DOMAIN ждёт: $why"
+    else
+      awk -v d="$MAIN_DOMAIN" '!done && /^[^#{[:space:]].*\{[[:space:]]*$/ {sub(/[[:space:]]*\{[[:space:]]*$/, ", " d " {"); done=1} {print}' "$CF" > "$tmp"
+      if caddy_apply "$tmp"; then note="$MAIN_DOMAIN добавлен в Caddy, жду сертификат"
+      else note="$MAIN_DOMAIN: Caddy не принял настройку, вернул прежнюю ($(tail -c 200 "$STATE/caddy.log" | tr '\n' ' '))"; fi
+    fi
+  elif grep -qxF "PUBLIC_URL=https://$MAIN_DOMAIN" /etc/waiter/env 2>/dev/null || https_ok "$MAIN_DOMAIN"; then
+    switch_public_url
+    note="https://$MAIN_DOMAIN работает, ссылки ведут на него; старый адрес sslip.io тоже работает"
+  else
+    note="$MAIN_DOMAIN в Caddy, сертификата пока нет (Caddy пробует сам)"
+  fi
+
+  # 1а. на https://embiant.ru/ — главная с выбором кабинета; остальные адреса как были (на sslip.io корень — Катя)
+  if grep -qE "^([^#{[:space:]][^{]*[ ,])?${MAIN_DOMAIN//./\\.}[ ,{]" "$CF" && ! grep -q "@portal" "$CF" && [ -f "$PORTAL_DIR/index.html" ]; then
+    awk -v d="$MAIN_DOMAIN" -v r="$PORTAL_DIR" 'BEGIN{done=0} /^[[:space:]]*handle[[:space:]]*\{[[:space:]]*$/ && !done {
+           print "    # главная " d ": выбор кабинета (папка portal/ репозитория, ставит waiter-deploy)"
+           print "    @portal {"
+           print "        host " d
+           print "        path / /index.html"
+           print "    }"
+           print "    handle @portal {"
+           print "        root * " r
+           print "        rewrite * /index.html"
+           print "        file_server"
+           print "    }"
+           done=1 }
+         {print}' "$CF" > "$tmp"
+    if grep -q "@portal" "$tmp" && caddy_apply "$tmp"; then note="$note; главная с кабинетами включена"
+    else note="$note; главную с кабинетами Caddy не принял, вернул прежнюю настройку"; fi
+  fi
+
+  # 2. эмбиант.рф и www-адреса — отдельные блоки в конце Caddyfile, каждый когда его DNS готов
+  for w in "$SITE_DOMAIN" "www.$MAIN_DOMAIN" "www.$SITE_DOMAIN"; do
+    grep -qE "^$w([ ,{]|$)" "$CF" && continue
+    why="$(dns_ready "$w")"
+    if [ -n "$why" ]; then
+      # www без записи — обычное дело, о нём не пишем
+      [ "$w" = "$SITE_DOMAIN" ] && note="$note; эмбиант.рф ждёт: $why"
+      continue
+    fi
+    cp "$CF" "$tmp"
+    {
+      echo
+      case "$w" in
+        "$SITE_DOMAIN") echo "# эмбиант.рф — рекламный сайт (папка site/ репозитория, ставит waiter-deploy)"
+                        echo "$w {"; echo "    encode gzip"; echo "    root * $SITE_DIR"; echo "    file_server"; echo "}" ;;
+        "www.$MAIN_DOMAIN") echo "$w {"; echo "    redir https://$MAIN_DOMAIN{uri} permanent"; echo "}" ;;
+        *)              echo "$w {"; echo "    redir https://$SITE_DOMAIN{uri} permanent"; echo "}" ;;
+      esac
+    } >> "$tmp"
+    if caddy_apply "$tmp"; then note="$note; $w добавлен в Caddy"
+    else note="$note; $w: Caddy не принял настройку, вернул прежнюю"; fi
+  done
+  rm -f "$tmp"
+  dom_note "$note"
+}
+sync_domains
 
 if ! git -C "$REPO" fetch -q origin "$BRANCH" 2>"$STATE/fetch.err"; then
   # сеть могла мигнуть: статус не трогаем, просто попробуем через минуту
