@@ -113,6 +113,7 @@ CREATE TABLE IF NOT EXISTS invoices (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL
                                      pages INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS inv_links (supplier TEXT NOT NULL, item TEXT NOT NULL, product_id TEXT NOT NULL,
                                       factor REAL NOT NULL DEFAULT 1, updated INTEGER NOT NULL, PRIMARY KEY (supplier, item));
+CREATE TABLE IF NOT EXISTS inv_shares (token TEXT PRIMARY KEY, invoice_id INTEGER NOT NULL UNIQUE, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS inv_vendors (supplier TEXT PRIMARY KEY, vendor TEXT NOT NULL, updated INTEGER NOT NULL);
 """
 
@@ -332,7 +333,23 @@ def is_owner(user):
     return bool(user) and user["id"] == first
 
 
-def push_iiko(iid, who, again=False):
+def share_link(iid, base=""):
+    """Секретная ссылка на листы накладной для бухгалтера (решение Андрея 17.11.2026): открывается без входа, идёт в примечание iiko."""
+    row = db.all("SELECT token FROM inv_shares WHERE invoice_id = ?", iid)
+    token = row[0]["token"] if row else secrets.token_urlsafe(18)
+    if not row:
+        db.run("INSERT INTO inv_shares (token, invoice_id, created) VALUES (?, ?, ?)", token, iid, int(time.time()))
+    return "%s%s/p/%s" % ((PUBLIC_URL or base).rstrip("/"), PREFIX, token)
+
+
+def shared_invoice(token):
+    row = db.all("SELECT invoice_id FROM inv_shares WHERE token = ?", token) if re.fullmatch(r"[\w-]{20,40}", token or "") else []
+    inv = db.invoice(row[0]["invoice_id"]) if row else None
+    need(inv, "Нет такой страницы.", HTTPStatus.NOT_FOUND)
+    return inv
+
+
+def push_iiko(iid, who, again=False, base=""):
     """Готовая накладная -> iiko, без проведения. Итог (номер или причина отказа) остаётся при накладной."""
     with SENDING:
         inv = db.invoice(iid)
@@ -351,7 +368,7 @@ def push_iiko(iid, who, again=False):
             store_id = ""
         need(store_id, "Склад в iiko не найден: накладная не отправлена.", HTTPStatus.CONFLICT)
         doc = dict(invoice.for_iiko(view, view["store"]), store_id=store_id, doc_number="ФОТО-%d" % iid,
-                   comment="Накладная по фото %d, внёс %s. Не проведена: проверить и провести." % (iid, who))
+                   comment="Накладная по фото %d, внёс %s. Фото: %s" % (iid, who, share_link(iid, base)))
         try:
             number = w.send(doc)
             result = {"ok": True, "number": number, "ts": int(time.time()), "by": who}
@@ -535,6 +552,35 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
+    def base_url(self):
+        """Адрес кабинета, каким его видит человек: для ссылки на фото в примечании iiko."""
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").strip()
+        return "https://" + host if re.fullmatch(r"[A-Za-z0-9.\-:]{1,200}", host) else ""
+
+    def shared(self, parts):
+        """Листы накладной по секретной ссылке, без входа: только фото и шапка, ничего менять нельзя."""
+        inv = shared_invoice(parts[0])
+        if len(parts) == 2:
+            need(parts[1].isdigit() and 1 <= int(parts[1]) <= inv["pages"], "Нет такой страницы.", HTTPStatus.NOT_FOUND)
+            with open(photo_path(inv["id"], parts[1]), "rb") as f:
+                image = f.read()
+            return self.send(HTTPStatus.OK, image, "image/png" if invoice.mime_of(image) == "PNG" else "image/jpeg",
+                             [("Cache-Control", "private, max-age=86400")])
+        need(len(parts) == 1, "Нет такой страницы.", HTTPStatus.NOT_FOUND)
+        esc = lambda v: str(v or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+        d = inv["doc_date"]
+        title = "%s, № %s от %s" % (inv["supplier"] or "Поставщик не указан", inv["number"] or "без номера",
+                                    "%s.%s.%s" % (d[8:10], d[5:7], d[:4]) if len(d) >= 10 else "без даты")
+        imgs = "".join('<a href="%s/%d"><img src="%s/%d" alt="Лист %d"></a>' % (parts[0], n, parts[0], n, n) for n in range(1, inv["pages"] + 1))
+        page = ('<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+                '<meta name="robots" content="noindex,nofollow"><title>Накладная по фото</title><link rel="stylesheet" href="/brand/brand.css">'
+                '<style>:root{--bg:#F6EFE5;--text:#1E1B22;--accent:#E9A85C}@media(prefers-color-scheme:dark){:root{--bg:#1E1B22;--text:#F6EFE5}}'
+                'body{margin:0;padding:16px;background:var(--bg);color:var(--text);font-family:Jost,system-ui,sans-serif}'
+                'h1{font-family:Forum,serif;font-weight:400;font-size:22px;margin:12px 0}img{display:block;max-width:100%%;margin:0 0 12px;border-radius:10px}'
+                '</style><div class="brand-hd"><span class="brand"></span><span class="sub">Накладная по фото</span></div>'
+                '<h1>%s</h1><p>Листов: %d. Нажмите на лист, чтобы открыть его крупно.</p>%s</html>' % (esc(title), inv["pages"], imgs))
+        return self.send(HTTPStatus.OK, page, "text/html; charset=utf-8")
+
     def send(self, status, body, ctype="application/json; charset=utf-8", headers=()):
         if isinstance(body, (dict, list)):
             body = json.dumps(body, ensure_ascii=False).encode()
@@ -613,6 +659,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(HTTPStatus.OK, ICON, "image/svg+xml", [("Cache-Control", "max-age=86400")])
             if method == "GET" and path == PREFIX + "/health":
                 return self.send(HTTPStatus.OK, {"ok": True})
+            if method == "GET" and path.startswith(PREFIX + "/p/") and invoice is not None:
+                return self.shared(path[len(PREFIX + "/p/"):].strip("/").split("/"))
             need(path.startswith(PREFIX + "/api/"), "Нет такой страницы.", HTTPStatus.NOT_FOUND)
             if method != "GET":
                 # защита от подделки запросов с чужих сайтов: такой заголовок чужая страница поставить не может
@@ -743,13 +791,13 @@ class Handler(BaseHTTPRequestHandler):
             log("Накладная %d готова: %s № %s, %d строк" % (inv["id"], view["supplier"], view["number"], len(view["rows"])))
             if writer():                  # учётка задана: сразу создаём приходную в iiko, без проведения
                 try:
-                    push_iiko(inv["id"], self.user["name"] or self.user["email"])
+                    push_iiko(inv["id"], self.user["name"] or self.user["email"], base=self.base_url())
                 except ApiError as e:
                     db.save_invoice(inv["id"], dict(data, iiko_doc={"ok": False, "error": e.message, "unclear": False, "ts": int(time.time())}))
             return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
         if what == "invoice/iiko":        # повторная отправка готовой накладной (не ушла или готова до появления учётки)
             inv = self.the_invoice(body.get("id"), "ready")
-            push_iiko(inv["id"], self.user["name"] or self.user["email"], again=bool(body.get("again")))
+            push_iiko(inv["id"], self.user["name"] or self.user["email"], again=bool(body.get("again")), base=self.base_url())
             return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
         if what == "invoice/account":     # учётка iiko для накладных: задаёт только владелец кабинета
             need(is_owner(self.user), "Нет такого действия.", HTTPStatus.NOT_FOUND)
