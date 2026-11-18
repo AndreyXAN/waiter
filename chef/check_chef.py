@@ -1003,6 +1003,10 @@ def check_invoices(boss, stranger, fake):
     with open(os.path.join(HERE, "chef.html"), encoding="utf-8") as f:
         page = f.read()
     check("Накладная по фото" in page and 'capture="environment"' in page and "invoice/send" in page, "на странице есть экран накладных с камерой")
+    gal = re.search(r'<input type="file" id="gal"[^>]*>', page)
+    m = re.search(r"const MAX_INV_PAGES = (\d+)", page)
+    check(gal and "multiple" in gal.group(0) and "capture" not in gal.group(0) and "Выбрать фото из телефона" in page
+          and m and int(m.group(1)) == invoice.MAX_PAGES, "можно выбрать готовые фото из галереи телефона, сразу несколько листов")
 
 
 if __name__ == "__main__":
