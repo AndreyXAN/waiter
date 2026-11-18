@@ -20,6 +20,7 @@ iiko только читает (stock.py). ИИ лишь понимает воп
     IIKO_SERVER_*          сервер iiko ресторана, см. stock.py
     YC_*, GIGACHAT_*       ИИ и распознавание речи, см. brain.py и speech.py
 """
+import base64
 import datetime
 import hashlib
 import hmac
@@ -31,6 +32,8 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -115,6 +118,12 @@ CREATE TABLE IF NOT EXISTS inv_links (supplier TEXT NOT NULL, item TEXT NOT NULL
                                       factor REAL NOT NULL DEFAULT 1, updated INTEGER NOT NULL, PRIMARY KEY (supplier, item));
 CREATE TABLE IF NOT EXISTS inv_shares (token TEXT PRIMARY KEY, invoice_id INTEGER NOT NULL UNIQUE, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS inv_vendors (supplier TEXT PRIMARY KEY, vendor TEXT NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS places (product_id TEXT PRIMARY KEY, place TEXT NOT NULL, updated INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS counts (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, user_id INTEGER NOT NULL, week TEXT NOT NULL,
+                                   weekday INTEGER NOT NULL, state TEXT NOT NULL, data TEXT NOT NULL, UNIQUE (week, weekday));
+CREATE TABLE IF NOT EXISTS push_subs (endpoint TEXT PRIMARY KEY, p256dh TEXT NOT NULL, auth TEXT NOT NULL,
+                                      user_id INTEGER NOT NULL, added INTEGER NOT NULL);
 """
 
 
@@ -244,6 +253,34 @@ class Db:
             self.run("INSERT INTO inv_links (supplier, item, product_id, factor, updated) VALUES (?, ?, ?, ?, ?) "
                      "ON CONFLICT(supplier, item) DO UPDATE SET product_id = excluded.product_id, factor = excluded.factor, "
                      "updated = excluded.updated", supplier, item, pid, factor, now)
+
+    # ---- пересчёт склада: места хранения, план по дням, сами пересчёты
+    def places(self):
+        return {r["product_id"]: r["place"] for r in self.all("SELECT product_id, place FROM places")}
+
+    def set_place(self, pid, place):
+        if not place:
+            return self.run("DELETE FROM places WHERE product_id = ?", pid)
+        self.run("INSERT INTO places (product_id, place, updated) VALUES (?, ?, ?) ON CONFLICT(product_id) DO UPDATE SET "
+                 "place = excluded.place, updated = excluded.updated", pid, place, int(time.time()))
+
+    def setting(self, key, default=None):
+        r = self.one("SELECT value FROM settings WHERE key = ?", key)
+        return json.loads(r["value"]) if r else default
+
+    def set_setting(self, key, value):
+        self.run("INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                 key, json.dumps(value, ensure_ascii=False))
+
+    def count(self, cid):
+        r = self.one("SELECT * FROM counts WHERE id = ?", cid)
+        if r:
+            r["data"] = json.loads(r["data"])
+        return r
+
+    def save_count(self, cid, data, state=None):
+        self.run("UPDATE counts SET data = ?%s WHERE id = ?" % (", state = ?" if state else ""),
+                 json.dumps(data, ensure_ascii=False), *([state] if state else []), cid)
 
 
 class ApiError(Exception):
@@ -489,7 +526,6 @@ def classify_new(items):
     t.start()
     return t
 
-
 def stock_now(refresh=False):
     c = cache()
     need(c, "Связь с iiko на сервере не настроена.")
@@ -537,6 +573,300 @@ def purchase_view(p):
     """Закупка для экрана: без служебной карты поставщиков."""
     return dict({k: v for k, v in p.items() if k != "suppliers"}, vendors=stock.vendors(p),
                 fresh=p.get("made") == stock.venue_today().isoformat())
+
+
+# ---------------------------------------------------------------- пересчёт склада раз в неделю (просьба Андрея 18.11.2026)
+# Список товаров и дни — план (settings «count_plan»); пересчёт одного дня — строка counts. Итог уходит в iiko актом
+# инвентаризации БЕЗ проведения той же учёткой, что и накладные (решение Андрея 18.11.2026); проводит бухгалтер.
+REMIND_HOUR = 10             # утреннее напоминание в день пересчёта (время ресторана)
+LATE_HOUR = 17               # вечером ещё раз, если пересчёт за сегодня не отправлен
+MAX_PLACE = 40
+COUNTING = threading.Lock()  # в iiko уходит один акт за раз
+
+
+def week_of(d):
+    return (d - datetime.timedelta(days=d.weekday())).isoformat()
+
+
+def plan_build(days, top, hour):
+    """Новый список пересчёта: самые ходовые товары за полгода (iiko, только чтение), поровну по дням."""
+    data = stock_now()
+    rows = from_iiko(cache().count_rows)
+    picked, skipped = stock.count_pick(data["items"], rows, top)
+    plan = {"made": stock.venue_today().isoformat(), "days": sorted(set(days)), "top": top, "hour": hour,
+            "items": picked, "skipped": skipped}
+    plan["lists"] = {str(d): v for d, v in stock.count_split(picked, plan["days"], db.places(), db.kinds()).items()}
+    db.set_setting("count_plan", plan)
+    log("Пересчёт: план на %s, %d товаров (заготовок без своего остатка пропущено: %d)"
+        % (", ".join(stock.WD_SHORT[d] for d in plan["days"]), len(picked), skipped))
+    return plan
+
+
+def plan_resplit(plan):
+    """Тот же список, разложенный заново: шеф расставил места хранения."""
+    plan["lists"] = {str(d): v for d, v in stock.count_split(plan["items"], plan["days"], db.places(), db.kinds()).items()}
+    db.set_setting("count_plan", plan)
+    return plan
+
+
+def plan_view(plan):
+    if not plan:
+        return None
+    places, today = db.places(), stock.venue_today()
+    by = {x["id"]: x for x in plan["items"]}
+    week = week_of(today)
+    done = {r["weekday"]: r for r in db.all("SELECT id, weekday, state FROM counts WHERE week = ?", week)}
+    days = []
+    for d in plan["days"]:
+        xs = [dict(by[i], place=places.get(i, "")) for i in plan["lists"].get(str(d), []) if i in by]
+        c = done.get(d)
+        days.append({"weekday": d, "name": stock.WEEKDAYS[d], "short": stock.WD_SHORT[d], "items": xs,
+                     "places": list(dict.fromkeys(x["place"] or stock.NO_PLACE for x in xs)),
+                     "today": d == today.weekday(), "count": c and {"id": c["id"], "state": c["state"]}})
+    return {"made": plan["made"], "days": days, "top": plan["top"], "count": len(plan["items"]), "hour": plan["hour"], "skipped": plan.get("skipped", 0),
+            "chosen": plan["days"], "places": sorted(set(places.values()), key=stock.norm)}
+
+
+def count_view(c):
+    """Пересчёт для экрана. Учётный остаток iiko и разница — только у того, что шеф уже посчитал (считаем «вслепую»)."""
+    try:
+        book = {i["id"]: i["amount"] for i in stock_now()["items"]}
+    except ApiError:
+        book = {}
+    items = []
+    for x in c["data"]["items"]:
+        y = dict(x)
+        if x.get("qty") is not None and x["id"] in book:
+            y["book"] = book[x["id"]]
+            y["diff"] = stock.count_diff(book[x["id"]], x["qty"])
+        items.append(y)
+    d = c["data"]
+    return {"id": c["id"], "state": c["state"], "weekday": c["weekday"], "name": stock.WEEKDAYS[c["weekday"]], "week": c["week"],
+            "items": items, "done": sum(1 for x in items if x.get("qty") is not None), "iiko_doc": d.get("iiko_doc"),
+            "account": bool(writer()) if invoice else False}
+
+
+def count_open(weekday, uid):
+    """Пересчёт этой недели для дня weekday: уже начатый или новый по плану."""
+    plan = db.setting("count_plan")
+    need(plan and weekday in plan["days"], "Такого дня в плане пересчёта нет.", HTTPStatus.NOT_FOUND)
+    week = week_of(stock.venue_today())
+    r = db.one("SELECT id FROM counts WHERE week = ? AND weekday = ?", week, weekday)
+    if r:
+        return db.count(r["id"])
+    places, by = db.places(), {x["id"]: x for x in plan["items"]}
+    items = [{"id": i, "name": by[i]["name"], "unit": by[i]["unit"], "prepared": by[i].get("prepared", False),
+              "place": places.get(i, ""), "qty": None} for i in plan["lists"].get(str(weekday), []) if i in by]
+    try:
+        cid = db.run("INSERT INTO counts (ts, user_id, week, weekday, state, data) VALUES (?, ?, ?, ?, 'draft', ?)",
+                     int(time.time()), uid, week, weekday, json.dumps({"items": items}, ensure_ascii=False)).lastrowid
+    except sqlite3.IntegrityError:          # двое открыли одновременно
+        cid = db.one("SELECT id FROM counts WHERE week = ? AND weekday = ?", week, weekday)["id"]
+    return db.count(cid)
+
+
+def count_send(cid, who, again=False):
+    """Пересчёт -> акт инвентаризации в iiko без проведения. Итог (номер или причина) остаётся при пересчёте."""
+    with COUNTING:
+        c = db.count(cid)
+        need(c, "Такого пересчёта нет.", HTTPStatus.NOT_FOUND)
+        done = c["data"].get("iiko_doc") or {}
+        need(not done.get("ok"), "Этот пересчёт уже в iiko: № %s." % done.get("number", ""), HTTPStatus.CONFLICT)
+        need(not done.get("unclear") or again, "Прошлая отправка осталась без ответа. Сначала посмотрите в iikoOffice, "
+             "нет ли там этого акта.", HTTPStatus.CONFLICT)
+        counted = [x for x in c["data"]["items"] if x.get("qty") is not None]
+        need(counted, "Ничего не посчитано.")
+        w = writer() if invoice else None
+        need(w, "Учётка iiko для накладных и актов не задана: в iiko ничего не отправлено.", HTTPStatus.CONFLICT)
+        data = stock_now()
+        need(data.get("store_id"), "Склад в iiko не найден: акт не отправлен.", HTTPStatus.CONFLICT)
+        now = stock.venue_now()
+        doc = {"doc_number": "ПЕР-%d" % cid, "when": now.strftime("%Y-%m-%dT%H:%M:%S"), "store_id": data["store_id"],
+               "comment": "Пересчёт из кабинета шефа (%s), считал %s. Неполная инвентаризация: %d товаров."
+                          % (stock.WEEKDAYS[c["weekday"]], who, len(counted)),
+               "items": [{"product_id": x["id"], "amount": x["qty"], "comment": x.get("place") or ""} for x in counted]}
+        try:
+            number = w.send_inventory(doc)
+            result = {"ok": True, "number": number, "ts": int(time.time()), "by": who}
+            log("Пересчёт %d: акт инвентаризации в iiko без проведения, № %s" % (cid, number))
+        except invoice.IikoRefused as e:
+            result = {"ok": False, "error": str(e), "unclear": e.unclear, "ts": int(time.time())}
+            log("Пересчёт %d в iiko не ушёл: %s" % (cid, e))
+        db.save_count(cid, dict(c["data"], iiko_doc=result), "sent" if result["ok"] else None)
+        return result
+
+
+# ---------------------------------------------------------------- push-напоминания шефу (Web Push, как у приложения официанта)
+# Ключ VAPID создаётся сам (CHEF_DATA/vapid.json, 600) и наружу не уходит; подписки — в базе кабинета.
+# На iPhone push приходят, только если кабинет добавлен на экран «Домой» (iOS 16.4+).
+def b64u(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64u_dec(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+class Push:
+    def __init__(self, keyfile, opener=None):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec, self.ser = ec, serialization
+        self.opener = opener or urllib.request.urlopen
+        try:
+            with open(keyfile, encoding="utf-8") as f:
+                self.key = serialization.load_pem_private_key(json.load(f)["private_pem"].encode(), None)
+        except (OSError, ValueError, KeyError):
+            self.key = ec.generate_private_key(ec.SECP256R1())
+            pem = self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                         serialization.NoEncryption()).decode()
+            fd = os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"private_pem": pem}, f)
+            log("Push: создан ключ VAPID", keyfile)
+        self.public = b64u(self.key.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint))
+        self.subject = PUBLIC_URL or "mailto:chef@example.com"
+
+    def valid(self, sub):
+        if not isinstance(sub, dict):
+            return None
+        ep, keys = str(sub.get("endpoint") or ""), sub.get("keys") or {}
+        if not (ep.startswith("https://") and len(ep) < 1000 and isinstance(keys, dict)):
+            return None
+        p256dh, auth = str(keys.get("p256dh") or ""), str(keys.get("auth") or "")
+        try:
+            if len(b64u_dec(auth)) != 16:
+                return None
+            self.ec.EllipticCurvePublicKey.from_encoded_point(self.ec.SECP256R1(), b64u_dec(p256dh))
+        except (ValueError, TypeError):
+            return None
+        return ep, p256dh, auth
+
+    def encrypt(self, p256dh, auth, payload):
+        """RFC 8291: тело запроса aes128gcm для подписки браузера."""
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+        ec, ser = self.ec, self.ser
+        ua_public, auth = b64u_dec(p256dh), b64u_dec(auth)
+        local = ec.generate_private_key(ec.SECP256R1())
+        as_public = local.public_key().public_bytes(ser.Encoding.X962, ser.PublicFormat.UncompressedPoint)
+        shared = local.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_public))
+
+        def hkdf(salt, ikm, info, n):
+            return HKDF(algorithm=hashes.SHA256(), length=n, salt=salt, info=info).derive(ikm)
+        ikm = hkdf(auth, shared, b"WebPush: info\x00" + ua_public + as_public, 32)
+        salt = os.urandom(16)
+        cek = hkdf(salt, ikm, b"Content-Encoding: aes128gcm\x00", 16)
+        nonce = hkdf(salt, ikm, b"Content-Encoding: nonce\x00", 12)
+        body = AESGCM(cek).encrypt(nonce, payload + b"\x02", None)
+        return salt + (4096).to_bytes(4, "big") + bytes([len(as_public)]) + as_public + body
+
+    def vapid(self, endpoint):
+        """RFC 8292: подпись сервера для службы push."""
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+        u = urlparse(endpoint)
+        head = b64u(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode())
+        claims = b64u(json.dumps({"aud": "%s://%s" % (u.scheme, u.netloc), "exp": int(time.time()) + 12 * 3600,
+                                  "sub": self.subject}, separators=(",", ":")).encode())
+        r, s_ = decode_dss_signature(self.key.sign(("%s.%s" % (head, claims)).encode(), self.ec.ECDSA(hashes.SHA256())))
+        return "vapid t=%s.%s.%s, k=%s" % (head, claims, b64u(r.to_bytes(32, "big") + s_.to_bytes(32, "big")), self.public)
+
+    def send_one(self, sub, payload):
+        """Код ответа службы push (201 — принято), 0 — нет связи."""
+        req = urllib.request.Request(sub["endpoint"], data=self.encrypt(sub["p256dh"], sub["auth"], payload), method="POST",
+                                     headers={"Content-Encoding": "aes128gcm", "Content-Type": "application/octet-stream",
+                                              "TTL": "43200", "Urgency": "normal", "Authorization": self.vapid(sub["endpoint"])})
+        try:
+            with self.opener(req, timeout=10) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            return e.code
+        except (OSError, ValueError):
+            return 0
+
+    def notify(self, title, body, url=PREFIX + "/#count", tag="count"):
+        """Всем подписанным телефонам кабинета. Отписавшиеся (404/410) убираются. Возвращает, скольким ушло."""
+        subs = db.all("SELECT * FROM push_subs")
+        payload = json.dumps({"title": title, "body": body, "url": url, "tag": tag}, ensure_ascii=False).encode()
+        ok = 0
+        for s in subs:
+            code = self.send_one(s, payload)
+            if code in (404, 410):
+                db.run("DELETE FROM push_subs WHERE endpoint = ?", s["endpoint"])
+            ok += 200 <= code < 300
+        log("Push шефу: «%s» — доставлено %d из %d" % (title, ok, len(subs)))
+        return ok
+
+
+PUSH = None
+PUSH_OPENER = None           # проверка подставляет свою «службу push»
+
+
+def push():
+    global PUSH
+    if PUSH is None:
+        try:
+            PUSH = Push(os.path.join(DATA, "vapid.json"), opener=PUSH_OPENER)
+        except ImportError:
+            log("Push: нет библиотеки cryptography — напоминания выключены")
+            PUSH = False
+    return PUSH or None
+
+
+def remind_tick(now=None):
+    """Раз в несколько минут: в день пересчёта утром напомнить, вечером — ещё раз, если не отправлен. Что отправили — список."""
+    now = now or stock.venue_now()
+    plan = db.setting("count_plan")
+    p = push()
+    if not plan or not p or now.weekday() not in plan["days"]:
+        return []
+    items = plan["lists"].get(str(now.weekday()), [])
+    if not items:
+        return []
+    day, sent = now.date().isoformat(), []
+    places = db.places()
+    where = list(dict.fromkeys(places.get(i) or "" for i in items))
+    where = [w for w in where if w]
+    if now.hour >= plan.get("hour", REMIND_HOUR) and not db.setting("remind:%s:1" % day):
+        db.set_setting("remind:%s:1" % day, int(time.time()))
+        p.notify("Сегодня пересчёт: %d позиций" % len(items),
+                 ("Места: %s. " % ", ".join(where) if where else "") + "Откройте кабинет шефа → «Пересчёт».")
+        sent.append("утро")
+    if now.hour >= LATE_HOUR and not db.setting("remind:%s:2" % day):
+        c = db.one("SELECT state FROM counts WHERE week = ? AND weekday = ?", week_of(now.date()), now.weekday())
+        if not c or c["state"] != "sent":
+            db.set_setting("remind:%s:2" % day, int(time.time()))
+            p.notify("Пересчёт за сегодня не отправлен", "%d позиций ждут. Это 10–15 минут." % len(items))
+            sent.append("вечер")
+    return sent
+
+
+def reminders():
+    while True:
+        try:
+            remind_tick()
+        except Exception as e:          # напоминание не должно ронять кабинет
+            log("Напоминание о пересчёте:", repr(e))
+        time.sleep(300)
+
+
+SW_JS = """self.addEventListener("push", e => {
+  let d = {};
+  try { d = e.data.json(); } catch (x) {}
+  e.waitUntil(self.registration.showNotification(d.title || "Кабинет шефа",
+    { body: d.body || "", tag: d.tag || "chef", icon: "/chef/icon.svg", data: { url: d.url || "/chef/" } }));
+});
+self.addEventListener("notificationclick", e => {
+  e.notification.close();
+  const url = (e.notification.data && e.notification.data.url) || "/chef/";
+  e.waitUntil(clients.matchAll({ type: "window", includeUncontrolled: true }).then(ws => {
+    for (const w of ws) if (w.url.includes("/chef/")) { w.focus(); return w.navigate ? w.navigate(url) : null; }
+    return clients.openWindow(url);
+  }));
+});
+"""
 
 
 def order_amount(body):
@@ -667,6 +997,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(HTTPStatus.OK, MANIFEST, "application/manifest+json")
             if method == "GET" and path == PREFIX + "/icon.svg":
                 return self.send(HTTPStatus.OK, ICON, "image/svg+xml", [("Cache-Control", "max-age=86400")])
+            if method == "GET" and path == PREFIX + "/sw.js":         # служба для push-напоминаний
+                return self.send(HTTPStatus.OK, SW_JS, "application/javascript; charset=utf-8")
             if method == "GET" and path == PREFIX + "/health":
                 return self.send(HTTPStatus.OK, {"ok": True})
             if method == "GET" and path.startswith(PREFIX + "/p/") and invoice is not None:
@@ -702,7 +1034,8 @@ class Handler(BaseHTTPRequestHandler):
         if what == "me" and method == "GET":
             return self.send(HTTPStatus.OK, {"name": self.user["name"], "email": self.user["email"],
                                              "iiko": bool(cache()), "voice": speech.enabled(), "kinds": brain.KINDS,
-                                             "invoices": invoice is not None, "owner": is_owner(self.user)})
+                                             "invoices": invoice is not None, "owner": is_owner(self.user),
+                                             "vapid": push().public if push() else ""})
         if what == "stock" and method == "GET":
             return self.api_stock()
         if what == "ask" and method == "POST":
@@ -724,8 +1057,89 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_purchase_add()
         if what == "purchase/new" and method == "POST":
             return self.api_purchase_new()
+        if what == "count" or what.startswith("count/") or what.startswith("push/"):
+            return self.api_count(method, what)
         if invoice is not None and (what == "invoices" or what.startswith("invoice")):
             return self.api_invoice(method, what)
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    # ---------------------------------------------------------------- пересчёт склада и напоминания
+    def api_count(self, method, what):
+        body = self.json_body() if method == "POST" else {}
+        q = lambda k: (self.query.get(k) or [""])[0]         # noqa: E731
+        if what == "count" and method == "GET":
+            plan = db.setting("count_plan")
+            hist = db.all("SELECT id, ts, week, weekday, state FROM counts ORDER BY id DESC LIMIT 20")
+            for h in hist:
+                h["name"] = stock.WEEKDAYS[h["weekday"]]
+            return self.send(HTTPStatus.OK, {"plan": plan_view(plan), "history": hist, "weekdays": stock.WEEKDAYS,
+                                             "top": stock.COUNT_TOP, "default_days": stock.COUNT_DAYS, "hour": REMIND_HOUR,
+                                             "account": bool(invoice and writer())})
+        if what == "count/plan" and method == "POST":
+            days, top, hour = body.get("days"), body.get("top", stock.COUNT_TOP), body.get("hour", REMIND_HOUR)
+            need(isinstance(days, list) and 1 <= len(days) <= 7 and all(isinstance(d, int) and 0 <= d <= 6 for d in days),
+                 "Выберите дни пересчёта.")
+            need(isinstance(top, int) and 5 <= top <= 150, "Сколько товаров: от 5 до 150.")
+            need(isinstance(hour, int) and 6 <= hour <= 22, "Час напоминания: от 6 до 22.")
+            return self.send(HTTPStatus.OK, {"plan": plan_view(plan_build(days, top, hour))})
+        plan = db.setting("count_plan")
+        if what == "count/place" and method == "POST":
+            pid, place = str(body.get("id") or ""), re.sub(r"\s+", " ", str(body.get("place") or "")).strip()[:MAX_PLACE]
+            need(plan and any(x["id"] == pid for x in plan["items"]), "Такого товара в пересчёте нет.", HTTPStatus.NOT_FOUND)
+            db.set_place(pid, place)
+            for c in db.all("SELECT id FROM counts WHERE state = 'draft'"):       # в начатом пересчёте место тоже обновим
+                cc = db.count(c["id"])
+                for x in cc["data"]["items"]:
+                    if x["id"] == pid:
+                        x["place"] = place
+                db.save_count(cc["id"], cc["data"])
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "count/resplit" and method == "POST":
+            need(plan, "Плана пересчёта ещё нет.", HTTPStatus.NOT_FOUND)
+            return self.send(HTTPStatus.OK, {"plan": plan_view(plan_resplit(plan))})
+        if what == "count/open" and method == "POST":
+            wd = body.get("weekday")
+            need(isinstance(wd, int), "Выберите день.")
+            return self.send(HTTPStatus.OK, count_view(count_open(wd, self.user["id"])))
+        if what == "count/get" and method == "GET":
+            c = db.count(int(q("id"))) if q("id").isdigit() else None
+            need(c, "Такого пересчёта нет.", HTTPStatus.NOT_FOUND)
+            return self.send(HTTPStatus.OK, count_view(c))
+        if what == "count/item" and method == "POST":
+            c = db.count(body.get("count")) if isinstance(body.get("count"), int) else None
+            need(c, "Такого пересчёта нет.", HTTPStatus.NOT_FOUND)
+            need(c["state"] == "draft", "Пересчёт уже в iiko: менять нельзя.", HTTPStatus.CONFLICT)
+            qty = body.get("qty")
+            need(qty is None or (isinstance(qty, (int, float)) and not isinstance(qty, bool) and 0 <= qty <= 100000),
+                 "Неверное количество.")
+            x = next((x for x in c["data"]["items"] if x["id"] == str(body.get("id") or "")), None)
+            need(x, "Такого товара в пересчёте нет.", HTTPStatus.NOT_FOUND)
+            x["qty"] = None if qty is None else round(float(qty), 3)
+            db.save_count(c["id"], c["data"])
+            return self.send(HTTPStatus.OK, count_view(db.count(c["id"])))
+        if what == "count/send" and method == "POST":
+            need(isinstance(body.get("count"), int), "Такого пересчёта нет.", HTTPStatus.NOT_FOUND)
+            res = count_send(body["count"], self.user["name"] or self.user["email"], again=bool(body.get("again")))
+            return self.send(HTTPStatus.OK, dict(count_view(db.count(body["count"])), result=res))
+        if what == "push/subscribe" and method == "POST":
+            p = push()
+            need(p, "Напоминания на сервере выключены.", HTTPStatus.CONFLICT)
+            got = p.valid(body.get("sub"))
+            need(got, "Телефон не дал подписку на уведомления.")
+            db.run("INSERT INTO push_subs (endpoint, p256dh, auth, user_id, added) VALUES (?, ?, ?, ?, ?) ON CONFLICT(endpoint) "
+                   "DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, user_id = excluded.user_id",
+                   *got, self.user["id"], int(time.time()))
+            log("Push: подписка шефа", self.user["email"])
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "push/unsubscribe" and method == "POST":
+            db.run("DELETE FROM push_subs WHERE endpoint = ? AND user_id = ?", str(body.get("endpoint") or ""), self.user["id"])
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "push/test" and method == "POST":
+            p = push()
+            need(p, "Напоминания на сервере выключены.", HTTPStatus.CONFLICT)
+            n = p.notify("Проверка напоминаний", "Так будет приходить напоминание о пересчёте.", tag="test")
+            need(n, "Ни один телефон не принял уведомление. Включите напоминания ещё раз.", HTTPStatus.BAD_GATEWAY)
+            return self.send(HTTPStatus.OK, {"sent": n})
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     # ---------------------------------------------------------------- накладные по фото
@@ -1117,6 +1531,7 @@ def main(argv):
     if argv:
         sys.exit(__doc__)
     srv = make_server()
+    threading.Thread(target=reminders, daemon=True).start()
     log("Кабинет шефа: http://%s:%d%s/  база %s; ИИ: %s" % (HOST, PORT, PREFIX, db.path,
                                                           ", ".join(m[0] for m in ai().models) or "нет ключей"))
     try:

@@ -164,6 +164,10 @@ class Server:
             key, ["Product.Id", "TransactionType", "DateTime.DateTyped", "Counteragent.Name"], PURCHASE_LOOK,
             TransactionType=("INVOICE",) + OUT_TYPES))
 
+    def count_rows(self):
+        """Для пересчёта: дни прихода и расхода каждого товара склада за полгода (без сумм)."""
+        return self.session(lambda key: self.olap(key, ["Product.Id", "TransactionType", "DateTime.DateTyped"], COUNT_LOOK))
+
     def price_rows(self, days):
         """Для приёма накладных: прошлые приходы с суммой (цена = сумма / количество), поставщиком и номером документа.
         Единственное место, где кабинет шефа берёт из iiko деньги (решение Андрея 12.11.2026: на накладной шеф цены видит)."""
@@ -226,6 +230,7 @@ def build(products, balance, moves, store_id, store_name, stores=None, today=Non
         per_day = out.get(pid, 0.0) / DAYS
         days = round(a / per_day, 1) if per_day > 0 and a > 0 else None
         items.append({"id": pid, "name": re.sub(r"\s+", " ", p.get("name") or "").strip(), "raw": p.get("name") or "",
+                      "type": p.get("productType"),
                       "others": others.get(pid) or {}, "amount": a,
                       "unit": (p.get("mainUnit") or "").strip(), "per_day": round(per_day, 3), "days": days,
                       "state": "minus" if a < 0 else "zero" if a == 0 else
@@ -273,6 +278,9 @@ class Cache:
 
     def purchase_rows(self):
         return self.remember(("purchase",), self.server.purchase_rows)
+
+    def count_rows(self):
+        return self.remember(("count",), self.server.count_rows)
 
     def price_rows(self, days):
         return self.remember(("prices", days), lambda: self.server.price_rows(days))
@@ -643,3 +651,78 @@ def vendors(p):
     """Поставщики, к которым можно составить закупку: все, у кого покупали, и все, кто уже есть в черновике."""
     names = {v for v in p.get("suppliers", {}).values() if v not in (OTHER_STORE, UNKNOWN)} | {g["supplier"] for g in p["groups"]}
     return sorted(names, key=lambda s: (s in (OTHER_STORE, UNKNOWN), norm(s)))
+
+
+# ---------------------------------------------------------------- пересчёт склада раз в неделю (просьба Андрея 18.11.2026)
+# Первое время пересчитываем не весь склад, а самые «ходовые» товары: чем чаще товар приходит и уходит, тем быстрее
+# копятся ошибки учёта. Список делится на 2–3 дня недели небольшими частями. Мест хранения в iiko нет: их ведёт кабинет,
+# шеф раскладывает товары сам, и в каждом дне товары идут по порядку обхода (одно место — подряд).
+# Заготовки (п/ф): у той, что оформляют актом приготовления, в iiko свой остаток — её считают как товар. Заготовку без
+# прихода iiko списывает сразу сырьём по техкарте: остатка у неё нет, пересчитывать нечего, в список она не идёт.
+COUNT_LOOK = 180             # движения смотрим за полгода
+COUNT_TOP = 30               # сколько товаров пересчитываем каждую неделю
+COUNT_DAYS = (0, 2, 4)       # дни недели пересчёта: пн, ср, пт
+WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+WD_SHORT = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+NO_PLACE = "Место не указано"
+COUNT_IN = ("INVOICE", "PRODUCTION", "TRANSFER", "DISASSEMBLE")     # откуда у заготовки берётся свой остаток
+
+
+def count_pick(items, rows, top=COUNT_TOP):
+    """Что пересчитывать: товары склада по числу дней с движением за полгода. rows — OLAP (Product.Id, тип, день).
+    Возвращает (список, сколько заготовок пропущено: они списываются сырьём)."""
+    act, out_days, own = {}, {}, set()
+    for r in rows:
+        pid, kind, d = r.get("Product.Id"), r.get("TransactionType"), day(r.get("DateTime.DateTyped"))
+        if kind == "INVENTORY_CORRECTION" or not (num(r.get("Amount.In")) or num(r.get("Amount.Out"))):
+            continue
+        act.setdefault(pid, set()).add(d)
+        if kind in OUT_TYPES and num(r.get("Amount.Out")) > 0:
+            out_days.setdefault(pid, set()).add(d)
+        if kind in COUNT_IN and num(r.get("Amount.In")) > 0:
+            own.add(pid)
+    picked, skipped = [], 0
+    for it in items:
+        if it.get("type") == "PREPARED" and it["id"] not in own:
+            skipped += 1
+            continue
+        if it["id"] in act:
+            picked.append({"id": it["id"], "name": it["name"], "unit": it["unit"], "prepared": it.get("type") == "PREPARED",
+                           "move_days": len(act[it["id"]]), "out_days": len(out_days.get(it["id"], ()))})
+    picked.sort(key=lambda x: (-x["move_days"], -x["out_days"], norm(x["name"])))
+    return picked[:max(1, int(top))], skipped
+
+
+def count_split(picked, days, places=None, kinds=None):
+    """Делит список на дни недели поровну. Одно место хранения (или, пока мест нет, один вид товара) по возможности
+    целиком в один день: шеф открывает холодильник один раз. Возвращает {день недели: [id по порядку обхода]}."""
+    places, kinds, days = places or {}, kinds or {}, sorted(set(days))
+    if not days:
+        return {}
+    group = lambda x: places.get(x["id"]) or kinds.get(x["id"]) or ""      # noqa: E731
+    by = {}
+    for x in picked:
+        by.setdefault(group(x), []).append(x)
+    target = math.ceil(len(picked) / len(days))
+    pieces = []
+    for g, xs in by.items():
+        xs = sorted(xs, key=lambda x: norm(x["name"]))
+        for i in range(0, len(xs), target):          # место больше дневной нормы — делим на части
+            pieces.append((g, xs[i:i + target]))
+    pieces.sort(key=lambda p: (-len(p[1]), norm(p[0])))
+    load = {d: [] for d in days}
+    for g, xs in pieces:
+        d = min(days, key=lambda d: (len(load[d]), days.index(d)))
+        load[d].extend(xs)
+    order = lambda x: (places.get(x["id"]) is None, norm(places.get(x["id"]) or ""), norm(x["name"]))   # noqa: E731
+    return {d: [x["id"] for x in sorted(xs, key=order)] for d, xs in load.items()}
+
+
+def count_day(plan, today):
+    """День недели пересчёта на сегодня или None."""
+    return today.weekday() if today.weekday() in plan.get("days", ()) else None
+
+
+def count_diff(book, fact):
+    """Расхождение пересчёта с iiko: факт − учёт, округлено до граммов."""
+    return round(fact - book, 3)

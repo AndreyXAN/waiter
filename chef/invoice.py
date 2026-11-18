@@ -788,8 +788,10 @@ def giga_upload(llm, image, mime, opener):
 # ---------------------------------------------------------------- запись в iiko: приходная накладная БЕЗ проведения
 # Единственное место, где кабинет шефа пишет в iiko. Отдельная учётка iiko с одним правом «создавать приходные накладные»
 # (решение Андрея 12.11.2026); учётка api_reports сюда не подставляется. Адреса — только эти четыре.
-WRITE_PATHS = {"/auth", "/logout", "/suppliers", "/documents/import/incomingInvoice"}
+# Та же учётка создаёт и акты инвентаризации без проведения (решение Андрея 18.11.2026: право «создавать инвентаризации»).
+WRITE_PATHS = {"/auth", "/logout", "/suppliers", "/documents/import/incomingInvoice", "/documents/import/incomingInventory"}
 IMPORT_PATH = "/documents/import/incomingInvoice"
+INVENTORY_PATH = "/documents/import/incomingInventory"
 STATUS_NEW = "NEW"          # NEW — не проведена; проводит бухгалтер в iikoOffice. Другого статуса программа не шлёт.
 WRITE_TIMEOUT = 90
 
@@ -819,6 +821,19 @@ def invoice_xml(doc):
                 escape(doc.get("number", "")), escape(doc["store_id"]), escape(doc["supplier_id"]), STATUS_NEW))
 
 
+def inventory_xml(doc):
+    """Акт инвентаризации для iiko (resto API, XML). Статус всегда NEW: без проведения, проводит бухгалтер.
+    В акте только пересчитанные товары: остальные товары склада он не трогает. Количество — в основной единице товара."""
+    items = "".join("<item><status>SAVE</status><recalculationNumber>0</recalculationNumber><productId>%s</productId>"
+                    "<amountContainer>%s</amountContainer><comment>%s</comment></item>" % (
+                        escape(it["product_id"]), "%.3f" % float(it["amount"]), escape(it.get("comment", "")))
+                    for it in doc["items"])
+    return ("<document><documentNumber>%s</documentNumber><dateIncoming>%s</dateIncoming>"
+            "<useDefaultDocumentTime>false</useDefaultDocumentTime><status>%s</status><storeId>%s</storeId>"
+            "<comment>%s</comment><items>%s</items></document>" % (
+                escape(doc["doc_number"]), doc["when"], STATUS_NEW, escape(doc["store_id"]), escape(doc.get("comment", "")), items))
+
+
 class Writer:
     def __init__(self, url, login, password, opener=None, log=print):
         self.url = url.rstrip("/") + "/api"
@@ -842,9 +857,9 @@ class Writer:
                 raise IikoRefused("iiko не пустила учётку %s (%d): %s. Проверьте логин, пароль и право входа." % (self.login, e.code, text or "нет ответа"))
             if e.code in (401, 403):
                 raise IikoRefused("У учётки %s в iiko нет права на это действие (%d, %s): %s" % (self.login, e.code, path, text or "нет ответа"))
-            raise IikoRefused("iiko ответила ошибкой %d (%s): %s" % (e.code, path, text or "нет ответа"), unclear=path == IMPORT_PATH and e.code >= 500)
+            raise IikoRefused("iiko ответила ошибкой %d (%s): %s" % (e.code, path, text or "нет ответа"), unclear=path in (IMPORT_PATH, INVENTORY_PATH) and e.code >= 500)
         except (urllib.error.URLError, OSError) as e:
-            raise IikoRefused("Нет связи с сервером iiko: %s" % getattr(e, "reason", e), unclear=path == IMPORT_PATH)
+            raise IikoRefused("Нет связи с сервером iiko: %s" % getattr(e, "reason", e), unclear=path in (IMPORT_PATH, INVENTORY_PATH))
 
     def session(self, fn):
         key = self.call("GET", "/auth", {"login": self.login, "pass": self.pass_hash}).strip()
@@ -878,5 +893,18 @@ class Writer:
                 raise IikoRefused("iiko ответила непонятно: %s" % out[:300], unclear=True)
             if (res.findtext("valid") or "").strip() != "true":
                 raise IikoRefused("iiko не приняла накладную: %s" % re.sub(r"\s+", " ", (res.findtext("errorMessage") or out))[:400])
+            return (res.findtext("documentNumber") or doc["doc_number"]).strip()
+        return self.session(work)
+
+    def send_inventory(self, doc):
+        """Создаёт акт инвентаризации без проведения; возвращает номер документа в iiko."""
+        def work(key):
+            out = self.call("POST", INVENTORY_PATH, {"key": key}, inventory_xml(doc).encode("utf-8"))
+            try:
+                res = ET.fromstring(out)
+            except ET.ParseError:
+                raise IikoRefused("iiko ответила непонятно: %s" % out[:300], unclear=True)
+            if (res.findtext("valid") or "").strip() != "true":
+                raise IikoRefused("iiko не приняла акт: %s" % re.sub(r"\s+", " ", (res.findtext("errorMessage") or out))[:400])
             return (res.findtext("documentNumber") or doc["doc_number"]).strip()
         return self.session(work)
