@@ -167,6 +167,7 @@ async function start() {
   document.getElementById("who").innerHTML = `${esc(me.name || me.email)} <button id="out" style="padding:6px 10px;font-size:14px">Выйти</button>`;
   document.getElementById("out").onclick = async () => { await api("POST", "logout").catch(() => {}); showLogin(); };
   if (!me.iiko) { app.innerHTML = `<div class="card"><p class="bad">Связь с iiko на сервере не настроена.</p></div>`; return; }
+  if (location.hash === "#count") { history.replaceState(null, "", location.pathname); return openCount(); }   // из уведомления
   render();
 }
 // ---------------------------------------------------------------- экран
@@ -180,6 +181,7 @@ function render() {
       <form id="qf" class="row"><input name="q" placeholder="или напишите вопрос" autocomplete="off" maxlength="300"><button class="primary">Спросить</button></form>
       <div class="chips" style="justify-content:center">${EXAMPLES.map(e => `<span class="chip" data-q="${esc(e)}">${esc(e)}</span>`).join("")}</div>
       <button class="primary" id="buy" style="display:flex;align-items:center;justify-content:center;gap:8px"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M7 18a2 2 0 1 0 0 4 2 2 0 0 0 0-4zm10 0a2 2 0 1 0 0 4 2 2 0 0 0 0-4zM5.2 5l-.4-2H2v2h1.2l2.6 11.2A2 2 0 0 0 7.7 18H19v-2H7.7l-.4-2h10.9a2 2 0 0 0 1.9-1.4L22 5H5.2z"/></svg>Закупка</button>
+      <button id="cnt" style="display:flex;align-items:center;justify-content:center;gap:8px"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M9 2h6a1 1 0 0 1 1 1v1h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2V3a1 1 0 0 1 1-1zm1 2v2h4V4h-4zm-.7 10.3-1.6-1.6-1.4 1.4 3 3 6-6-1.4-1.4-4.6 4.6z"/></svg>Пересчёт склада</button>
       ${me.invoices ? `<button id="inv" style="display:flex;align-items:center;justify-content:center;gap:8px"><svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M9 3 7.2 5H4a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3.2L15 3H9zm3 5.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zm0 2a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5z"/></svg>Накладная по фото</button>` : ""}</div>
     <div id="answer"></div>
     <div class="card"><div class="row" style="justify-content:space-between"><h2>Склад кухни</h2>
@@ -192,6 +194,7 @@ function render() {
   if (me.voice) document.getElementById("mic").onclick = micClick;
   document.getElementById("buy").onclick = openBuy;
   if (me.invoices) document.getElementById("inv").onclick = openInvoices;
+  document.getElementById("cnt").onclick = openCount;
   document.getElementById("refresh").onclick = () => loadStock(true);
   document.getElementById("edit").onclick = () => { editKinds = !editKinds; document.getElementById("edit").classList.toggle("primary", editKinds); drawStock(); };
   document.getElementById("find").oninput = ev => { filterText = ev.target.value.trim().toLowerCase(); drawStock(); };
@@ -308,7 +311,7 @@ function drawMoves(r) {
 const orderText = g => `Заказ:\n` + g.items.map(i => `${i.name} — ${amt(i.qty)} ${i.unit}`).join("\n");
 // ---------------------------------------------------------------- экран «Закупка»: у каждого поставщика свой список
 const buy = { on: false, p: null, supplier: "" };
-window.addEventListener("popstate", () => { if (buy.on || inv.on) { buy.on = false; inv.on = false; clearTimeout(inv.timer); render(); } });
+window.addEventListener("popstate", () => { if (buy.on || inv.on || cnt.on) { buy.on = false; inv.on = false; cnt.on = false; cnt.c = null; clearTimeout(inv.timer); render(); } });
 async function openBuy() {
   showBuy();
   document.getElementById("buybody").innerHTML = `<p class="muted">Считаю закупку по данным iiko…</p>`;
@@ -772,6 +775,158 @@ async function stopRec(send) {
     document.getElementById("answer").innerHTML = `<div class="card"><p class="bad">${esc(e.message)}</p></div>`;
     micNote("Нажмите и спросите ещё раз");
   } finally { REC.busy = false; mic.classList.remove("busy"); }
+}
+// ---------------------------------------------------------------- пересчёт склада раз в неделю
+// Самые ходовые товары за полгода, поровну на 2–3 дня; места хранения ведёт кабинет; итог — акт в iiko без проведения.
+const cnt = { on: false, r: null, c: null };
+const PLACE_HINTS = ["Холодильник 1", "Холодильник 2", "Морозилка", "Сухой склад", "Овощной", "Заготовочный цех"];
+function cntFrame(title, body) {
+  if (!cnt.on) history.pushState(null, "", "#count");
+  cnt.on = true;
+  app.innerHTML = `<div class="card"><div class="row" style="justify-content:space-between"><h1>${esc(title)}</h1><button id="back">← Назад</button></div>
+    <div id="cntbody" style="display:grid;gap:12px;min-width:0">${body}</div></div>`;
+  document.getElementById("back").onclick = () => { if (cnt.c) { cnt.c = null; openCount(); } else history.back(); };
+  return document.getElementById("cntbody");
+}
+async function openCount() {
+  const box = cntFrame("Пересчёт", `<p class="muted">Загрузка…</p>`);
+  try { cnt.r = await api("GET", "count"); } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; return; }
+  cnt.r.plan ? drawPlan() : drawSetup();
+}
+function setupForm(r, plan) {
+  const days = plan ? plan.chosen : r.default_days;
+  return `<form id="setup" style="display:grid;gap:10px">
+    <span class="muted">Дни пересчёта (2–3 дня, понемногу)</span>
+    <div class="chips">${r.weekdays.map((w, i) => `<span class="chip ${days.includes(i) ? "on" : ""}" data-wd="${i}">${esc(w.slice(0, 2))}</span>`).join("")}</div>
+    <div class="row"><label style="flex:1 1 140px">Сколько товаров в неделю<input name="top" type="number" min="5" max="150" inputmode="numeric" value="${plan ? plan.top : r.top}"></label>
+      <label style="flex:1 1 140px">Напомнить в (час)<input name="hour" type="number" min="6" max="22" inputmode="numeric" value="${plan ? plan.hour : r.hour}"></label></div>
+    <button class="primary">${plan ? "Составить список заново" : "Составить список"}</button>
+    <span class="muted">Программа возьмёт из iiko движения склада за полгода и выберет товары, которые чаще всего приходят и уходят: на них быстрее всего копятся ошибки учёта.</span></form>`;
+}
+function bindSetup() {
+  const f = document.getElementById("setup");
+  f.querySelectorAll("[data-wd]").forEach(c => c.onclick = () => c.classList.toggle("on"));
+  f.onsubmit = ev => {
+    ev.preventDefault();
+    const days = [...f.querySelectorAll("[data-wd].on")].map(c => +c.dataset.wd);
+    if (!days.length) return toast("Выберите хотя бы один день");
+    once(f, async () => {
+      toast("Смотрю движения в iiko за полгода…", 8000);
+      const r = await api("POST", "count/plan", { days, top: parseInt(f.top.value, 10), hour: parseInt(f.hour.value, 10) });
+      cnt.r.plan = r.plan; drawPlan(); toast("Список готов");
+    });
+  };
+}
+function drawSetup() {
+  const box = document.getElementById("cntbody");
+  box.innerHTML = `<p>Раз в неделю пересчитываем самые ходовые товары кухни, по нескольку позиций в день. В назначенный день придёт напоминание.</p>${setupForm(cnt.r)}`;
+  bindSetup();
+}
+function b64ToU8(s) {
+  const b = atob((s + "=".repeat((4 - s.length % 4) % 4)).replace(/-/g, "+").replace(/_/g, "/"));
+  return Uint8Array.from(b, c => c.charCodeAt(0));
+}
+async function pushSub() {
+  if (!("serviceWorker" in navigator)) return null;
+  const reg = await navigator.serviceWorker.getRegistration("/chef/");
+  return reg ? reg.pushManager.getSubscription() : null;
+}
+async function pushOn() {
+  if (!me.vapid) throw new Error("Напоминания на сервере выключены.");
+  if (!("serviceWorker" in navigator) || !("PushManager" in window))
+    throw new Error(/iPhone|iPad/.test(navigator.userAgent) ? "На iPhone: «Поделиться» → «На экран Домой», откройте кабинет оттуда и включите снова." : "Этот браузер не умеет уведомления.");
+  const reg = await navigator.serviceWorker.register("/chef/sw.js", { scope: "/chef/" });
+  if (await Notification.requestPermission() !== "granted") throw new Error("Уведомления запрещены. Разрешите их в настройках браузера для этого сайта.");
+  await navigator.serviceWorker.ready;
+  const sub = await reg.pushManager.getSubscription() || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(me.vapid) });
+  await api("POST", "push/subscribe", { sub: sub.toJSON() });
+}
+async function drawPush() {
+  const el = document.getElementById("pushbox");
+  if (!el) return;
+  let sub = null;
+  try { sub = await pushSub(); } catch (e) {}
+  el.innerHTML = sub ? `<span class="good">Напоминания на этом телефоне включены.</span> <button class="small" id="ptest">Проверить</button> <button class="small" id="poff">Выключить</button>`
+    : `<button class="primary" id="pon">Включить напоминания на этом телефоне</button>`;
+  const on = document.getElementById("pon"), test = document.getElementById("ptest"), off = document.getElementById("poff");
+  if (on) on.onclick = async () => { on.disabled = true; try { await pushOn(); toast("Напоминания включены"); } catch (e) { toast(e.message, 8000); } drawPush(); };
+  if (test) test.onclick = async () => { try { await api("POST", "push/test", {}); toast("Отправлено: уведомление придёт через несколько секунд"); } catch (e) { toast(e.message, 6000); } };
+  if (off) off.onclick = async () => { try { await api("POST", "push/unsubscribe", { endpoint: sub.endpoint }); await sub.unsubscribe(); } catch (e) {} drawPush(); };
+}
+function drawPlan() {
+  const p = cnt.r.plan, box = document.getElementById("cntbody");
+  const state = d => !d.count ? "" : d.count.state === "sent" ? ` · <span class="good">в iiko</span>` : ` · <span class="warn">начат</span>`;
+  box.innerHTML = `<div id="pushbox"></div>
+    ${!cnt.r.account ? `<p class="warn note" style="margin:0">Учётка iiko для накладных не задана: пересчёт можно сделать, но акт в iiko не уйдёт. ${me.owner ? "Задайте её на экране накладных." : "Её задаёт владелец кабинета."}</p>` : ""}
+    ${p.days.map(d => `<div class="card" style="${d.today ? "border-color:var(--accent)" : ""}">
+      <div class="row" style="justify-content:space-between"><b>${esc(d.name[0].toUpperCase() + d.name.slice(1))}${d.today ? " · сегодня" : ""}</b><span class="muted">${d.items.length} поз.${state(d)}</span></div>
+      <span class="muted">${d.places.map(esc).join(" → ")}</span>
+      <button class="${d.today ? "primary" : ""}" data-open="${d.weekday}">${d.count ? (d.count.state === "sent" ? "Посмотреть" : "Продолжить пересчёт") : "Начать пересчёт"}</button></div>`).join("")}
+    <details><summary>Места хранения <span class="muted">· в iiko их нет, храним здесь</span></summary>
+      <p class="muted">Укажите, где лежит каждый товар: пересчёт пойдёт по порядку обхода, одно место — подряд.</p>
+      <datalist id="plist">${[...new Set([...p.places, ...PLACE_HINTS])].map(x => `<option value="${esc(x)}">`).join("")}</datalist>
+      ${p.days.map(d => `<h2 style="margin:10px 0 4px">${esc(d.name)}</h2><table class="st">${d.items.map(i => `<tr><td class="w">${esc(i.name)}${i.prepared ? ` <span class="pill">заготовка</span>` : ""}</td>
+        <td style="min-width:150px"><input list="plist" maxlength="40" placeholder="место" value="${esc(i.place)}" data-place="${esc(i.id)}"></td></tr>`).join("")}</table>`).join("")}
+      <button id="resplit" style="margin-top:10px">Разложить по дням по местам</button></details>
+    <details><summary>Настройки списка</summary>${setupForm(cnt.r, p)}</details>
+    <span class="muted">Список составлен ${dmy(p.made)}: ${p.count} самых ходовых товаров за полгода.${p.skipped ? ` Заготовок без своего остатка не взято: ${p.skipped} (iiko списывает их сырьём, пересчитывать нечего).` : ""} Акт уходит в iiko без проведения, проводит бухгалтер.</span>
+    ${cnt.r.history.length ? `<details><summary>Прошлые пересчёты</summary><table class="st">${cnt.r.history.map(h => `<tr><td class="w"><a class="prod" href="#" data-hist="${h.id}">${dmy(h.week)} · ${esc(h.name)}</a></td><td class="n">${h.state === "sent" ? '<span class="good">в iiko</span>' : "черновик"}</td></tr>`).join("")}</table></details>` : ""}`;
+  drawPush();
+  bindSetup();
+  box.querySelectorAll("[data-open]").forEach(b => b.onclick = async () => {
+    try { drawCount(await api("POST", "count/open", { weekday: +b.dataset.open })); } catch (e) { toast(e.message, 6000); }
+  });
+  box.querySelectorAll("[data-hist]").forEach(a => a.onclick = async ev => {
+    ev.preventDefault(); ev.stopPropagation();
+    try { drawCount(await api("GET", "count/get?id=" + a.dataset.hist)); } catch (e) { toast(e.message, 6000); }
+  });
+  box.querySelectorAll("[data-place]").forEach(i => i.onchange = async () => {
+    try { await api("POST", "count/place", { id: i.dataset.place, place: i.value }); toast("Место сохранено"); } catch (e) { toast(e.message, 6000); }
+  });
+  document.getElementById("resplit").onclick = async () => {
+    try { cnt.r.plan = (await api("POST", "count/resplit", {})).plan; drawPlan(); toast("Разложено по дням"); } catch (e) { toast(e.message, 6000); }
+  };
+}
+function drawCount(c) {
+  cnt.c = c;
+  const box = cntFrame("Пересчёт · " + c.name, "");
+  const sent = c.state === "sent", doc = c.iiko_doc;
+  const by = {};
+  c.items.forEach(i => (by[i.place || "Место не указано"] ||= []).push(i));
+  const diff = i => i.qty == null || i.book == null ? "" : `в iiko ${amt(i.book)} · <span class="${Math.abs(i.diff) < 0.001 ? "good" : "bad"}">${i.diff > 0 ? "+" : ""}${amt(i.diff)}</span>`;
+  box.innerHTML = `<span class="muted">Посчитайте, что лежит на месте, и впишите в единицах iiko. Учётный остаток покажу после ввода, чтобы он не подсказывал.</span>
+    ${Object.entries(by).map(([pl, xs]) => `<h2>${esc(pl)}</h2><table class="st">${xs.map(i => `<tr><td class="w">${esc(i.name)}${i.prepared ? ` <span class="pill">заготовка</span>` : ""}
+        <br><span class="muted" id="d-${esc(i.id)}">${diff(i)}</span></td>
+      <td class="n" style="vertical-align:middle"><input class="qty" type="number" min="0" step="any" inputmode="decimal" ${sent ? "disabled" : ""} value="${i.qty ?? ""}" data-q="${esc(i.id)}"> ${esc(i.unit)}</td></tr>`).join("")}</table>`).join("")}
+    <b id="done">Посчитано ${c.done} из ${c.items.length}</b>
+    ${doc && doc.ok ? `<p class="good" style="margin:0">Акт № ${esc(doc.number)} создан в iiko без проведения. Проведёт бухгалтер.</p>`
+      : doc ? `<p class="bad" style="margin:0">${esc(doc.error)}</p>` : ""}
+    ${sent ? "" : !c.account ? `<p class="warn" style="margin:0">Учётка iiko не задана: акт не отправить.</p>`
+      : doc && doc.unclear ? `<button id="again">Я проверил в iikoOffice, акта там нет: отправить ещё раз</button>`
+      : `<button class="primary" id="send" ${c.done ? "" : "disabled"}>Отправить в iiko без проведения</button>`}
+    ${sent ? "" : `<span class="muted">Можно отправить и не всё: в акт попадут только посчитанные товары, остальные он не трогает.</span>`}`;
+  box.querySelectorAll("[data-q]").forEach(inp => inp.onchange = async () => {
+    const v = inp.value.trim() === "" ? null : parseFloat(inp.value.replace(",", "."));
+    if (v !== null && !(v >= 0)) return toast("Неверное количество");
+    try {
+      const r = await api("POST", "count/item", { count: c.id, id: inp.dataset.q, qty: v });
+      cnt.c = r;
+      const it = r.items.find(x => x.id === inp.dataset.q);
+      document.getElementById("d-" + inp.dataset.q).innerHTML = diff(it);
+      document.getElementById("done").textContent = `Посчитано ${r.done} из ${r.items.length}`;
+      const s = document.getElementById("send"); if (s) s.disabled = !r.done;
+    } catch (e) { toast(e.message, 6000); }
+  });
+  const send = async again => {
+    try {
+      const r = await api("POST", "count/send", { count: c.id, again });
+      toast(r.result.ok ? "Акт создан в iiko без проведения" : "iiko не приняла акт", 6000);
+      drawCount(r);
+    } catch (e) { toast(e.message, 8000); }
+  };
+  const s = document.getElementById("send"), a = document.getElementById("again");
+  if (s) s.onclick = () => { s.disabled = true; send(false); };
+  if (a) a.onclick = () => { a.disabled = true; send(true); };
 }
 const m = location.hash.match(/invite=([\w-]+)/);
 if (m) showInvite(m[1]); else start();

@@ -166,6 +166,7 @@ class FakeIiko:
         self.password_ok = True
         self.write = ""            # как «iiko» встретит накладную: "", timeout, denied, invalid
         self.docs = []             # накладные, которые «iiko» приняла
+        self.inventories = []      # акты инвентаризации, которые «iiko» приняла
 
     def __call__(self, req, timeout=None):
         u = urlparse(req.full_url)
@@ -178,6 +179,12 @@ class FakeIiko:
             return io.BytesIO(b"key-1")
         if path == "/suppliers":
             return io.BytesIO("<employees><employee><id>s-old</id><name>ИП Рыбак</name><deleted>true</deleted></employee><employee><id>s-fish</id><name>ИП  рыбак</name><deleted>false</deleted></employee></employees>".encode())
+        if path == "/documents/import/incomingInventory":
+            assert req.get_method() == "POST" and req.get_header("Content-type") == "application/xml"
+            if self.write == "timeout":
+                raise OSError("timed out")
+            self.inventories.append(req.data.decode("utf-8"))
+            return io.BytesIO(b"<incomingInventoryValidationResultDto><valid>true</valid><documentNumber>INV-3</documentNumber></incomingInventoryValidationResultDto>")
         if path == "/documents/import/incomingInvoice":
             assert req.get_method() == "POST" and req.get_header("Content-type") == "application/xml"
             if self.write == "timeout":
@@ -568,6 +575,7 @@ def run(port):
     chef.last_refresh[0] = 0
 
     check_moves(boss, stranger, fake)
+    check_count(boss, stranger, fake)
 
     print("Страница и доступ")
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
@@ -1007,6 +1015,152 @@ def check_invoices(boss, stranger, fake):
     m = re.search(r"const MAX_INV_PAGES = (\d+)", page)
     check(gal and "multiple" in gal.group(0) and "capture" not in gal.group(0) and "Выбрать фото из телефона" in page
           and m and int(m.group(1)) == invoice.MAX_PAGES, "можно выбрать готовые фото из галереи телефона, сразу несколько листов")
+
+
+
+class FakePush:
+    """Подставная служба push: записывает, что ей прислали. gone — адреса отписавшихся телефонов (ответ 410)."""
+
+    def __init__(self):
+        self.sent, self.gone = [], set()
+
+    def __call__(self, req, timeout=None):
+        self.sent.append((req.full_url, dict(req.header_items()), req.data))
+        if req.full_url in self.gone:
+            raise urllib.error.HTTPError(req.full_url, 410, "gone", {}, io.BytesIO(b""))
+        return type("R", (io.BytesIO,), {"status": 201})(b"")
+
+
+def phone_sub(n):
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    pub = ec.generate_private_key(ec.SECP256R1()).public_key().public_bytes(serialization.Encoding.X962,
+                                                                           serialization.PublicFormat.UncompressedPoint)
+    return {"endpoint": "https://push.test/sub/%d" % n, "keys": {"p256dh": chef.b64u(pub), "auth": chef.b64u(os.urandom(16))}}
+
+
+def check_count(boss, stranger, fake):
+    print("Пересчёт склада раз в неделю")
+    rows = [olap_row("p-a", 1, "SESSION_WRITEOFF", out=1), olap_row("p-a", 2, "SESSION_WRITEOFF", out=1),
+            olap_row("p-a", 3, "INVOICE", inn=5), olap_row("p-b", 1, "WRITEOFF", out=1), olap_row("p-b", 9, "INVENTORY_CORRECTION", inn=3),
+            olap_row("p-pf-own", 1, "PRODUCTION", inn=2), olap_row("p-pf-own", 2, "SESSION_WRITEOFF", out=2),
+            olap_row("p-pf-raw", 1, "SESSION_WRITEOFF", out=4), olap_row("p-pf-raw", 2, "SESSION_WRITEOFF", out=4),
+            olap_row("p-c", 1, "WRITEOFF")]
+    its = [{"id": "p-a", "name": "А", "unit": "кг", "type": "GOODS"}, {"id": "p-b", "name": "Б", "unit": "кг", "type": "GOODS"},
+           {"id": "p-c", "name": "В", "unit": "кг", "type": "GOODS"},
+           {"id": "p-pf-own", "name": "Фарш ПФ", "unit": "кг", "type": "PREPARED"},
+           {"id": "p-pf-raw", "name": "Соус ПФ", "unit": "кг", "type": "PREPARED"}]
+    picked, skipped = stock.count_pick(its, rows, 10)
+    check([x["id"] for x in picked] == ["p-a", "p-pf-own", "p-b"] and skipped == 1,
+          "выбор: чаще всего в движении — первым; инвентаризация и нулевые строки не движение; заготовка без своего прихода не берётся")
+    check(picked[1]["prepared"] and stock.count_pick(its, rows, 1)[0][0]["id"] == "p-a", "заготовка со своим остатком считается как товар; список режется по числу")
+    many = [{"id": "x%d" % i, "name": "Товар %02d" % i} for i in range(9)]
+    places = {"x0": "Морозилка", "x1": "Морозилка", "x2": "Морозилка", "x3": "Холодильник", "x4": "Холодильник", "x5": "Холодильник"}
+    split = stock.count_split(many, [0, 2, 4], places)
+    check(sorted(len(v) for v in split.values()) == [3, 3, 3] and sorted(sum(split.values(), [])) == sorted(x["id"] for x in many),
+          "список делится на дни поровну, каждый товар один раз")
+    check(any(set(v) == {"x0", "x1", "x2"} for v in split.values()) and any(set(v) == {"x3", "x4", "x5"} for v in split.values()),
+          "одно место хранения — целиком в один день")
+    split = stock.count_split(many, [1, 3], {"x8": "Сухой склад", "x7": "Морозилка"})
+    check(sorted(len(v) for v in split.values()) == [4, 5], "два дня: 9 товаров как 5 + 4")
+
+    st, r = boss.call("GET", "count")
+    check(st == 200 and r["plan"] is None and r["default_days"] == [0, 2, 4], "плана пересчёта ещё нет, по умолчанию пн, ср, пт")
+    st, _ = stranger.call("GET", "count")
+    check(st == 401, "без входа пересчёт закрыт")
+    st, r = boss.call("POST", "count/plan", {"days": [], "top": 6})
+    check(st == 400, "без дней план не составить")
+    st, r = boss.call("POST", "count/plan", {"days": [0, 2], "top": 6, "hour": 10})
+    plan = r.get("plan") or {}
+    names = [i["name"] for d in plan.get("days", []) for i in d["items"]]
+    check(st == 200 and len(names) == 6 and "Судак" in names and "Лосось для роллов ПФ" not in names and plan["skipped"] == 1,
+          "план из iiko: 6 самых ходовых товаров, заготовка без прихода пропущена")
+    check([len(d["items"]) for d in plan["days"]] == [3, 3] and [d["weekday"] for d in plan["days"]] == [0, 2], "по 3 товара в понедельник и среду")
+    sudak = next(i for d in plan["days"] for i in d["items"] if i["name"] == "Судак")
+    st, _ = boss.call("POST", "count/place", {"id": sudak["id"], "place": "  Морозилка   1 "})
+    st2, _ = boss.call("POST", "count/place", {"id": "p-dish", "place": "Бар"})
+    check(st == 200 and st2 == 404 and chef.db.places()[sudak["id"]] == "Морозилка 1", "место хранения сохраняется в кабинете, только для товаров пересчёта")
+    st, r = boss.call("POST", "count/resplit", {})
+    where = next(d for d in r["plan"]["days"] if any(i["name"] == "Судак" for i in d["items"]))
+    check(st == 200 and where["items"][0]["name"] == "Судак" and where["places"][0] == "Морозилка 1", "товары с местом — первыми, по порядку обхода")
+    wd = where["weekday"]
+    st, c = boss.call("POST", "count/open", {"weekday": wd})
+    st2, c2 = boss.call("POST", "count/open", {"weekday": wd})
+    check(st == 200 and c["id"] == c2["id"] and c["done"] == 0 and all("book" not in i for i in c["items"]),
+          "пересчёт дня открывается один на неделю; учётный остаток до ввода не показан")
+    st, _ = boss.call("POST", "count/open", {"weekday": 5})
+    check(st == 404, "дня не из плана нет")
+    st, c = boss.call("POST", "count/item", {"count": c["id"], "id": sudak["id"], "qty": 1.5})
+    it = next(i for i in c["items"] if i["id"] == sudak["id"])
+    check(st == 200 and c["done"] == 1 and it["book"] == 2.0 and it["diff"] == -0.5, "после ввода видно: в iiko 2 кг, разница −0,5")
+    st, _ = boss.call("POST", "count/item", {"count": c["id"], "id": sudak["id"], "qty": -1})
+    check(st == 400, "отрицательное количество не принять")
+    old_acc = os.environ.pop("IIKO_INVOICE_LOGIN", None)
+    st, r = boss.call("POST", "count/send", {"count": c["id"]})
+    check(st == 409 and not fake.inventories, "без учётки акт в iiko не уходит")
+    chef.WRITE_OPENER = fake
+    st, r = boss.call("POST", "invoice/account", {"login": "api_invoices", "password": "секрет"})
+    check(st == 200, "учётка накладных задана: та же пишет акты (решение Андрея 18.11.2026)")
+    fake.write = "timeout"
+    st, r = boss.call("POST", "count/send", {"count": c["id"]})
+    check(st == 200 and r["result"]["unclear"] and r["state"] == "draft", "iiko не ответила: исход неизвестен, пересчёт остаётся черновиком")
+    st, r = boss.call("POST", "count/send", {"count": c["id"]})
+    check(st == 409 and "iikoOffice" in r["error"], "повтор только после проверки в iikoOffice")
+    fake.write = ""
+    st, r = boss.call("POST", "count/send", {"count": c["id"], "again": True})
+    check(st == 200 and r["state"] == "sent" and r["iiko_doc"]["number"] == "INV-3" and len(fake.inventories) == 1, "акт инвентаризации создан в iiko")
+    import xml.etree.ElementTree as ET
+    d = ET.fromstring(fake.inventories[0])
+    lines = [(i.findtext("productId"), i.findtext("amountContainer")) for i in d.iter("item")]
+    check(d.findtext("status") == "NEW" and "PROCESSED" not in fake.inventories[0] and d.findtext("storeId") == KITCHEN
+          and lines == [(sudak["id"], "1.500")] and d.findtext("documentNumber") == "ПЕР-%d" % c["id"],
+          "акт без проведения (NEW), склад кухни, только посчитанные товары")
+    check(set(p for p in fake.paths if p not in stock.READ_ONLY_PATHS) <= invoice.WRITE_PATHS, "запись в iiko только по разрешённым адресам")
+    st, _ = boss.call("POST", "count/send", {"count": c["id"], "again": True})
+    st2, _ = boss.call("POST", "count/item", {"count": c["id"], "id": sudak["id"], "qty": 3})
+    check(st == 409 and st2 == 409 and len(fake.inventories) == 1, "отправленный пересчёт второй раз не уходит и не правится")
+
+    print("Напоминания push")
+    fp = FakePush()
+    chef.PUSH, chef.PUSH_OPENER = None, fp
+    st, me = boss.call("GET", "me")
+    check(st == 200 and len(chef.b64u_dec(me["vapid"])) == 65, "кабинет отдаёт открытый ключ VAPID")
+    check(oct(os.stat(os.path.join(chef.DATA, "vapid.json")).st_mode & 0o777) == "0o600", "ключ VAPID закрыт от чужих (600)")
+    st, _ = boss.call("POST", "push/subscribe", {"sub": {"endpoint": "http://evil", "keys": {}}})
+    check(st == 400, "кривая подписка не принимается")
+    s1, s2 = phone_sub(1), phone_sub(2)
+    st, _ = boss.call("POST", "push/subscribe", {"sub": s1})
+    st2, _ = boss.call("POST", "push/subscribe", {"sub": s2})
+    check(st == 200 and st2 == 200 and len(chef.db.all("SELECT * FROM push_subs")) == 2, "телефоны подписаны")
+    today = stock.venue_today()
+    monday = datetime.datetime.combine(today - datetime.timedelta(days=today.weekday()), datetime.time(9, 0))
+    other = 2 if wd == 0 else 0
+    at = lambda w, h: monday + datetime.timedelta(days=w, hours=h - 9)       # noqa: E731
+    check(chef.remind_tick(at(wd, 9)) == [] and not fp.sent, "до часа напоминания тихо")
+    check(chef.remind_tick(at(1, 12)) == [], "в день без пересчёта тихо")
+    fp.gone.add(s2["endpoint"])
+    check(chef.remind_tick(at(other, 11)) == ["утро"] and len(fp.sent) == 2, "в день пересчёта утром — напоминание всем телефонам")
+    url, heads, body = fp.sent[0]
+    check(heads.get("Content-encoding") == "aes128gcm" and heads.get("Authorization", "").startswith("vapid t=") and "Сегодня пересчёт".encode() not in body,
+          "уведомление зашифровано и подписано (Web Push)")
+    check(len(chef.db.all("SELECT * FROM push_subs")) == 1, "отписавшийся телефон (410) убран")
+    check(chef.remind_tick(at(other, 12)) == [], "утреннее напоминание — один раз")
+    check(chef.remind_tick(at(other, 18)) == ["вечер"], "вечером ещё раз, если пересчёт не отправлен")
+    check(chef.remind_tick(at(wd, 18)) == ["утро"], "отправленный пересчёт вечером не напоминает")
+    st, r = boss.call("POST", "push/test", {})
+    check(st == 200 and r["sent"] == 1, "кнопка «Проверить» шлёт пробное уведомление")
+    c = http.client.HTTPConnection("127.0.0.1", boss.port, timeout=10)
+    c.request("GET", "/chef/sw.js")
+    resp = c.getresponse()
+    js = resp.read().decode()
+    check(resp.status == 200 and "javascript" in resp.getheader("Content-Type") and "showNotification" in js, "служба уведомлений отдаётся")
+    with open(os.path.join(HERE, "chef.html"), encoding="utf-8") as f:
+        page = f.read()
+    check("Пересчёт склада" in page and "push/subscribe" in page and "count/send" in page, "на странице есть экран пересчёта и включение напоминаний")
+    chef.PUSH, chef.PUSH_OPENER, chef.WRITE_OPENER = None, None, None
+    boss.call("POST", "invoice/account", {"off": True})
+    if old_acc:
+        os.environ["IIKO_INVOICE_LOGIN"] = old_acc
 
 
 if __name__ == "__main__":
