@@ -592,9 +592,9 @@ def plan_build(days, top, hour):
     """Новый список пересчёта: самые ходовые товары за полгода (iiko, только чтение), поровну по дням."""
     data = stock_now()
     rows = from_iiko(cache().count_rows)
-    picked, skipped = stock.count_pick(data["items"], rows, top)
+    picked, skipped, stats = stock.count_pick(data["items"], rows, top)
     plan = {"made": stock.venue_today().isoformat(), "days": sorted(set(days)), "top": top, "hour": hour,
-            "items": picked, "skipped": skipped}
+            "items": picked, "skipped": skipped, "stats": stats}
     plan["lists"] = {str(d): v for d, v in stock.count_split(picked, plan["days"], db.places(), db.kinds()).items()}
     db.set_setting("count_plan", plan)
     log("Пересчёт: план на %s, %d товаров (заготовок без своего остатка пропущено: %d)"
@@ -624,6 +624,7 @@ def plan_view(plan):
                      "places": list(dict.fromkeys(x["place"] or stock.NO_PLACE for x in xs)),
                      "today": d == today.weekday(), "count": c and {"id": c["id"], "state": c["state"]}})
     return {"made": plan["made"], "days": days, "top": plan["top"], "count": len(plan["items"]), "hour": plan["hour"], "skipped": plan.get("skipped", 0),
+            "stats": plan.get("stats"), "weekly_days": stock.COUNT_WEEKLY,
             "chosen": plan["days"], "places": sorted(set(places.values()), key=stock.norm)}
 
 
@@ -1079,7 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
             days, top, hour = body.get("days"), body.get("top", stock.COUNT_TOP), body.get("hour", REMIND_HOUR)
             need(isinstance(days, list) and 1 <= len(days) <= 7 and all(isinstance(d, int) and 0 <= d <= 6 for d in days),
                  "Выберите дни пересчёта.")
-            need(isinstance(top, int) and 5 <= top <= 150, "Сколько товаров: от 5 до 150.")
+            need(isinstance(top, int) and (top == 0 or 5 <= top <= 150), "Сколько товаров: от 5 до 150 или авто.")
             need(isinstance(hour, int) and 6 <= hour <= 22, "Час напоминания: от 6 до 22.")
             return self.send(HTTPStatus.OK, {"plan": plan_view(plan_build(days, top, hour))})
         plan = db.setting("count_plan")

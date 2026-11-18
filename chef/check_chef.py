@@ -1050,10 +1050,20 @@ def check_count(boss, stranger, fake):
            {"id": "p-c", "name": "В", "unit": "кг", "type": "GOODS"},
            {"id": "p-pf-own", "name": "Фарш ПФ", "unit": "кг", "type": "PREPARED"},
            {"id": "p-pf-raw", "name": "Соус ПФ", "unit": "кг", "type": "PREPARED"}]
-    picked, skipped = stock.count_pick(its, rows, 10)
+    picked, skipped, stats = stock.count_pick(its, rows, 10)
     check([x["id"] for x in picked] == ["p-a", "p-pf-own", "p-b"] and skipped == 1,
           "выбор: чаще всего в движении — первым; инвентаризация и нулевые строки не движение; заготовка без своего прихода не берётся")
     check(picked[1]["prepared"] and stock.count_pick(its, rows, 1)[0][0]["id"] == "p-a", "заготовка со своим остатком считается как товар; список режется по числу")
+    week = [olap_row("p-a", d, "SESSION_WRITEOFF", out=1) for d in range(1, 180, 7)]          # 26 недель подряд
+    week += [olap_row("p-b", d, "SESSION_WRITEOFF", out=1) for d in range(1, 180, 2)]        # через день
+    week += [olap_row("p-c", d, "SESSION_WRITEOFF", out=1) for d in range(1, 180, 30)]       # раз в месяц
+    picked, _, stats = stock.count_pick(its, week, 0)
+    check(stats["total"] == 3 and stats["weekly"] == 2 and [b["count"] for b in stats["bands"]] == [0, 1, 1, 1] and stats["auto"],
+          "сводка по частоте движения за полгода: через день, раз в неделю, реже")
+    check(len(picked) == 3 and stock.COUNT_MIN == 10, "авто: берём всё, что раз в неделю и чаще, но не меньше 10 (тут товаров меньше — все)")
+    many_rows = [olap_row("m%d" % i, d, "WRITEOFF", out=1) for i in range(80) for d in range(1, 180, 3)]
+    many_items = [{"id": "m%d" % i, "name": "М%d" % i, "unit": "кг", "type": "GOODS"} for i in range(80)]
+    check(len(stock.count_pick(many_items, many_rows, 0)[0]) == stock.COUNT_MAX, "авто: не больше 60 товаров в неделю")
     many = [{"id": "x%d" % i, "name": "Товар %02d" % i} for i in range(9)]
     places = {"x0": "Морозилка", "x1": "Морозилка", "x2": "Морозилка", "x3": "Холодильник", "x4": "Холодильник", "x5": "Холодильник"}
     split = stock.count_split(many, [0, 2, 4], places)
@@ -1070,6 +1080,9 @@ def check_count(boss, stranger, fake):
     check(st == 401, "без входа пересчёт закрыт")
     st, r = boss.call("POST", "count/plan", {"days": [], "top": 6})
     check(st == 400, "без дней план не составить")
+    st, r = boss.call("POST", "count/plan", {"days": [0, 2], "top": 0, "hour": 10})
+    check(st == 200 and r["plan"]["stats"]["auto"] and r["plan"]["stats"]["total"] == 8 and r["plan"]["count"] == 8,
+          "авто: в плане видно, сколько товаров было в движении за полгода")
     st, r = boss.call("POST", "count/plan", {"days": [0, 2], "top": 6, "hour": 10})
     plan = r.get("plan") or {}
     names = [i["name"] for d in plan.get("days", []) for i in d["items"]]
