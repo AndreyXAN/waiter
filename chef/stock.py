@@ -660,7 +660,11 @@ def vendors(p):
 # Заготовки (п/ф): у той, что оформляют актом приготовления, в iiko свой остаток — её считают как товар. Заготовку без
 # прихода iiko списывает сразу сырьём по техкарте: остатка у неё нет, пересчитывать нечего, в список она не идёт.
 COUNT_LOOK = 180             # движения смотрим за полгода
-COUNT_TOP = 30               # сколько товаров пересчитываем каждую неделю
+COUNT_TOP = 0                # сколько товаров пересчитываем: 0 — сколько покажут данные (авто)
+COUNT_WEEKLY = 26            # авто: товар в движении хотя бы раз в неделю (26 дней из полугода)
+COUNT_MIN, COUNT_MAX = 10, 60    # авто: не меньше и не больше стольких товаров в неделю
+# полосы «как часто товар в движении» за полгода (дней с приходом или расходом): для сводки шефу и Андрею
+BANDS = (("почти каждый день", 120), ("2–4 раза в неделю", 52), ("раз в неделю", 26), ("реже", 1))
 COUNT_DAYS = (0, 2, 4)       # дни недели пересчёта: пн, ср, пт
 WEEKDAYS = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
 WD_SHORT = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
@@ -670,7 +674,8 @@ COUNT_IN = ("INVOICE", "PRODUCTION", "TRANSFER", "DISASSEMBLE")     # откуд
 
 def count_pick(items, rows, top=COUNT_TOP):
     """Что пересчитывать: товары склада по числу дней с движением за полгода. rows — OLAP (Product.Id, тип, день).
-    Возвращает (список, сколько заготовок пропущено: они списываются сырьём)."""
+    top=0 — сколько скажут данные: все, что в движении хотя бы раз в неделю (не меньше COUNT_MIN, не больше COUNT_MAX).
+    Возвращает (список, сколько заготовок пропущено: они списываются сырьём, сводка по частоте движения)."""
     act, out_days, own = {}, {}, set()
     for r in rows:
         pid, kind, d = r.get("Product.Id"), r.get("TransactionType"), day(r.get("DateTime.DateTyped"))
@@ -690,7 +695,14 @@ def count_pick(items, rows, top=COUNT_TOP):
             picked.append({"id": it["id"], "name": it["name"], "unit": it["unit"], "prepared": it.get("type") == "PREPARED",
                            "move_days": len(act[it["id"]]), "out_days": len(out_days.get(it["id"], ()))})
     picked.sort(key=lambda x: (-x["move_days"], -x["out_days"], norm(x["name"])))
-    return picked[:max(1, int(top))], skipped
+    bands = [{"label": label, "from": low, "count": 0} for label, low in BANDS]
+    for x in picked:
+        next(b for b in bands if x["move_days"] >= b["from"])["count"] += 1
+    stats = {"total": len(picked), "bands": bands, "weekly": sum(1 for x in picked if x["move_days"] >= COUNT_WEEKLY),
+             "auto": not top}
+    if not top:
+        top = min(COUNT_MAX, max(COUNT_MIN, stats["weekly"]))
+    return picked[:max(1, int(top))], skipped, stats
 
 
 def count_split(picked, days, places=None, kinds=None):

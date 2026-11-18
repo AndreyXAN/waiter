@@ -798,10 +798,10 @@ function setupForm(r, plan) {
   return `<form id="setup" style="display:grid;gap:10px">
     <span class="muted">Дни пересчёта (2–3 дня, понемногу)</span>
     <div class="chips">${r.weekdays.map((w, i) => `<span class="chip ${days.includes(i) ? "on" : ""}" data-wd="${i}">${esc(w.slice(0, 2))}</span>`).join("")}</div>
-    <div class="row"><label style="flex:1 1 140px">Сколько товаров в неделю<input name="top" type="number" min="5" max="150" inputmode="numeric" value="${plan ? plan.top : r.top}"></label>
+    <div class="row"><label style="flex:1 1 140px">Сколько товаров в неделю<input name="top" type="number" min="5" max="150" inputmode="numeric" placeholder="авто" value="${plan && plan.top ? plan.top : ""}"></label>
       <label style="flex:1 1 140px">Напомнить в (час)<input name="hour" type="number" min="6" max="22" inputmode="numeric" value="${plan ? plan.hour : r.hour}"></label></div>
     <button class="primary">${plan ? "Составить список заново" : "Составить список"}</button>
-    <span class="muted">Программа возьмёт из iiko движения склада за полгода и выберет товары, которые чаще всего приходят и уходят: на них быстрее всего копятся ошибки учёта.</span></form>`;
+    <span class="muted">Программа возьмёт из iiko движения склада за полгода и выберет товары, которые чаще всего приходят и уходят: на них быстрее всего копятся ошибки учёта. Пусто — сколько скажут данные: все товары, что в движении хотя бы раз в неделю.</span></form>`;
 }
 function bindSetup() {
   const f = document.getElementById("setup");
@@ -812,7 +812,7 @@ function bindSetup() {
     if (!days.length) return toast("Выберите хотя бы один день");
     once(f, async () => {
       toast("Смотрю движения в iiko за полгода…", 8000);
-      const r = await api("POST", "count/plan", { days, top: parseInt(f.top.value, 10), hour: parseInt(f.hour.value, 10) });
+      const r = await api("POST", "count/plan", { days, top: parseInt(f.top.value, 10) || 0, hour: parseInt(f.hour.value, 10) });
       cnt.r.plan = r.plan; drawPlan(); toast("Список готов");
     });
   };
@@ -869,6 +869,10 @@ function drawPlan() {
         <td style="min-width:150px"><input list="plist" maxlength="40" placeholder="место" value="${esc(i.place)}" data-place="${esc(i.id)}"></td></tr>`).join("")}</table>`).join("")}
       <button id="resplit" style="margin-top:10px">Разложить по дням по местам</button></details>
     <details><summary>Настройки списка</summary>${setupForm(cnt.r, p)}</details>
+    ${p.stats ? `<div class="fact"><b>Что показали движения за полгода</b>
+      <span>Товаров с движением: ${p.stats.total}. Из них хотя бы раз в неделю: ${p.stats.weekly}.</span>
+      <table class="st">${p.stats.bands.map(b => `<tr><td class="w">${esc(b.label)}</td><td class="n">${b.count}</td></tr>`).join("")}</table>
+      <span class="muted">${p.stats.auto ? `В пересчёт взято ${p.count}: все, что в движении раз в неделю и чаще (не меньше 10 и не больше 60).` : `В пересчёт взято ${p.count}: так задано в настройках.`}</span></div>` : ""}
     <span class="muted">Список составлен ${dmy(p.made)}: ${p.count} самых ходовых товаров за полгода.${p.skipped ? ` Заготовок без своего остатка не взято: ${p.skipped} (iiko списывает их сырьём, пересчитывать нечего).` : ""} Акт уходит в iiko без проведения, проводит бухгалтер.</span>
     ${cnt.r.history.length ? `<details><summary>Прошлые пересчёты</summary><table class="st">${cnt.r.history.map(h => `<tr><td class="w"><a class="prod" href="#" data-hist="${h.id}">${dmy(h.week)} · ${esc(h.name)}</a></td><td class="n">${h.state === "sent" ? '<span class="good">в iiko</span>' : "черновик"}</td></tr>`).join("")}</table></details>` : ""}`;
   drawPush();
