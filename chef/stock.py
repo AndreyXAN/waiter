@@ -16,6 +16,9 @@
     IIKO_SERVER_LOGIN     логин сотрудника только для просмотра (api_reports)
     IIKO_SERVER_PASSWORD  его пароль
     CHEF_STORE            название склада, по умолчанию «Склад кухня»
+    CHEF_ROLE             «chef» (кабинет шефа, по умолчанию) или «bar» (кабинет старшего бармена: тот же код,
+                          склад бара, адрес /bar/, своя база); у бара название склада — BAR_STORE, по умолчанию
+                          «Склад бар», а не нашёлся — единственный склад, в названии которого есть «бар»
     REPORTS_TZ            часовой пояс ресторана, по умолчанию Europe/Moscow (сервер кабинета живёт по UTC,
                           а iiko понимает время запроса как время ресторана)
 """
@@ -32,6 +35,18 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
+
+# Кабинет шефа и кабинет старшего бармена (просьба Андрея 19.11.2026: «точно такой же, только остатки бара») —
+# один и тот же код; разница только в складе, адресе и словах на экране. Роль задаёт служба: CHEF_ROLE=bar у waiter-bar.
+PROFILES = {
+    "chef": {"prefix": "/chef", "title": "Кабинет шефа", "of": "кабинета шефа", "short": "Шеф", "who": "шеф", "area": "кухни",
+             "store_env": "CHEF_STORE", "store": "Склад кухня", "hint": None, "port": 8790},
+    "bar": {"prefix": "/bar", "title": "Кабинет бармена", "of": "кабинета бармена", "short": "Бар", "who": "бармен", "area": "бара",
+            "store_env": "BAR_STORE", "store": "Склад бар", "hint": "бар", "port": 8791},
+}
+ROLE = (os.environ.get("CHEF_ROLE") or "chef").strip().lower()
+ROLE = ROLE if ROLE in PROFILES else "chef"
+PROFILE = PROFILES[ROLE]
 
 TIMEOUT = 90
 DAYS = 14                    # за сколько дней считаем средний расход
@@ -83,15 +98,17 @@ def from_env(env=None):
     if not (url and login):
         return None
     return Server(url, login, env.get("IIKO_SERVER_PASSWORD") or "",
-                  store=(env.get("CHEF_STORE") or "").strip() or "Склад кухня")
+                  store=(env.get(PROFILE["store_env"]) or "").strip() or PROFILE["store"], hint=PROFILE["hint"])
 
 
 class Server:
-    def __init__(self, url, login, password, store="Склад кухня", opener=None):
+    def __init__(self, url, login, password, store="Склад кухня", opener=None, hint=None):
         self.url = url.rstrip("/") + "/api"
         self.login = login
         self.pass_hash = hashlib.sha1(password.encode()).hexdigest()     # resto API принимает пароль как SHA1
         self.store = store
+        self.hint = hint          # склад не нашёлся по названию — берём единственный, где есть это слово («бар»)
+        self.chosen = False       # склад выбрал владелец кабинета: никаких догадок
         self.opener = opener or urllib.request.urlopen
         self.lock = threading.Lock()      # одна сессия iiko за раз: каждая занимает лицензию
 
@@ -183,7 +200,7 @@ class Server:
                         for p in ET.fromstring(self.call("GET", "/products", {"key": key})).iter("productDto")}
         except ET.ParseError:
             raise StockError("iiko вернула непонятный справочник.")
-        store = next((k for k, v in stores.items() if norm(v) == norm(self.store)), None)
+        store = pick_store(stores, self.store, None if self.chosen else self.hint)
         if not store:
             raise StockError("В iiko нет склада «%s». Есть: %s." % (self.store, ", ".join(sorted(stores.values()))))
         self.store = stores[store]        # как записано в iiko: отчёты фильтруют по точному названию
@@ -195,6 +212,26 @@ class Server:
             raise StockError("iiko вернула непонятные остатки.")
         moves = self.olap(key, ["Product.Id", "TransactionType", "DateTime.DateTyped"], IDLE_DAYS)
         return build(products, balance, moves, store, stores[store], stores, now.date())
+
+    def stores(self):
+        """Склады iiko по названию — владелец кабинета выбирает свой, если сам не нашёлся."""
+        def read(key):
+            try:
+                return sorted({(s.findtext("name") or "").strip() for s in
+                               ET.fromstring(self.call("GET", "/corporation/stores", {"key": key})).iter("corporateItemDto")
+                               if (s.findtext("type") or "STORE") == "STORE"} - {""}, key=norm)
+            except ET.ParseError:
+                raise StockError("iiko вернула непонятный справочник.")
+        return self.session(read)
+
+
+def pick_store(stores, name, hint=None):
+    """id склада: по точному названию; иначе (для бара) — единственный, в названии которого есть подсказка."""
+    got = next((k for k, v in stores.items() if norm(v) == norm(name)), None)
+    if got or not hint:
+        return got
+    like = [k for k, v in stores.items() if re.search(r"(^|[^а-яё])%s" % re.escape(hint), norm(v))]
+    return like[0] if len(like) == 1 else None
 
 
 def num(v):
