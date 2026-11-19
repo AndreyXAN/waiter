@@ -592,6 +592,15 @@ function editHtml(x) {
     <div class="row"><button class="primary">Верно, сохранить</button><button type="button" data-skip="${x.i}">${x.skip ? "Вернуть строку" : "Не вносить строку"}</button></div></form>`;
 }
 const traceHtml = `<div class="row"><button id="trace">Что прочитал ИИ</button><button id="tracecopy" hidden>Скопировать всё</button></div><pre id="tracebox" hidden style="white-space:pre-wrap;word-break:break-word;font-size:11px;line-height:1.25;max-height:60vh;overflow:auto;border:1px solid var(--line,#8884);border-radius:10px;padding:8px;margin:0"></pre>`;
+// что дал каждый лист: сразу видно, какой не прочитался и почему
+function sheetsHtml(r) {
+  const list = (r.sheets || []).map(x => x.error
+    ? `<li class="bad">Лист ${x.n}: не прочитан. ${esc(x.error)}</li>`
+    : `<li>Лист ${x.n}: ${x.rows ? `строк ${x.rows}${x.sum ? ", " + rub(x.sum) : ""}` : `<span class="bad">строк с товаром не нашлось</span>`}${x.kind ? " · " + esc(x.kind) : ""}${x.number ? " № " + esc(x.number) : ""}</li>`).join("");
+  return `<details${(r.sheets || []).some(x => x.error || !x.rows) ? " open" : ""}><summary>Листы: что прочитано</summary>
+    ${list ? `<ul style="margin:6px 0;padding-left:18px">${list}</ul>` : ""}
+    <div class="row"><button id="reread">Прочитать заново</button><button id="addpage">Добавить лист</button></div>${traceHtml}</details>`;
+}
 function traceWire(r) {
   const b = document.getElementById("trace"), c = document.getElementById("tracecopy"), box = document.getElementById("tracebox");
   if (!b) return;
@@ -685,6 +694,7 @@ function drawInvoice(r) {
         <input name="gross" type="number" min="0" step="any" inputmode="decimal" placeholder="Сумма, ₽" required style="flex:1 1 90px;width:auto"><button>Добавить</button></div></form>
     ${v.blockers.length ? `<p class="warn" style="margin:0">Чтобы передать бухгалтеру: ${v.blockers.map(esc).join("; ")}.</p>` : ""}
     <div class="row"><button class="primary" id="isend" style="flex:1 1 200px;padding:14px" ${v.blockers.length ? "disabled" : ""}>Готово, передать бухгалтеру</button><button id="del">Удалить</button></div>`}
+    ${ro ? "" : sheetsHtml(r)}
     <span class="muted">${r.via ? "Прочитано: " + esc(r.via) + ". " : ""}Цены с НДС. Сравнение — с прошлым приходом от этого же поставщика в iiko.</span>`;
   if (ro) {
     const re = document.getElementById("reopen"), go = document.getElementById("toiiko");
@@ -730,6 +740,12 @@ function drawInvoice(r) {
     ev.preventDefault();
     once(add, () => invSend("invoice/edit", { add: { name: add.name.value, qty: parseFloat(add.qty.value), unit: add.unit.value, gross: parseFloat(add.gross.value) } }));
   };
+  traceWire(r);
+  document.getElementById("reread").onclick = async () => {
+    if (!confirm("Прочитать все листы заново? Ваши правки в этой накладной пропадут.")) return;
+    try { await api("POST", "invoice/read", { id: r.id }); showInvoice(r.id); } catch (e) { toast(e.message, 6000); }
+  };
+  document.getElementById("addpage").onclick = () => { inv.pages = r.pages; drawShoot(); };
   document.getElementById("isend").onclick = () => {
     if (v.todo && !confirm(`Не проверено строк: ${v.todo}. Бухгалтер увидит их как есть. Передать?`)) return;
     invSend("invoice/send", {});

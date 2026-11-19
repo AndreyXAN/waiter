@@ -266,6 +266,7 @@ UPD = """ВИД: УПД
 1 | 501 | Судак охл ВЕС | 5,000 | кг | 500,00 | 2 500,00 | 2 750,00 |
 2 | 502 | Сливки кулинарные 33% 1л/шт | 6,000 | шт | 145,45 | 872,73 | 960,00 | 5 шт
 3 | 503 | Соус неведомый 500гр/уп | 3,000 | шт | 227,27 | 681,82 | 750,00 |"""
+UPD_HEAD = BILL.replace("ВИД: счёт", "ВИД: УПД").replace("НОМЕР: 77", "НОМЕР: УПД-9").rsplit("\n", 1)[0]
 UPD_TAIL = """ВИД: упд
 ПОСТАВЩИК:
 ИНН:
@@ -893,11 +894,9 @@ def check_invoices(boss, stranger, fake):
     check(sh["rows"][1]["gross"] == 960.0 and sh["rows"][1]["net"] == 872.73 and sh["rows"][1]["note"] == "5 шт", "УПД: сумма с НДС и пометка от руки")
     bad = invoice.parse_sheet(BILL.replace("550,00", "560,00"), BILL)
     check(set(bad["rows"][0]["flags"]) == {"digits", "math"}, "цифра, которой нет на листе, и несошедшаяся строка помечены")
-    one = invoice.merge([invoice.parse_sheet(BILL, BILL), invoice.parse_sheet(UPD, UPD)])
+    one = invoice.merge([invoice.parse_sheet(UPD, UPD)])
     check(one["kind"] == "упд" and one["number"] == "УПД-9" and one["date"] == "2026-11-08" and len(one["rows"]) == 3
-          and one["notes"] and not one["warns"], "счёт и УПД на одну поставку: один приход, номер и дата из УПД, сверено со счётом")
-    part = invoice.merge([invoice.parse_sheet(UPD_TAIL, UPD_TAIL), invoice.parse_sheet(BILL, BILL)])
-    check(len(part["rows"]) == 3 and part["number"] == "УПД-9" and "не хватает листа" in part["warns"][0], "у УПД нет первого листа: строки из счёта и предупреждение")
+          and not one["warns"], "один лист УПД: приход с номером и датой")
     fancy = "Вот данные листа:\n\n" + "\n".join(
         "| " + ln + " |" if "|" in ln else "**%s:** %s" % tuple(ln.split(": ", 1)) if ": " in ln else "### " + ln
         for ln in UPD.splitlines()).replace("**СТРОКИ:**", "").replace("### СТРОКИ:", "| № | код | название | кол-во | ед | цена | без НДС | с НДС | пометка |\n|---|---|---|---|---|---|---|---|---|")
@@ -929,8 +928,39 @@ def check_invoices(boss, stranger, fake):
           and [(r["code"], r["qty"], r["unit"], r["net"], r["gross"]) for r in ts["rows"]] == [("501", 5.0, "кг", 2500.0, 2750.0), ("502", 6.0, "шт", 872.73, 960.0)]
           and not any(r["flags"] for r in ts["rows"]), "без модели: строки из таблицы распознавания по заголовкам колонок")
     check(invoice.table_sheet("ТЕКСТ ЛИСТА:\nпросто текст") is None, "нет таблицы с товарами: запасной разбор молчит")
+    cont = ("ТЕКСТ ЛИСТА:\nЛист 2\n\nТАБЛИЦА:\n"
+            "3 | 503 | Соус неведомый 500гр/уп | 796 | шт | 3,000 | 227,27 | 681,82 | 10% | 750,00\n"
+            " |  | Всего к оплате |  |  |  |  | 4 054,55 |  | 4 460,00")
+    hint = invoice.table_hint(grid)
+    check(invoice.table_sheet(cont) is None and hint, "лист-продолжение без шапки таблицы сам по себе не читается")
+    ts2 = invoice.table_sheet(cont, hint)
+    check(ts2 and [(r["name"], r["qty"], r["gross"]) for r in ts2["rows"]] == [("Соус неведомый 500гр/уп", 3.0, 750.0)],
+          "лист-продолжение прочитан по колонкам первого листа")
+
+    class Said:
+        def __init__(self, text):
+            self.text = text
+
+        def _call_sync(self, *a, **kw):
+            return self.text
+    head_only = UPD.split("СТРОКИ:")[0]
+    rd = invoice.Reader([("первая", Said(head_only), "a"), ("вторая", Said(UPD), "b")], env={}, log=lambda *a: None)
+    got, who = rd.ask("ТЕКСТ ЛИСТА:\n" + UPD)
+    check(who == "вторая" and len(got["rows"]) == 3 and any("первая не нашла строк" in x for x in rd.reasons),
+          "модель дала только шапку: спрашиваем следующую")
+    rd = invoice.Reader([("первая", Said(head_only), "a")], env={}, log=lambda *a: None)
+    got, who = rd.ask("ТЕКСТ ЛИСТА:\n" + UPD)
+    check(who == "первая" and got["kind"] == "упд" and not got["rows"], "больше моделей нет: шапка хотя бы есть")
     twice = invoice.merge([invoice.parse_sheet(UPD, UPD), invoice.parse_sheet(UPD, UPD)])
     check(len(twice["rows"]) == 3, "один лист, снятый дважды, строки не двоит")
+    head, tail = invoice.parse_sheet(UPD.replace("\n3 | 503 |", "\n#3 | 503 |"), UPD), invoice.parse_sheet(UPD_TAIL, UPD_TAIL)
+    head["rows"] = head["rows"][:2]
+    tail["kind"], tail["number"] = "счёт", "77"     # второй лист модель назвала «счётом» с другим номером
+    two = invoice.merge([head, tail])
+    check(len(two["rows"]) == 3 and two["kind"] == "упд" and two["number"] == "УПД-9" and not two["warns"],
+          "все листы приёмки идут в одну накладную, лист-«счёт» не откладывается")
+    bill_only = invoice.merge([invoice.parse_sheet(BILL, BILL)])
+    check(bill_only and len(bill_only["rows"]) == len(invoice.parse_sheet(BILL, BILL)["rows"]), "лист-«счёт» без УПД: строки в накладной")
     check(invoice.merge([]) is None, "без листов накладной нет")
 
     print("Накладные по фото: экран шефа")
@@ -951,10 +981,13 @@ def check_invoices(boss, stranger, fake):
     check(st == 400, "не фото отклонено")
     boss.call("POST", "invoice/delete", {"id": first})
     fake.paths.clear()
-    iid, r = shoot(boss, [BILL, UPD])
+    iid, r = shoot(boss, [UPD_HEAD, UPD_TAIL])
     v = r.get("view") or {}
-    check(r["state"] == "draft" and r["pages"] == 2 and v.get("kind") == "УПД" and v.get("number") == "УПД-9", "два листа прочитаны в один приход")
+    check(r["state"] == "draft" and r["pages"] == 2 and v.get("kind") == "УПД" and v.get("number") == "УПД-9"
+          and len(v.get("rows") or []) == 3, "два листа прочитаны в один приход")
     check(ocr.models == ["table", "table"], "лист, где всё сошлось, читается одним проходом")
+    check([(x["n"], x["rows"], x["kind"]) for x in r["sheets"]] == [(1, 2, "УПД"), (2, 1, "УПД")],
+          "на экране видно, что дал каждый лист")
     check(v["supplier"] == "ИП Рыбак" and v["supplier_how"] == "guess" and "ООО Молоко" in v["vendors"], "поставщик iiko подобран по названию и помечен")
     rows = {x["i"]: x for x in v["rows"]}
     check(rows[0]["product"] == "Судак" and rows[0]["how"] == "guess" and rows[0]["price"] == 550.0, "товар подобран по названию, цена с НДС")
@@ -1008,7 +1041,7 @@ def check_invoices(boss, stranger, fake):
     resp = c.getresponse()
     body = resp.read()
     c.close()
-    check(resp.status == 200 and body == photo(UPD) + b"\x00" * 1200 and resp.getheader("Content-Type") == "image/jpeg", "исходное фото хранится и открывается из истории")
+    check(resp.status == 200 and body == photo(UPD_TAIL) + b"\x00" * 1200 and resp.getheader("Content-Type") == "image/jpeg", "исходное фото хранится и открывается из истории")
     st, _ = stranger.call("GET", "invoice/photo?id=%d&n=1" % iid)
     check(st == 401, "фото без входа не отдаётся")
     st, r = boss.call("GET", "invoice/catalog")

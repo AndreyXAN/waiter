@@ -257,32 +257,58 @@ COLS = (("name", ("наименован", "назван", "товар")), ("qty"
         ("code", ("код", "артикул")), ("n", ("№", "п/п", "номер")))
 
 
-def table_sheet(text):
-    """Запасной путь без модели: строки товаров прямо из таблицы OCR, по заголовкам колонок. Шапку заполняет шеф."""
+def table_cols(grid):
+    """Шапка таблицы товаров -> (строка шапки, {поле: колонка}); нет шапки -> (None, {})."""
+    top = next((k for k, r in enumerate(grid[:12]) if any(norm(c).startswith(("наименован", "товар", "назван")) for c in r)), None)
+    if top is None:
+        return None, {}
+    under = []                                  # вторая строка заголовка: «код | условное обозначение»
+    for r in grid[top + 1:top + 3]:
+        if sum(1 for c in r if number(c) is not None) >= 2:
+            break
+        under.append(r)
+    sub = [norm(" ".join(r[k] for r in under if k < len(r))) for k in range(len(grid[top]))]
+    titles = [norm(t) for t in grid[top]]
+    cols = {}
+    for key, names in COLS:
+        for name in names:
+            k = next((k for k, t in enumerate(titles) if k not in cols.values() and (t.startswith(name) if len(name) < 4 else name in t)
+                      and not (key == "gross" and name in ("сумма", "стоимость") and ("налога" in t or "ндс" in t))
+                      and not (key == "code" and "вид" in t)), None)
+            if k is not None:
+                if key == "unit" and "код" in sub[k] and k + 1 < len(titles) and not titles[k + 1]:
+                    k += 1                      # УПД: под «Единица измерения» две колонки, нужна вторая
+                cols[key] = k
+                break
+    return top, cols
+
+
+def grids_of(text):
+    return [[[c.strip() for c in ln.split("|")] for ln in part.split("\n\n")[0].splitlines()]
+            for part in (text or "").split("ТАБЛИЦА:\n")[1:]]
+
+
+def table_hint(text):
+    """Колонки таблицы товаров с этого листа: (ширина, {поле: колонка}). Второй лист УПД идёт без шапки — читаем его по первому."""
+    for grid in grids_of(text):
+        top, cols = table_cols(grid)
+        if {"name", "qty"} <= set(cols):
+            return len(grid[top]), cols
+    return None
+
+
+def table_sheet(text, hint=None):
+    """Запасной путь без модели: строки товаров прямо из таблицы OCR, по заголовкам колонок. Шапку заполняет шеф.
+    hint — колонки с прошлого листа той же накладной: лист-продолжение без шапки читается по ним."""
     best = []
-    for part in (text or "").split("ТАБЛИЦА:\n")[1:]:
-        grid = [[c.strip() for c in ln.split("|")] for ln in part.split("\n\n")[0].splitlines()]
-        top = next((k for k, r in enumerate(grid[:12]) if any(norm(c).startswith(("наименован", "товар", "назван")) for c in r)), None)
+    for grid in grids_of(text):
+        top, cols = table_cols(grid)
+        if top is None and hint:
+            wide = [r for r in grid if len(r) == hint[0]]
+            if len(wide) * 2 >= len(grid):          # та же ширина таблицы, что на прошлом листе
+                top, cols = -1, dict(hint[1])
         if top is None:
             continue
-        under = []                                  # вторая строка заголовка: «код | условное обозначение»
-        for r in grid[top + 1:top + 3]:
-            if sum(1 for c in r if number(c) is not None) >= 2:
-                break
-            under.append(r)
-        sub = [norm(" ".join(r[k] for r in under if k < len(r))) for k in range(len(grid[top]))]
-        titles = [norm(t) for t in grid[top]]
-        cols = {}
-        for key, names in COLS:
-            for name in names:
-                k = next((k for k, t in enumerate(titles) if k not in cols.values() and (t.startswith(name) if len(name) < 4 else name in t)
-                          and not (key == "gross" and name in ("сумма", "стоимость") and ("налога" in t or "ндс" in t))
-                          and not (key == "code" and "вид" in t)), None)
-                if k is not None:
-                    if key == "unit" and "код" in sub[k] and k + 1 < len(titles) and not titles[k + 1]:
-                        k += 1                      # УПД: под «Единица измерения» две колонки, нужна вторая
-                    cols[key] = k
-                    break
         if not {"name", "qty"} <= set(cols):
             continue
         rows = []
@@ -343,36 +369,17 @@ def pack(sheets):
 
 
 def merge(sheets):
-    """Листы -> один приход. Счёт и УПД/накладная на один товар не двоятся: строки берём из УПД, счёт — для сверки."""
+    """Листы -> один приход. Решение Андрея 19.11.2026: одна приёмка — всегда один документ одного поставщика
+    (УПД, счёт-фактура, ТОРГ-12…), счёт и УПД вместе не снимают. Поэтому строки всех листов идут в накладную,
+    ни один лист не откладывается «для сверки»; один лист, снятый дважды, строки не двоит (pack)."""
     sheets = [s for s in sheets if s and (s["rows"] or s["kind"] or s["total"])]
     if not sheets:
         return None
-    kinds, last = [], None
-    for s in sheets:
-        last = ("bill" if s["kind"] == "счёт" else "doc") if s["kind"] else last
-        kinds.append(last)
-    nxt = next((k for k in kinds if k), "doc")
-    kinds = [k or nxt for k in kinds]            # лист без шапки — продолжение соседнего
-    doc = pack([s for s, k in zip(sheets, kinds) if k == "doc"]) if "doc" in kinds else None
-    bill = pack([s for s, k in zip(sheets, kinds) if k == "bill"]) if "bill" in kinds else None
-    main, other, notes, warns = doc or bill, bill if doc else None, [], []
-    if doc and bill:
-        if not doc["complete"] and bill["complete"]:
-            main, other = bill, doc
-            warns.append("В %s не хватает листа или не сходятся суммы: строки взяты из счёта. Досфотографируйте все листы."
-                         % KIND_NAMES[doc["kind"]])
-        elif bill["total"] and doc["total"] and close(bill["total"], doc["total"], 0.1):
-            notes.append("Сумма совпала со счётом на оплату.")
-        elif bill["total"] and doc["total"]:
-            warns.append("Итог в счёте (%s) и в %s (%s) разный." % (rub(bill["total"]), KIND_NAMES[doc["kind"]], rub(doc["total"])))
-    head = doc or bill
-    res = {"kind": head["kind"] or main["kind"], "supplier": head["supplier"] or (other or main)["supplier"] or main["supplier"],
-           "inn": head["inn"] or main["inn"] or (other["inn"] if other else ""),
-           "number": head["number"] or main["number"], "date": head["date"] or main["date"],
-           "total": main["total"], "rows": main["rows"], "notes": notes, "warns": warns}
-    if not res["rows"]:
-        warns.append("Строк с товаром на фото не нашлось. Сфотографируйте лист с таблицей целиком.")
-    return res
+    doc = pack(sheets)
+    kind = next((s["kind"] for s in sheets if s["kind"] and s["kind"] != "счёт"), doc["kind"])
+    warns = [] if doc["rows"] else ["Строк с товаром на фото не нашлось. Сфотографируйте лист с таблицей целиком."]
+    return {"kind": kind, "supplier": doc["supplier"], "inn": doc["inn"], "number": doc["number"], "date": doc["date"],
+            "total": doc["total"], "rows": doc["rows"], "notes": [], "warns": warns}
 
 
 def rub(x):
@@ -628,7 +635,7 @@ class Reader:
                        (env.get("CHEF_VISION_MODELS") or "giga:GigaChat-2-Max,yandex:gemma-3-27b-it").split(",") if ":" in p]
         self.log = log
         self.opener = opener or urllib.request.urlopen
-        self.reasons, self.trace = [], []
+        self.reasons, self.trace, self.hint = [], [], None
 
     def enabled(self):
         return bool(self.models and (self.key or self.vision))
@@ -660,6 +667,7 @@ class Reader:
 
     # ---- модель раскладывает текст по полям
     def ask(self, text):
+        kind_only = None
         for name, llm, model in self.models:
             out = None
             for tokens in ANSWER_TOKENS:
@@ -672,12 +680,16 @@ class Reader:
                 continue
             self.trace.append("ОТВЕТ %s:\n%s" % (name, out))
             sheet = parse_sheet(out, text)
-            if sheet["rows"] or sheet["kind"]:
+            if sheet["rows"]:
                 return sheet, name
+            if sheet["kind"]:                      # шапка без строк: спросим следующую модель, эта — про запас
+                kind_only = kind_only or (sheet, name)
+                self.reasons.append("%s не нашла строк с товаром" % name)
+                continue
             start = re.sub(r"\s+", " ", out or "").strip()[:140]
             self.reasons.append("%s ответила не в том виде: «%s»" % (name, start) if start else "%s вернула пустой ответ" % name)
             self.log("Накладная: %s вернула непонятный ответ: %r" % (name, (out or "")[:200]))
-        return None, ""
+        return kind_only or (None, "")
 
     def fail(self, name, e):
         """Причина отказа модели — в журнал и шефу на экран (коротко, без ключей: в ответах сервисов их нет)."""
@@ -726,10 +738,11 @@ class Reader:
                 return sheet, model + " по фото"
         return None, ""
 
-    def read_page(self, image):
-        """Один лист -> (лист, чем прочитан). Берём вариант, где больше строк сошлось по арифметике."""
+    def read_page(self, image, hint=None):
+        """Один лист -> (лист, чем прочитан). Берём вариант, где больше строк сошлось по арифметике.
+        hint — колонки таблицы с прошлого листа (лист-продолжение без шапки); свои колонки листа — в self.hint."""
         best, why, empty = None, "", True
-        self.reasons, self.trace = [], []           # почему не вышло и что именно ответили сервисы (для разбора сбоев)
+        self.reasons, self.trace, self.hint = [], [], None   # почему не вышло и что именно ответили сервисы (для разбора сбоев)
         for model in self.ocr_models:
             try:
                 text = self.ocr(image, model)
@@ -740,6 +753,7 @@ class Reader:
             self.trace.append("ТЕКСТ %s:\n%s" % (model, text))
             if not text.strip():
                 continue
+            self.hint = self.hint or table_hint(text)
             empty = False
             sheet, name = self.ask(text)
             if sheet:
@@ -750,8 +764,10 @@ class Reader:
                     break                          # всё сошлось: второй проход не нужен
         if best is None or not best[0]["rows"]:
             for block in self.trace:                # модели не справились: строки прямо из таблицы распознавания
-                sheet = table_sheet(block) if block.startswith("ТЕКСТ ") else None
+                sheet = table_sheet(block, hint) if block.startswith("ТЕКСТ ") else None
                 if sheet and any(not r["flags"] for r in sheet["rows"]):
+                    if best is not None:            # шапка от модели, строки из таблицы
+                        sheet = dict(sheet, **{k: best[0][k] or sheet[k] for k in ("kind", "supplier", "inn", "number", "date", "total")})
                     return sheet, "таблица листа без ИИ: шапку и строки проверьте"
             sheet, name = self.look(image)
             if sheet:
