@@ -332,6 +332,34 @@ UNITF
 }
 setup_bar
 
+# ---------------------------------------------------------------- «Доступ» в кабинете ресторана (просьба Андрея 19.11.2026)
+# Кабинет ресторана показывает и меняет вход в кабинеты шефа, бармена и управляющего: ходит к их службам напрямую
+# (127.0.0.1, адреса /internal/, не через Caddy) с общим секретом. Секрет создаётся здесь один раз и подключается
+# службам дополнением systemd (access.conf); служба, которой его только что подключили, перезапускается.
+setup_access() {
+  local f=/etc/waiter/access-internal.env u d restart=""
+  [ -d /etc/waiter ] || return 0
+  if [ ! -s "$f" ]; then
+    ( umask 077; echo "ACCESS_INTERNAL_TOKEN=$(head -c 32 /dev/urandom | base64 | tr -d '/+=\n' | head -c 40)" > "$f" )
+    chown root:root "$f"; chmod 600 "$f"
+  fi
+  for u in waiter-cabinet waiter-chef waiter-bar waiter-manager; do
+    [ -f "/etc/systemd/system/$u.service" ] || continue
+    d="/etc/systemd/system/$u.service.d"
+    [ -f "$d/access.conf" ] && continue
+    install -d -m 755 "$d"
+    printf '[Service]\nEnvironmentFile=-%s\n' "$f" > "$d/access.conf"
+    restart="$restart $u"
+  done
+  [ -n "$restart" ] || return 0
+  systemctl daemon-reload
+  for u in $restart; do
+    systemctl is-active --quiet "$u" && systemctl restart "$u"
+  done
+  logger -t waiter-deploy "access: секрет «Доступа» подключён:$restart"
+}
+setup_access
+
 if ! git -C "$REPO" fetch -q origin "$BRANCH" 2>"$STATE/fetch.err"; then
   # сеть могла мигнуть: статус не трогаем, просто попробуем через минуту
   logger -t waiter-deploy "fetch failed: $(head -c 300 "$STATE/fetch.err")"

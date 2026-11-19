@@ -25,6 +25,8 @@ import os
 import re
 import sys
 import time
+import urllib.error
+import urllib.request
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -61,6 +63,15 @@ LOGIN_LIMIT = (10, 900)     # не больше 10 неудачных попыт
 store = None
 IIKO = None             # клиент iiko (только чтение); создаётся по ключам из окружения, проверка подставляет свой
 FINANCE = None          # финансы (только чтение, цифры только в памяти); проверка подставляет свой сервер iiko
+# «Доступ» к кабинетам сотрудников (шеф, бармен, управляющий): отдельные службы на этой машине, у каждой своя база входа.
+# Кабинет ресторана ходит к ним напрямую (не через Caddy) с общим секретом из /etc/waiter/access-internal.env.
+# Видит и меняет только администратор сервиса. Ключ, заголовок экрана, адрес для людей, адрес службы.
+ACCESS_TOKEN = os.environ.get("ACCESS_INTERNAL_TOKEN", "")
+STAFF_CABINETS = [
+    ("chef", "Шеф-повар", "/chef/", os.environ.get("ACCESS_CHEF_URL", "http://127.0.0.1:8790/chef")),
+    ("bar", "Старший бармен", "/bar/", os.environ.get("ACCESS_BAR_URL", "http://127.0.0.1:8791/bar")),
+    ("manager", "Управляющий", "/manager/", os.environ.get("ACCESS_MANAGER_URL", "http://127.0.0.1:8780/manager")),
+]
 FINANCE_REFRESH_GAP = 60     # «Обновить данные» не чаще раза в минуту: каждый поход в iiko занимает лицензию
 finance_refreshed = [0.0]
 
@@ -137,6 +148,30 @@ def finance_reports():
         server = finance.from_env()
         FINANCE = finance.Finance(server) if server else False
     return FINANCE or None
+
+
+class StaffDown(Exception):
+    pass
+
+
+def staff_call(url, what, body=None):
+    """Запрос к службе кабинета сотрудников по адресу /internal/... с общим секретом; ответ — JSON."""
+    req = urllib.request.Request(url.rstrip("/") + "/internal/" + what, method="POST" if body is not None else "GET",
+                                 data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None,
+                                 headers={"X-Access-Internal": ACCESS_TOKEN, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read() or b"{}").get("error") or ""
+        except ValueError:
+            msg = ""
+        if e.code == 404 and not msg.startswith("Это") and what == "users":
+            raise StaffDown("кабинет ещё не обновился на сервере (через пару минут заработает)")
+        raise ApiError(HTTPStatus.BAD_REQUEST if e.code < 500 else HTTPStatus.BAD_GATEWAY, msg or "Кабинет ответил ошибкой %d." % e.code)
+    except (urllib.error.URLError, OSError, ValueError):
+        raise StaffDown("кабинет не установлен или не отвечает")
 
 
 def iiko_hall(name):
@@ -342,6 +377,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.api_finance(user)
         if head == "finance" and parts[1:] in (["kitchen"], ["staff"], ["menu"], ["analysis"]) and method == "GET":
             return self.api_finance(user, parts[1])
+        if head == "access":
+            return self.api_access(method, user, parts[1:])
         if head == "restaurants" and len(parts) == 1:
             if method == "GET":
                 return self.send(HTTPStatus.OK, [public_restaurant(r, r["role"] or "super")
@@ -381,6 +418,40 @@ class Handler(BaseHTTPRequestHandler):
             log("Финансы: iiko:", e)
             raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
 
+    def api_access(self, method, user, parts):
+        """Доступ к кабинетам сотрудников: шеф, бармен, управляющий. Список, ссылка входа (новому — приглашение,
+        забывшему пароль — новая ссылка, по ней задают пароль заново), убрать доступ. Только администратор сервиса."""
+        need(user["is_super"], "Нет такого действия.", HTTPStatus.NOT_FOUND)
+        if not parts and method == "GET":
+            out = []
+            for key, title, path, url in STAFF_CABINETS:
+                c = {"key": key, "title": title, "path": path, "users": [], "invites": [], "error": ""}
+                if not ACCESS_TOKEN:
+                    c["error"] = "связь с кабинетами ещё не настроена на сервере (автообновление сделает это само)"
+                else:
+                    try:
+                        c.update(staff_call(url, "users"))
+                    except StaffDown as e:
+                        c["error"] = str(e)
+                out.append(c)
+            return self.send(HTTPStatus.OK, {"cabinets": out})
+        cab = next((c for c in STAFF_CABINETS if parts and c[0] == parts[0]), None)
+        need(cab and len(parts) == 2 and parts[1] in ("invite", "remove", "cancel") and method == "POST", "Нет такого действия.",
+             HTTPStatus.NOT_FOUND)
+        need(ACCESS_TOKEN, "Связь с кабинетами ещё не настроена на сервере.", HTTPStatus.SERVICE_UNAVAILABLE)
+        body = self.json_body()
+        email = norm_email(text_field(body, "email", 200, required=True))
+        need(EMAIL_RE.match(email), "Проверьте почту.")
+        req = {"email": email, "by": user["email"]}
+        if parts[1] == "invite":
+            req.update(name=text_field(body, "name", 100), base=self.base_url())
+        try:
+            res = staff_call(cab[3], parts[1], req)
+        except StaffDown as e:
+            raise ApiError(HTTPStatus.BAD_GATEWAY, "%s: %s." % (cab[1], e))
+        log("Доступ: %s %s %s (%s)" % (cab[0], {"invite": "ссылка входа", "remove": "убран", "cancel": "ссылки отменены"}[parts[1]], email, user["email"]))
+        return self.send(HTTPStatus.OK, res)
+
     def api_login(self):
         body = self.json_body()
         email = norm_email(text_field(body, "email", 200))
@@ -413,7 +484,11 @@ class Handler(BaseHTTPRequestHandler):
         existing = store.user_by_email(inv["email"])
         keys = ["ip:" + self.client_ip(), "email:" + inv["email"]]
         need(not rate_limited(keys), "Слишком много попыток. Подождите 15 минут.", HTTPStatus.TOO_MANY_REQUESTS)
-        if existing:
+        if inv["role"] == "reset":
+            need(existing, "Приглашение не найдено или уже использовано.", HTTPStatus.NOT_FOUND)
+            need(len(password) >= 8, "Пароль: не меньше 8 символов.")
+            name = existing["name"]
+        elif existing:
             if not check_password(password, existing["pw_hash"]):
                 note_fail(keys)
                 raise ApiError(HTTPStatus.UNAUTHORIZED, "Неверный пароль. Это почта уже зарегистрирована: "
@@ -509,6 +584,21 @@ class Handler(BaseHTTPRequestHandler):
             if method == "DELETE" and len(parts) == 2 and parts[1].isdigit():
                 store.run("DELETE FROM invites WHERE id = ? AND restaurant_id = ? AND used IS NULL", int(parts[1]), rid)
                 return self.send(HTTPStatus.OK, {"ok": True})
+        if head == "members" and method == "POST" and len(parts) == 3 and parts[1].isdigit() and parts[2] == "reset":
+            # «Новая ссылка входа»: забыл пароль — по ссылке задаёт новый. Владелец — только тем, кто есть лишь в его ресторане
+            need(manage_people, "Это может только владелец.", HTTPStatus.FORBIDDEN)
+            uid = int(parts[1])
+            target = store.user(uid)
+            need(target and store.one("SELECT 1 FROM members WHERE user_id = ? AND restaurant_id = ?", uid, rid),
+                 "Такого человека в ресторане нет.", HTTPStatus.NOT_FOUND)
+            if not user["is_super"]:
+                need(not target["is_super"] and not store.one(
+                    "SELECT 1 FROM members WHERE user_id = ? AND restaurant_id != ?", uid, rid),
+                     "У этого человека доступ и к другим ресторанам: новую ссылку входа выдаёт администратор сервиса.",
+                     HTTPStatus.FORBIDDEN)
+            token = store.create_invite(target["email"], "reset", rid, user["id"])
+            log("Новая ссылка входа:", target["email"], "ресторан", rid, "выдал", user["email"])
+            return self.send(HTTPStatus.OK, {"invite_link": self.invite_link(token)})
         if head == "members" and method == "DELETE" and len(parts) == 2 and parts[1].isdigit():
             uid = int(parts[1])
             need(manage_people or uid == user["id"], "Удалять людей может только владелец.", HTTPStatus.FORBIDDEN)
