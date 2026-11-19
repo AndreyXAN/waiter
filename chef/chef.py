@@ -16,6 +16,8 @@ iiko только читает (stock.py). ИИ лишь понимает воп
 Настройки через переменные окружения:
     CHEF_HOST, CHEF_PORT   адрес и порт, по умолчанию 127.0.0.1 и 8790
     CHEF_DATA              папка базы, по умолчанию ./chef_data
+    CHEF_ROLE              bar — тот же кабинет для старшего бармена: склад бара, адрес /bar/, порт 8791 (см. stock.PROFILES).
+                           Служба waiter-bar ставится автообновлением рядом с waiter-chef, код общий (/opt/waiter/chef).
     PUBLIC_URL             внешний адрес (https://...), для ссылок-приглашений
     IIKO_SERVER_*          сервер iiko ресторана, см. stock.py
     YC_*, GIGACHAT_*       ИИ и распознавание речи, см. brain.py и speech.py
@@ -49,12 +51,17 @@ except ImportError:
     invoice = None
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+ROLE, ROLE_P = stock.ROLE, stock.PROFILE        # кабинет шефа или старшего бармена: один код, разный склад и адрес
 HOST = os.environ.get("CHEF_HOST", "127.0.0.1")
-PORT = int(os.environ.get("CHEF_PORT", "8790"))
-DATA = os.environ.get("CHEF_DATA", os.path.join(HERE, "chef_data"))
+PORT = int(os.environ.get("CHEF_PORT", str(ROLE_P["port"])))
+DATA = os.environ.get("CHEF_DATA", os.path.join(HERE, ROLE + "_data"))
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
-PREFIX = "/chef"
-COOKIE = "chef_session"
+PREFIX = ROLE_P["prefix"]
+TITLE = ROLE_P["title"]
+COOKIE = ROLE + "_session"
+# бармен впервые входит почтой и паролем владельца кабинета шефа (у Андрея нет доступа к серверу для приглашения):
+# пока в кабинете бара никого нет, его база кабинета шефа читается (только чтение) для этого одного входа
+CHEF_DB = os.environ.get("CHEF_OWNER_DB", "/var/lib/waiter/chef/chef.db")
 SESSION_DAYS = 90             # телефон на кухне: входить заново раз в три месяца
 INVITE_DAYS = 7
 MAX_JSON = 16 * 1024
@@ -318,6 +325,8 @@ def cache():
     global CACHE
     if CACHE is None:
         srv = stock.from_env()
+        if srv and db is not None and db.setting("store"):
+            srv.store, srv.chosen = db.setting("store"), True      # склад выбрал владелец кабинета
         CACHE = stock.Cache(srv) if srv else False
     return CACHE or None
 
@@ -347,14 +356,21 @@ def account_path():
 def account():
     """Учётка iiko для накладных: строки IIKO_INVOICE_LOGIN/PASSWORD или то, что владелец ввёл на экране. Не api_reports."""
     login, pw = (os.environ.get("IIKO_INVOICE_LOGIN") or "").strip(), os.environ.get("IIKO_INVOICE_PASSWORD") or ""
-    if not login:
+    for path in ([] if login else [account_path()] + ([shared_account_path()] if ROLE != "chef" else [])):
         try:
-            with open(account_path(), encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 saved = json.load(f)
             login, pw = saved.get("login") or "", saved.get("password") or ""
         except (OSError, ValueError):
-            pass
+            continue
+        if login and pw:
+            break
     return (login, pw) if login and pw else None
+
+
+def shared_account_path():
+    """Кабинет бармена берёт ту же учётку iiko для накладных, что задана в кабинете шефа (своя — важнее)."""
+    return os.path.join(os.path.dirname(CHEF_DB), "iiko-invoice.json")
 
 
 def writer(acc=None):
@@ -362,6 +378,27 @@ def writer(acc=None):
     acc = acc or account()
     url = (os.environ.get("IIKO_SERVER_URL") or "").strip()
     return invoice.Writer(url, acc[0], acc[1], opener=WRITE_OPENER, log=log) if acc and url and invoice else None
+
+
+def first_from_chef(email, password):
+    """Кабинет бармена пуст: впускаем владельца кабинета шефа его почтой и паролем — он станет владельцем и здесь
+    и пригласит бармена с экрана «Доступ». Его база только читается; как только в кабинете кто-то есть, это не работает."""
+    if ROLE == "chef" or db.one("SELECT 1 FROM users") or not os.path.isfile(CHEF_DB):
+        return None
+    try:
+        conn = sqlite3.connect("file:%s?mode=ro" % CHEF_DB, uri=True)
+        try:
+            row = conn.execute("SELECT email, name, pw_hash FROM users ORDER BY id LIMIT 1").fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error as e:
+        log("Первый вход: база кабинета шефа не читается:", e)
+        return None
+    if not row or row[0] != email or not check_password(password, row[2]):
+        return None
+    db.run("INSERT OR IGNORE INTO users (email, name, pw_hash, created) VALUES (?, ?, ?, ?)", row[0], row[1], row[2], int(time.time()))
+    log("Первый вход: владелец кабинета шефа стал владельцем кабинета", row[0])
+    return db.one("SELECT * FROM users WHERE email = ?", email)
 
 
 def is_owner(user):
@@ -683,8 +720,8 @@ def count_send(cid, who, again=False):
         need(data.get("store_id"), "Склад в iiko не найден: акт не отправлен.", HTTPStatus.CONFLICT)
         now = stock.venue_now()
         doc = {"doc_number": "ПЕР-%d" % cid, "when": now.strftime("%Y-%m-%dT%H:%M:%S"), "store_id": data["store_id"],
-               "comment": "Пересчёт из кабинета шефа (%s), считал %s. Неполная инвентаризация: %d товаров."
-                          % (stock.WEEKDAYS[c["weekday"]], who, len(counted)),
+               "comment": "Пересчёт из %s (%s), считал %s. Неполная инвентаризация: %d товаров."
+                          % (ROLE_P["of"], stock.WEEKDAYS[c["weekday"]], who, len(counted)),
                "items": [{"product_id": x["id"], "amount": x["qty"], "comment": x.get("place") or ""} for x in counted]}
         try:
             number = w.send_inventory(doc)
@@ -833,7 +870,7 @@ def remind_tick(now=None):
     if now.hour >= plan.get("hour", REMIND_HOUR) and not db.setting("remind:%s:1" % day):
         db.set_setting("remind:%s:1" % day, int(time.time()))
         p.notify("Сегодня пересчёт: %d позиций" % len(items),
-                 ("Места: %s. " % ", ".join(where) if where else "") + "Откройте кабинет шефа → «Пересчёт».")
+                 ("Места: %s. " % ", ".join(where) if where else "") + "Откройте %s → «Пересчёт»." % TITLE.lower())
         sent.append("утро")
     if now.hour >= LATE_HOUR and not db.setting("remind:%s:2" % day):
         c = db.one("SELECT state FROM counts WHERE week = ? AND weekday = ?", week_of(now.date()), now.weekday())
@@ -853,7 +890,7 @@ def reminders():
         time.sleep(300)
 
 
-SW_JS = """self.addEventListener("push", e => {
+SW_JS = r"""self.addEventListener("push", e => {
   let d = {};
   try { d = e.data.json(); } catch (x) {}
   e.waitUntil(self.registration.showNotification(d.title || "Кабинет шефа",
@@ -867,7 +904,33 @@ self.addEventListener("notificationclick", e => {
     return clients.openWindow(url);
   }));
 });
-"""
+""".replace("/chef/", PREFIX + "/").replace('"Кабинет шефа"', json.dumps(TITLE, ensure_ascii=False)).replace('"chef"', json.dumps(ROLE))
+
+# Кабинет бармена — та же страница chef.html, другие слова и адрес. Каждая замена обязана сработать (проверяет check_chef.py):
+# правка страницы, сломавшая замену, не выкатится молча с «кухней» у бармена.
+PAGE_SUBS = {"chef": [], "bar": [
+    ("/chef/", "/bar/"), ("Кабинет шефа", "Кабинет бармена"), ("кабинет шефа", "кабинет бармена"),
+    ("Склад кухни", "Склад бара"), ("складе кухни", "складе бара"), ("товары кухни", "товары бара"),
+    ("решает шеф.", "решает бармен."),
+    ('["Что по рыбе?", "Что заканчивается?", "Что в минусе?", "Филе куриное: когда последний приход?",',
+     '["Что по виски?", "Что заканчивается?", "Что в минусе?", "Апероль: когда последний приход?",'),
+    ("«сколько сёмги?», «когда пришло филе?», «почему минус по луку?»",
+     "«сколько джина?», «когда пришёл апероль?», «почему минус по лайму?»"),
+]}
+PAGE = []
+
+
+def page():
+    """chef.html для своей роли (один раз за запуск)."""
+    if not PAGE:
+        with open(os.path.join(HERE, "chef.html"), encoding="utf-8") as f:
+            html = f.read()
+        for a, b in PAGE_SUBS[ROLE]:
+            if a not in html:
+                log("Страница: замена не сработала: %r" % a)
+            html = html.replace(a, b)
+        PAGE.append(html.encode("utf-8"))
+    return PAGE[0]
 
 
 def order_amount(body):
@@ -992,8 +1055,7 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path in (PREFIX, PREFIX + "/", PREFIX + "/index.html"):
                 if path == PREFIX:
                     return self.send(HTTPStatus.MOVED_PERMANENTLY, "", "text/plain", [("Location", PREFIX + "/")])
-                with open(os.path.join(HERE, "chef.html"), "rb") as f:
-                    return self.send(HTTPStatus.OK, f.read(), "text/html; charset=utf-8")
+                return self.send(HTTPStatus.OK, page(), "text/html; charset=utf-8")
             if method == "GET" and path == PREFIX + "/manifest.json":
                 return self.send(HTTPStatus.OK, MANIFEST, "application/manifest+json")
             if method == "GET" and path == PREFIX + "/icon.svg":
@@ -1036,9 +1098,13 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, {"name": self.user["name"], "email": self.user["email"],
                                              "iiko": bool(cache()), "voice": speech.enabled(), "kinds": brain.KINDS,
                                              "invoices": invoice is not None, "owner": is_owner(self.user),
+                                             "role": ROLE, "title": TITLE,
                                              "vapid": push().public if push() else ""})
         if what == "stock" and method == "GET":
             return self.api_stock()
+        if what.startswith("users") or what.startswith("store"):
+            need(is_owner(self.user), "Это может только владелец кабинета.", HTTPStatus.FORBIDDEN)
+            return self.api_owner(method, what)
         if what == "ask" and method == "POST":
             q = str(self.json_body().get("question") or "").strip()[:300]
             need(q, "Задайте вопрос.")
@@ -1342,12 +1408,51 @@ class Handler(BaseHTTPRequestHandler):
                         doc_date=view["date"], total=view["total"])
         return self.send(HTTPStatus.OK, invoice_out(db.invoice(inv["id"])))
 
+    def api_owner(self, method, what):
+        """Экран владельца «Доступ»: кто входит в кабинет, приглашения; склад iiko, если сам не нашёлся."""
+        if what == "users" and method == "GET":
+            return self.send(HTTPStatus.OK, {"users": [dict(u, me=u["id"] == self.user["id"]) for u in
+                                                       db.all("SELECT id, email, name, created FROM users ORDER BY id")]})
+        body = self.json_body() if method == "POST" else {}
+        if what == "users/invite" and method == "POST":
+            email, name = str(body.get("email") or "").strip().lower()[:200], str(body.get("name") or "").strip()[:100]
+            need(EMAIL_RE.match(email), "Укажите почту.")
+            token = db.invite(email, name)
+            log("Приглашение в кабинет: %s (выдал %s)" % (email, self.user["email"]))
+            return self.send(HTTPStatus.OK, {"link": "%s%s/#invite=%s" % ((PUBLIC_URL or self.base_url()).rstrip("/"), PREFIX, token),
+                                             "days": INVITE_DAYS})
+        if what == "users/remove" and method == "POST":
+            email = str(body.get("email") or "").strip().lower()
+            need(email != self.user["email"], "Себя убрать нельзя.")
+            need(db.remove(email), "Такого пользователя нет.", HTTPStatus.NOT_FOUND)
+            log("Доступ убран: %s (убрал %s)" % (email, self.user["email"]))
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "stores" and method == "GET":
+            c = cache()
+            need(c, "Связь с iiko на сервере не настроена.")
+            try:
+                names = c.server.stores()
+            except stock.StockError as e:
+                raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+            return self.send(HTTPStatus.OK, {"stores": names, "current": c.server.store, "chosen": bool(db.setting("store"))})
+        if what == "store" and method == "POST":
+            global CACHE
+            name = str(body.get("name") or "").strip()[:200]
+            if name:
+                db.set_setting("store", name)
+            else:
+                db.run("DELETE FROM settings WHERE key = 'store'")
+            CACHE = None                       # следующий запрос остатков — уже с этим складом
+            log("Склад кабинета: %s (выбрал %s)" % (name or "по умолчанию", self.user["email"]))
+            return self.send(HTTPStatus.OK, {"ok": True, "store": name})
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
     def api_login(self):
         body = self.json_body()
         email = str(body.get("email") or "").strip().lower()[:200]
         keys = ["ip:" + self.client_ip(), "email:" + email]
         need(not rate_limited(keys), "Слишком много попыток. Подождите 15 минут.", HTTPStatus.TOO_MANY_REQUESTS)
-        u = db.login(email, password_of(body))
+        u = db.login(email, password_of(body)) or first_from_chef(email, password_of(body))
         if not u:
             note_fail(keys)
             log("Вход: неверная почта или пароль", email, self.client_ip())
@@ -1404,9 +1509,10 @@ class Handler(BaseHTTPRequestHandler):
         if act in ("движение", "почему"):
             picked = [by_name[n] for n in query["names"] if n in by_name]
             if not picked:
-                note = ("Нет на складе кухни: %s." % ", ".join(query["missing"]) if query["missing"] else
-                        "Назовите товар, например: «почему минус по филе куриному?»" if act == "почему" else
-                        "Назовите товар, например: «филе куриное, когда последний приход?»")
+                note = ("Нет на складе %s: %s." % (ROLE_P["area"], ", ".join(query["missing"])) if query["missing"] else
+                        "Назовите товар, например: «почему минус по %s?»" % ("лайму" if ROLE == "bar" else "филе куриному")
+                        if act == "почему" else
+                        "Назовите товар, например: «%s, когда последний приход?»" % ("апероль" if ROLE == "bar" else "филе куриное"))
                 return {"type": "note", "note": note, "count": 0}
             if len(picked) > MAX_PRODUCTS:
                 return {"type": "choose", "action": act, "options": [i["name"] for i in picked[:12]], "count": 0,
@@ -1497,7 +1603,7 @@ class Handler(BaseHTTPRequestHandler):
 ICON = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96"><rect width="96" height="96" rx="22" fill="#1e1b22"/>
 <circle cx="48" cy="48" r="10" fill="#e9a85c"/><circle cx="48" cy="48" r="19" fill="none" stroke="#e9a85c" stroke-width="1.8" opacity=".6"/><circle cx="48" cy="48" r="29" fill="none" stroke="#e9a85c" stroke-width="1.2" opacity=".3"/>
 <circle cx="74" cy="74" r="15" fill="#28242d" stroke="#e9a85c" stroke-width="1.2"/><path transform="translate(59.6 60.5) scale(.3)" d="M30 52c-6 0-11-5-11-11s5-11 11-11c2-7 9-12 18-12s16 5 18 12c6 0 11 5 11 11s-5 11-11 11v18H30z" fill="#f6efe5"/></svg>"""
-MANIFEST = json.dumps({"name": "Кабинет шефа", "short_name": "Шеф", "start_url": PREFIX + "/", "scope": PREFIX + "/",
+MANIFEST = json.dumps({"name": TITLE, "short_name": ROLE_P["short"], "start_url": PREFIX + "/", "scope": PREFIX + "/",
                        "display": "standalone", "background_color": "#f6efe5", "theme_color": "#1e1b22",
                        "icons": [{"src": PREFIX + "/icon.svg", "sizes": "any", "type": "image/svg+xml"}]},
                       ensure_ascii=False)
@@ -1526,14 +1632,14 @@ def main(argv):
             print("Доступ убран." if db.remove(email) else "Такого пользователя нет (приглашения отменены).")
             return
         token = db.invite(email, " ".join(argv[2:])[:100])
-        print("Ссылка-приглашение в кабинет шефа (одноразовая, действует %d дней):" % INVITE_DAYS)
+        print("Ссылка-приглашение: %s (одноразовая, действует %d дней):" % (TITLE.lower(), INVITE_DAYS))
         print("%s%s/#invite=%s" % (PUBLIC_URL or "http://%s:%d" % (HOST, PORT), PREFIX, token))
         return
     if argv:
         sys.exit(__doc__)
     srv = make_server()
     threading.Thread(target=reminders, daemon=True).start()
-    log("Кабинет шефа: http://%s:%d%s/  база %s; ИИ: %s" % (HOST, PORT, PREFIX, db.path,
+    log(TITLE + ": http://%s:%d%s/  база %s; ИИ: %s" % (HOST, PORT, PREFIX, db.path,
                                                           ", ".join(m[0] for m in ai().models) or "нет ключей"))
     try:
         srv.serve_forever()

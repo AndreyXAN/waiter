@@ -164,8 +164,9 @@ async function showInvite(token) {
 }
 async function start() {
   try { me = await api("GET", "me"); } catch (e) { return showLogin(); }
-  document.getElementById("who").innerHTML = `${esc(me.name || me.email)} <button id="out" style="padding:6px 10px;font-size:14px">Выйти</button>`;
+  document.getElementById("who").innerHTML = `${esc(me.name || me.email)} ${me.owner ? `<button id="acc" style="padding:6px 10px;font-size:14px">Доступ</button> ` : ""}<button id="out" style="padding:6px 10px;font-size:14px">Выйти</button>`;
   document.getElementById("out").onclick = async () => { await api("POST", "logout").catch(() => {}); showLogin(); };
+  if (me.owner) document.getElementById("acc").onclick = openAccess;
   if (!me.iiko) { app.innerHTML = `<div class="card"><p class="bad">Связь с iiko на сервере не настроена.</p></div>`; return; }
   if (location.hash === "#count") { history.replaceState(null, "", location.pathname); return openCount(); }   // из уведомления
   render();
@@ -217,10 +218,59 @@ async function loadStock(refresh) {
     stockData = await api("GET", "stock" + (refresh ? "?refresh=1" : ""));
     if (refresh) toast("Остатки обновлены из iiko");
   } catch (e) {
-    document.getElementById("stock").innerHTML = `<p class="bad">${esc(e.message)}</p>`;
+    document.getElementById("stock").innerHTML = `<p class="bad">${esc(e.message)}</p>${me.owner && /склада/.test(e.message) ? `<button class="primary" id="pickstore">Выбрать склад</button>` : ""}`;
+    const b = document.getElementById("pickstore");
+    if (b) b.onclick = openAccess;
     return;
   }
   drawStock();
+}
+// ---------------------------------------------------------------- доступ (только владелец кабинета): кто входит, склад iiko
+async function openAccess() {
+  app.innerHTML = `<div class="card"><div class="row" style="justify-content:space-between"><h1>Доступ</h1><button id="back">← Назад</button></div>
+    <div id="accbody" style="display:grid;gap:12px;min-width:0"><p class="muted">Загрузка…</p></div></div>
+    <div class="card"><h2>Склад iiko</h2><div id="storebody"><p class="muted">Читаю склады iiko…</p></div></div>`;
+  document.getElementById("back").onclick = render;
+  drawUsers();
+  drawStores();
+}
+async function drawUsers(link) {
+  const box = document.getElementById("accbody");
+  let r;
+  try { r = await api("GET", "users"); } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; return; }
+  box.innerHTML = `<table class="st">${r.users.map(u => `<tr><td class="w"><b>${esc(u.name || u.email)}</b><br><span class="muted">${esc(u.email)}</span></td>
+      <td class="n">${u.me ? `<span class="tag muted">это вы</span>` : `<button data-rm="${esc(u.email)}">Убрать</button>`}</td></tr>`).join("")}</table>
+    <form id="invf" style="display:grid;gap:10px">
+      <span class="muted">Пригласить: ссылка одноразовая, действует 7 дней. По ней человек задаёт себе имя и пароль.</span>
+      <div class="row"><input name="email" type="email" placeholder="Почта" autocapitalize="none" required style="flex:1 1 180px;width:auto">
+        <input name="name" placeholder="Имя" maxlength="100" style="flex:1 1 120px;width:auto"><button class="primary">Пригласить</button></div></form>
+    ${link ? `<div class="card" style="margin:0"><p style="margin:0 0 8px">Ссылка-приглашение — отправьте её человеку:</p>
+      <input id="invlink" readonly value="${esc(link)}"><div class="row" style="margin-top:8px"><button id="cplink">Скопировать</button>${navigator.share ? `<button class="primary" id="shlink">Отправить</button>` : ""}</div></div>` : ""}`;
+  box.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => {
+    if (!confirm(`Убрать доступ у ${b.dataset.rm}?`)) return;
+    try { await api("POST", "users/remove", { email: b.dataset.rm }); toast("Доступ убран"); drawUsers(); } catch (e) { toast(e.message, 6000); }
+  });
+  document.getElementById("invf").onsubmit = ev => {
+    ev.preventDefault();
+    once(ev.target, async () => { const d = await api("POST", "users/invite", fdata(ev.target)); drawUsers(d.link); });
+  };
+  if (link) {
+    document.getElementById("cplink").onclick = () => navigator.clipboard.writeText(link).then(() => toast("Скопировано"), () => toast("Не скопировалось: выделите ссылку"));
+    const sh = document.getElementById("shlink");
+    if (sh) sh.onclick = () => navigator.share({ title: document.title, text: "Приглашение: " + document.title, url: link }).catch(() => {});
+  }
+}
+async function drawStores() {
+  const box = document.getElementById("storebody");
+  let r;
+  try { r = await api("GET", "stores"); } catch (e) { box.innerHTML = `<p class="bad">${esc(e.message)}</p>`; return; }
+  box.innerHTML = `<p class="muted" style="margin-top:0">Остатки, пересчёт и накладные — по этому складу. Сейчас: <b>${esc(r.current)}</b>${r.chosen ? "" : " (по умолчанию)"}.</p>
+    <form id="stf" class="row"><select name="name" style="flex:1 1 200px;width:auto">${r.stores.map(n => `<option ${n === r.current ? "selected" : ""}>${esc(n)}</option>`).join("")}</select>
+      <button class="primary">Сохранить</button></form>`;
+  document.getElementById("stf").onsubmit = ev => {
+    ev.preventDefault();
+    once(ev.target, async () => { await api("POST", "store", fdata(ev.target)); toast("Склад сохранён"); drawStores(); });
+  };
 }
 // ---------------------------------------------------------------- числа
 const amt = n => (Math.round((n || 0) * 1000) / 1000).toLocaleString("ru-RU");
@@ -391,7 +441,7 @@ async function drawBuy(r) {
   if (share) share.onclick = () => navigator.share({ text: now() }).catch(() => {});
 }
 // ---------------------------------------------------------------- накладные по фото
-// Шеф снимает листы, сервер читает их и готовит приход. В iiko пока ничего не пишется: готовая накладная ждёт учётку.
+// Снимают листы, сервер читает их и готовит приход. В iiko пока ничего не пишется: готовая накладная ждёт учётку.
 const inv = { on: false, id: null, pages: 0, cur: null, open: -1, catalog: null, timer: 0 };
 const rub = x => x == null ? "—" : Number(x).toLocaleString("ru-RU", { minimumFractionDigits: Number.isInteger(x) ? 0 : 2, maximumFractionDigits: 2 }) + " ₽";
 const qn = x => x == null ? "—" : Number(x).toLocaleString("ru-RU", { maximumFractionDigits: 3 });
@@ -708,7 +758,7 @@ async function ask(q) {
 }
 // ---------------------------------------------------------------- голос
 // Запись в браузере: звук с микрофона -> 16 кГц, 16 бит. Нажали — пишем; кабинет сам останавливается,
-// когда шеф замолчал (1,3 с тишины после речи), или по второму нажатию. Не больше 15 секунд.
+// когда человек замолчал (1,3 с тишины после речи), или по второму нажатию. Не больше 15 секунд.
 const REC = { on: false };
 function micNote(t) { const n = document.getElementById("micnote"); if (n) n.textContent = t; }
 async function micClick() {

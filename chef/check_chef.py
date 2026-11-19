@@ -3,7 +3,7 @@
 подставным ИИ и подставным распознаванием речи и проходит сценарии через API (приглашение, вход, остатки,
 вопросы текстом и голосом, разметка, поправка шефа). Автообновление ставит новую версию, только если проверка прошла.
 
-Запуск:  python3 check_chef.py
+Запуск:  python3 check_chef.py          (сам запускает и вторую часть — кабинет бармена: check_chef.py --bar)
 """
 import datetime
 import re
@@ -21,6 +21,8 @@ from urllib.parse import parse_qs, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+BAR_RUN = "--bar" in sys.argv          # кабинет бармена: тот же код с CHEF_ROLE=bar, роль читается при загрузке
+os.environ["CHEF_ROLE"] = "bar" if BAR_RUN else "chef"
 import brain            # noqa: E402
 import chef             # noqa: E402
 import invoice          # noqa: E402
@@ -59,7 +61,7 @@ class Client:
             data = json.dumps(body).encode()
             h["Content-Type"] = "application/json"
         try:
-            c.request(method, "/chef/api/" + path, body=data, headers=h)
+            c.request(method, chef.PREFIX + "/api/" + path, body=data, headers=h)
         except (BrokenPipeError, ConnectionResetError):
             pass          # сервер отказал большому запросу, не дочитав его: ответ уже отправлен, читаем его
         r = c.getresponse()
@@ -77,6 +79,7 @@ class Client:
 
 
 KITCHEN, BAR = "st-kitchen", "st-bar"
+STORE_NAME = "Склад Бар" if BAR_RUN else "Склад кухня"      # по какому складу кабинет обязан спрашивать iiko
 PRODUCTS = [  # id, название (с двойным пробелом, как в iiko), тип, единица (iiko пишет её названием)
     ("p-salmon", "Лосось филе  ОХ 1,8-2,5 кг", "GOODS", "кг"),
     ("p-salmon2", "Серое филе лосося", "GOODS", "кг"),
@@ -217,7 +220,7 @@ class FakeIiko:
             return io.BytesIO(json.dumps(BALANCE).encode())
         if path == "/v2/reports/olap":
             body = json.loads(req.data)
-            assert body["reportType"] == "TRANSACTIONS" and body["filters"]["Account.Name"]["values"] == ["Склад кухня"]
+            assert body["reportType"] == "TRANSACTIONS" and body["filters"]["Account.Name"]["values"] == [STORE_NAME]
             rows = body["groupByRowFields"]
             if "Sum.Incoming" in body["aggregateFields"]:      # прошлые цены: только для приёма накладных
                 assert body["filters"]["TransactionType"]["values"] == ["INVOICE"] and "Document" in rows
@@ -365,23 +368,138 @@ class FakeLLM:
 
 
 def main():
+    global total
     tmp = tempfile.mkdtemp(prefix="chef-check-")
     try:
-        srv = chef.make_server("127.0.0.1", 0, tmp)
+        srv = chef.make_server("127.0.0.1", 0, os.path.join(tmp, "data"))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
-        run(srv.server_address[1])
+        (run_bar if BAR_RUN else run)(srv.server_address[1], tmp)
         srv.shutdown()
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    if not BAR_RUN:                 # вторая часть — кабинет бармена, отдельным процессом (роль задаётся при запуске)
+        import subprocess
+        print("Кабинет бармена")
+        out = subprocess.run([sys.executable, os.path.abspath(__file__), "--bar"], capture_output=True, text=True, timeout=300)
+        m = re.search(r"Пройдено: (\d+) из (\d+)", out.stdout)
+        for line in out.stdout.splitlines():
+            if "НЕ ПРОЙДЕНО" in line or line.startswith("  "):
+                print(line)
+        if m:
+            total += int(m.group(2))
+            failed.extend(["бармен"] * (int(m.group(2)) - int(m.group(1))))
+        if not m or (out.returncode and m.group(1) == m.group(2)):
+            failed.append("кабинет бармена")
+            print("  НЕ ПРОЙДЕНО: кабинет бармена (%s)" % (out.stderr.strip()[-800:] or "код %d" % out.returncode))
+            total += 1
     print("Пройдено: %d из %d" % (total - len(failed), total))
     sys.exit(1 if failed else 0)
+
+
+def run_bar(port, tmp):
+    """Кабинет старшего бармена: тот же код, склад бара, адрес /bar/, первый вход — учёткой владельца кабинета шефа."""
+    print("Роль и адрес")
+    check(chef.PREFIX == "/bar" and chef.COOKIE == "bar_session" and chef.TITLE == "Кабинет бармена", "адрес /bar/, своя кука")
+    check(brain.KINDS == brain.BAR_KINDS and "виски" in brain.KINDS and "рыба" not in brain.KINDS, "виды товаров — барные")
+    check("бармен" in brain.QUERY_SYSTEM and "кухн" not in brain.QUERY_SYSTEM and "кухн" not in brain.CLASSIFY_SYSTEM, "ИИ спрашивают про бар")
+    check(stock.PROFILE["port"] == 8791 and stock.from_env({"IIKO_SERVER_URL": "https://x/resto", "IIKO_SERVER_LOGIN": "a",
+                                                           "CHEF_STORE": "Склад кухня"}).store == "Склад бар",
+          "склад бара по умолчанию, CHEF_STORE кухни не действует")
+    check(stock.from_env({"IIKO_SERVER_URL": "https://x/resto", "IIKO_SERVER_LOGIN": "a", "BAR_STORE": "Бар 2"}).store == "Бар 2",
+          "склад бара можно задать строкой BAR_STORE")
+    check(stock.pick_store({"k": "Склад кухня", "b": "Бар основной"}, "Склад бар", "бар") == "b", "склад «…бар…» находится сам")
+    check(stock.pick_store({"k": "Склад кухня", "b": "Бар 1", "c": "Бар 2"}, "Склад бар", "бар") is None, "два бара — не угадываем")
+    check(stock.pick_store({"k": "Склад кухня", "b": "Бар основной"}, "Склад бар", None) is None, "выбранный склад — без догадок")
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    pages = {}
+    for path in ("/bar/", "/bar/manifest.json", "/bar/sw.js", "/chef/"):
+        c.request("GET", path)
+        r = c.getresponse()
+        pages[path] = (r.status, r.read().decode())
+    html = pages["/bar/"][1]
+    with open(os.path.join(HERE, "chef.html"), encoding="utf-8") as f:
+        orig = f.read()
+    lost = [a for a, _ in chef.PAGE_SUBS["bar"] if a not in orig]
+    check(not lost, "все замены слов для бармена нашлись на странице шефа: %s" % lost)
+    check(pages["/bar/"][0] == 200 and "Кабинет бармена" in html and 'const API = "/bar/api/"' in html and "Склад бара" in html,
+          "страница кабинета бармена")
+    check("/chef/" not in html and not re.search(r"шеф|кухн|рыб|сёмг", html, re.I), "на странице бармена нет шефа и кухни")
+    check(json.loads(pages["/bar/manifest.json"][1])["name"] == "Кабинет бармена", "приложение на телефоне — «Кабинет бармена»")
+    check("/bar/" in pages["/bar/sw.js"][1] and "/chef/" not in pages["/bar/sw.js"][1], "уведомления открывают кабинет бармена")
+    check(pages["/chef/"][0] == 404, "адрес шефа служба бармена не отдаёт")
+
+    print("Первый вход — учёткой владельца кабинета шефа")
+    chef_db = chef.Db(os.path.join(tmp, "chef", "chef.db"))
+    for email, pw in (("owner@example.com", "пароль-владельца"), ("cook@example.com", "пароль-повара")):
+        chef_db.run("INSERT INTO users (email, name, pw_hash, created) VALUES (?, ?, ?, 1)", email, "Андрей" if "owner" in email else "Повар",
+                    chef.hash_password(pw))
+    chef.CHEF_DB = chef_db.path
+    boss, barman, cook = Client(port), Client(port), Client(port)
+    st, _ = cook.call("POST", "login", {"email": "cook@example.com", "password": "пароль-повара"})
+    check(st == 401, "повар из кабинета шефа в кабинет бармена не входит")
+    st, _ = boss.call("POST", "login", {"email": "owner@example.com", "password": "не тот"})
+    check(st == 401 and not chef.db.all("SELECT * FROM users"), "чужой пароль не пускает")
+    st, _ = boss.call("POST", "login", {"email": "owner@example.com", "password": "пароль-владельца"})
+    st2, me = boss.call("GET", "me")
+    check(st == 200 and st2 == 200 and me["owner"] and me["name"] == "Андрей" and me["role"] == "bar", "владелец кабинета шефа вошёл и стал владельцем")
+    check(me["kinds"] == brain.BAR_KINDS, "кабинет отдаёт барные виды")
+
+    print("Доступ: приглашение бармена")
+    st, r = boss.call("POST", "users/invite", {"email": "Bar@Example.com", "name": "Игорь"})
+    check(st == 200 and "/bar/#invite=" in r["link"], "владелец получил ссылку-приглашение в кабинет бармена")
+    token = r["link"].split("#invite=")[1]
+    st, _ = barman.call("POST", "invite/accept", {"token": token, "name": "Игорь", "password": "барный-пароль-1"})
+    st2, me2 = barman.call("GET", "me")
+    check(st == 200 and st2 == 200 and not me2["owner"] and me2["email"] == "bar@example.com", "бармен вошёл по приглашению")
+    st, _ = barman.call("GET", "users")
+    st2, _ = barman.call("POST", "users/invite", {"email": "x@example.com"})
+    st3, _ = barman.call("POST", "store", {"name": "Склад кухня"})
+    check(st == st2 == st3 == 403, "доступ и склад меняет только владелец")
+    st, r = boss.call("GET", "users")
+    check(st == 200 and [u["email"] for u in r["users"]] == ["owner@example.com", "bar@example.com"] and r["users"][0]["me"], "список доступа")
+    st, _ = boss.call("POST", "users/remove", {"email": "owner@example.com"})
+    check(st == 400, "себя убрать нельзя")
+    chef.CHEF_DB = os.path.join(tmp, "нет.db")
+    st, _ = cook.call("POST", "login", {"email": "bar@example.com", "password": "барный-пароль-1"})
+    check(st == 200, "бармен входит своим паролем")
+
+    print("Остатки склада бара")
+    MOVES[:] = [olap_row("p-bar", 3, "SESSION_WRITEOFF", out=2.8)]      # подставная iiko: движения только склада бара
+    fake = FakeIiko()
+    chef.CACHE = stock.Cache(stock.Server("https://iiko.test/resto", "api_reports", "пароль", store=stock.PROFILE["store"],
+                                          hint=stock.PROFILE["hint"], opener=fake))
+    st, r = barman.call("GET", "stock")
+    check(st == 200 and r["store"] == "Склад Бар" and [i["name"] for i in r["items"]] == ["Лайм"] and r["items"][0]["amount"] == 7.792,
+          "остатки — со склада бара")
+    st, r = boss.call("GET", "stores")
+    check(st == 200 and r["stores"] == ["Склад Бар", "Склад кухня"] and r["current"] == "Склад Бар" and not r["chosen"], "владелец видит склады iiko")
+    fake_cache = chef.CACHE
+    st, _ = boss.call("POST", "store", {"name": "Склад Бар"})
+    check(st == 200 and chef.db.setting("store") == "Склад Бар" and chef.CACHE is None, "владелец выбрал склад")
+    real_from_env = stock.from_env
+    stock.from_env = lambda env=None: stock.Server("https://iiko.test/resto", "api_reports", "пароль", store=stock.PROFILE["store"],
+                                                   hint=stock.PROFILE["hint"], opener=fake)
+    check(chef.cache().server.store == "Склад Бар" and chef.cache().server.chosen, "выбранный склад держится после перезапуска")
+    stock.from_env = real_from_env
+    boss.call("POST", "store", {"name": ""})
+    check(chef.db.setting("store") is None, "склад по умолчанию — снова сам")
+    chef.CACHE = fake_cache
+
+    print("Учётка iiko для накладных — та же, что у шефа")
+    os.environ.pop("IIKO_INVOICE_LOGIN", None)
+    check(chef.account() is None, "без учётки — ничего")
+    chef.CHEF_DB = chef_db.path
+    with open(os.path.join(tmp, "chef", "iiko-invoice.json"), "w", encoding="utf-8") as f:
+        json.dump({"login": "api_invoices", "password": "секрет"}, f)
+    check(chef.account() == ("api_invoices", "секрет"), "кабинет бармена берёт учётку кабинета шефа")
+    check("кабинета бармена" == stock.PROFILE["of"], "акт пересчёта подписан «из кабинета бармена»")
 
 
 def names_of(r):
     return [i["name"] for g in r.get("groups", []) for i in g["items"]]
 
 
-def run(port):
+def run(port, tmp=None):
     db = chef.db
     boss, stranger = Client(port), Client(port)
     chef.CACHE = False                      # iiko пока «не настроена»

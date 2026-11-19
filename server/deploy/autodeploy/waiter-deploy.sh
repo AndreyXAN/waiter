@@ -11,6 +11,8 @@
 #   0. До всего этого — кабинет ресторанов (папка cabinet/, служба waiter-cabinet), если он установлен
 #      (cabinet/deploy/install.sh): своя проверка check_cabinet.py, своя копия, перезапуск только кабинета, откат.
 #      Так же — кабинет управляющего (manager/), кабинет шефа (chef/) и игра-тренажёр (quiz/), каждый своей службой.
+#      Кабинет старшего бармена (служба waiter-bar, /bar/) — тот же код кабинета шефа с CHEF_ROLE=bar: ставится сам
+#      (setup_bar), обновляется и откатывается вместе с кабинетом шефа.
 #   Каждую минуту, ещё до проверки GitHub, — свои домены (embiant.ru, эмбиант.рф): см. sync_domains.
 #   5. Пишет итог в /var/lib/waiter-deploy/public/deploy-status.txt (виден по https, без секретов).
 #
@@ -56,6 +58,7 @@ status() {   # status ИТОГ КОММИТ "пояснение" [файл с п
     [ -n "$CHEF_NOTE" ] && echo "chef: $CHEF_NOTE"
     [ -n "$QUIZ_NOTE" ] && echo "quiz: $QUIZ_NOTE"
     [ -s "$DOM_NOTE_FILE" ] && echo "domains: $(cat "$DOM_NOTE_FILE")"
+    [ -s "$BAR_NOTE_FILE" ] && echo "bar: $(cat "$BAR_NOTE_FILE")"
     if [ -n "${4:-}" ] && [ -f "$4" ]; then
       echo "----"
       # на всякий случай вырезаем всё похожее на пароли из адресов
@@ -81,6 +84,7 @@ SITE_DOMAIN=xn--80abvoi4a1e.xn--p1ai          # эмбиант.рф
 SITE_DIR=/var/www/embiant-site                 # страница рекламного сайта (папка site/ репозитория)
 PORTAL_DIR=/var/www/embiant-portal             # главная embiant.ru с выбором кабинета (папка portal/)
 DOM_NOTE_FILE=$STATE/domains-note
+BAR_NOTE_FILE=$STATE/bar-note
 CF=/etc/caddy/Caddyfile
 
 dom_note() {   # запомнить итог и сразу поправить строку «domains:» в deploy-status.txt
@@ -138,7 +142,7 @@ https_ok() {   # https_ok ИМЯ → сайт отвечает по https с н�
 
 switch_public_url() {  # PUBLIC_URL → https://embiant.ru у Кати, кабинетов и игры
   local url="https://$MAIN_DOMAIN" f s changed=0
-  for f in /etc/waiter/env /etc/waiter/cabinet.env /etc/waiter/manager.env /etc/waiter/chef.env /etc/waiter/quiz.env; do
+  for f in /etc/waiter/env /etc/waiter/cabinet.env /etc/waiter/manager.env /etc/waiter/chef.env /etc/waiter/bar.env /etc/waiter/quiz.env; do
     [ -f "$f" ] && grep -qE '^PUBLIC_URL=' "$f" || continue
     grep -qxF "PUBLIC_URL=$url" "$f" && continue
     [ -f "$f.before-domain" ] || cp -a "$f" "$f.before-domain"
@@ -146,7 +150,7 @@ switch_public_url() {  # PUBLIC_URL → https://embiant.ru у Кати, каби
     changed=1
   done
   [ "$changed" = 1 ] || return 0
-  for s in waiter-cabinet waiter-manager waiter-chef waiter-quiz; do
+  for s in waiter-cabinet waiter-manager waiter-chef waiter-bar waiter-quiz; do
     systemctl is-active --quiet "$s" && systemctl restart "$s"
   done
   logger -t waiter-deploy "PUBLIC_URL переключён на $url (кабинеты и игра перезапущены, Катя — при следующем обновлении)"
@@ -226,6 +230,107 @@ sync_domains() {
   dom_note "$note"
 }
 sync_domains
+
+# ---------------------------------------------------------------- кабинет старшего бармена (просьба Андрея 19.11.2026)
+# Тот же код, что у кабинета шефа (/opt/waiter/chef), своя служба waiter-bar: CHEF_ROLE=bar, порт 8791, база
+# /var/lib/waiter/bar, адрес /bar/ в Caddy. Ставится сам один раз, как только на сервере стоит кабинет шефа с поддержкой
+# роли; дальше обновляется вместе с кабинетом шефа (deploy_chef). Первый вход — почтой и паролем владельца кабинета шефа,
+# бармена он приглашает с экрана «Доступ». Ход — строка «bar:» в deploy-status.txt.
+BAR_UNIT=/etc/systemd/system/waiter-bar.service
+bar_note() {
+  [ "$(cat "$BAR_NOTE_FILE" 2>/dev/null)" = "$1" ] && return 0
+  echo "$1" > "$BAR_NOTE_FILE"
+  logger -t waiter-deploy "bar: $1"
+  local st="$PUB/deploy-status.txt"
+  [ -f "$st" ] || return 0
+  awk -v n="bar: $1" '/^bar: /{next} /^----$/ && !d {print n; d=1} {print} END{if(!d) print n}' "$st" > "$st.tmp" \
+    && chmod 644 "$st.tmp" && mv -f "$st.tmp" "$st"
+}
+bar_healthy() {
+  local i
+  for i in $(seq 1 10); do
+    sleep 1
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:8791/bar/health)" = "200" ] && return 0
+  done
+  return 1
+}
+setup_bar() {
+  local chef_unit=/etc/systemd/system/waiter-chef.service svc data=/var/lib/waiter/bar envf=/etc/waiter/bar.env tmp pub
+  [ -f "$chef_unit" ] && grep -q "CHEF_ROLE" "$APP/chef/chef.py" 2>/dev/null || return 0
+  if [ ! -f "$BAR_UNIT" ]; then
+    svc="$(sed -n 's/^User=//p' "$chef_unit" | head -n 1)"
+    [ -n "$svc" ] || svc=pomoshnik
+    pub="$(grep -hE '^PUBLIC_URL=' /etc/waiter/chef.env /etc/waiter/env 2>/dev/null | head -n 1 | cut -d= -f2-)"
+    install -d -m 750 -o "$svc" -g "$svc" "$data"
+    cat > "$envf" <<CONF
+# Кабинет старшего бармена: код кабинета шефа (/opt/waiter/chef) с ролью bar. Секретов здесь нет (iiko — в
+# iiko-server.env, ИИ — в chef-ai.env). Склад бара по умолчанию «Склад бар»; другой — BAR_STORE=... или экран «Доступ».
+# После правки:  sudo systemctl restart waiter-bar
+CHEF_ROLE=bar
+CHEF_HOST=127.0.0.1
+CHEF_PORT=8791
+CHEF_DATA=$data
+PUBLIC_URL=$pub
+WAITER_SERVER_DIR=$APP
+CHEF_MODELS=giga:GigaChat-3-Ultra,yandex:yandexgpt-5.1
+CONF
+    chmod 644 "$envf"
+    cat > "$BAR_UNIT" <<UNITF
+[Unit]
+Description=Pomoshnik oficianta (kabinet barmena)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=$svc
+Group=$svc
+WorkingDirectory=$APP/chef
+EnvironmentFile=-/etc/waiter/iiko-server.env
+EnvironmentFile=-/etc/waiter/chef-ai.env
+EnvironmentFile=$envf
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$APP/venv/bin/python $APP/chef/chef.py
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=$data
+
+[Install]
+WantedBy=multi-user.target
+UNITF
+    systemctl daemon-reload
+    systemctl enable waiter-bar >/dev/null 2>&1
+    systemctl restart waiter-bar
+    if ! bar_healthy; then
+      bar_note "служба waiter-bar не запустилась: $(journalctl -u waiter-bar -n 3 --no-pager -o cat 2>/dev/null | tr '\n' ' ' | head -c 300)"
+      return 0
+    fi
+  fi
+  # адрес /bar/ в Caddy — перед общим «handle {», который ведёт к Кате (как у /chef/); только когда служба работает
+  systemctl is-active --quiet waiter-bar || return 0
+  if [ -f "$CF" ] && command -v caddy >/dev/null && ! grep -q "handle /bar\*" "$CF"; then
+    tmp=$(mktemp)
+    awk 'BEGIN{done=0} /^[[:space:]]*handle[[:space:]]*\{[[:space:]]*$/ && !done {
+           print "    # кабинет старшего бармена (служба waiter-bar, код кабинета шефа)"
+           print "    handle /bar* {"
+           print "        reverse_proxy 127.0.0.1:8791"
+           print "    }"
+           done=1 }
+         {print}' "$CF" > "$tmp"
+    if grep -q "handle /bar\*" "$tmp" && caddy_apply "$tmp"; then
+      bar_note "кабинет бармена работает: /bar/"
+    else
+      bar_note "служба работает, но Caddy не принял адрес /bar/ (вернул прежнюю настройку)"
+    fi
+    rm -f "$tmp"
+  elif systemctl is-active --quiet waiter-bar; then
+    bar_note "кабинет бармена работает: /bar/"
+  fi
+}
+setup_bar
 
 if ! git -C "$REPO" fetch -q origin "$BRANCH" 2>"$STATE/fetch.err"; then
   # сеть могла мигнуть: статус не трогаем, просто попробуем через минуту
@@ -384,12 +489,15 @@ deploy_chef() {
   install -d -m 755 "$CHEF_APP"
   for f in $CHEF_FILES; do install -m 644 "$REPO/chef/$f" "$CHEF_APP/$f"; done
   systemctl restart waiter-chef
-  if chef_healthy; then
+  # кабинет бармена — тот же код: перезапускается и откатывается вместе с кабинетом шефа
+  [ -f "$BAR_UNIT" ] && systemctl restart waiter-bar
+  if chef_healthy && { [ ! -f "$BAR_UNIT" ] || bar_healthy; }; then
     CHEF_NOTE="OK $SHORT"
   else
     for f in $CHEF_FILES; do [ -f "$bk/$f" ] && install -m 644 "$bk/$f" "$CHEF_APP/$f"; done
     systemctl restart waiter-chef
-    CHEF_NOTE="ROLLED_BACK $SHORT: новая версия кабинета шефа не запустилась, вернул прежнюю"
+    [ -f "$BAR_UNIT" ] && systemctl restart waiter-bar
+    CHEF_NOTE="ROLLED_BACK $SHORT: новая версия кабинета шефа (и бармена) не запустилась, вернул прежнюю"
   fi
   logger -t waiter-deploy "chef $CHEF_NOTE"
 }
