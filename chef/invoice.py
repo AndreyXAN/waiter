@@ -433,24 +433,54 @@ def product_guess(name, catalog):
     return best[0][2]
 
 
-def factor_guess(name, doc_unit, iiko_unit):
-    """Сколько единиц iiko в одной единице накладной: (коэффициент, уверен ли). «500гр/уп», шт -> кг: 0,5."""
+UNITS_FIXED = 1795082400           # 2026-11-19 10:00 UTC: связки, запомненные раньше, с коэффициентом 1 при разных единицах — под вопросом
+SIZE_RE = r"(\d+(?:\.\d+)?)\s*(килограмм[а-я]*|кг|грамм[а-я]*|гр|г|миллилитр[а-я]*|мл|литр[а-я]*|л)(?![а-яa-z])"
+TIMES = r"\s*[x×х*]\s*"
+
+
+def pack_size(text, iu, box):
+    """Фасовка из названия -> (сколько единиц iiko в одной упаковке, тот ли это вид единицы). «2 шт × 1,2 л», «6х1л», «500гр/уп».
+    box — единица накладной сама по себе упаковка (коробка, блок): тогда «12шт*0,5л» = 6 л в коробке."""
+    text = norm(text).replace(",", ".")
+    for m in re.finditer(SIZE_RE, text):
+        val, u = float(m.group(1)), m.group(2)
+        if val <= 0:
+            continue
+        kind = "кг" if u.startswith(("кг", "кил", "г")) else "л"
+        v = val * (0.001 if u.startswith(("г", "мл", "милл")) else 1.0)
+        times = 1
+        if box:
+            before = re.search(r"(\d+)\s*(?:шт\.?)?" + TIMES + r"$", text[:m.start()])
+            after = re.match(TIMES + r"(\d+)(?:\s*шт)?(?![.\d])", text[m.end():])
+            times = int((before or after).group(1)) if before or after else 1
+        return round(v * times, 4), kind == iu
+    return None
+
+
+def factor_guess(name, doc_unit, iiko_unit, iiko_name=""):
+    """Сколько единиц iiko в одной единице накладной: (коэффициент, уверен ли). «Основа 1,2л», шт -> л: 1,2.
+    Не уверены — строку не передать, пока шеф не скажет, сколько это в единицах iiko (решение Андрея 19.11.2026)."""
     du, iu = unit_of(doc_unit), unit_of(iiko_unit)
-    if not iu or not du or du == iu:
-        return 1.0, bool(iu and du)
+    if not iu:
+        return 1.0, False
+    if du == iu:
+        return 1.0, True
     if (du, iu) in (("г", "кг"), ("мл", "л")):
         return 0.001, True
     if (du, iu) in (("кг", "г"), ("л", "мл")):
         return 1000.0, True
-    text = norm(name).replace(",", ".")
-    if du in PACKS and iu in ("кг", "л"):
-        for val, u in re.findall(r"(\d+(?:\.\d+)?)\s*(кг|гр?|мл|л)(?![а-яa-z])", text):
-            v = float(val) * (0.001 if u in ("г", "гр", "мл") else 1.0)
-            if v > 0:
-                return round(v, 4), (u in ("кг", "г", "гр")) == (iu == "кг")
-    if du in PACKS and iu in ("шт", "порц"):
-        m = re.search(r"(\d+)\s*шт", text)
-        if m and du != "шт":
+    if (du, iu) in (("кг", "л"), ("л", "кг")):
+        return 1.0, False                        # литр не всегда килограмм: спросим шефа
+    if iu in ("кг", "л", "г", "мл") and (du in PACKS or not du):
+        base = "кг" if iu in ("кг", "г") else "л"
+        for text in (name, iiko_name):
+            got = pack_size(text, base, du in PACKS and du != "шт")
+            if got:
+                v = got[0] * (1000.0 if iu in ("г", "мл") else 1.0)
+                return round(v, 4), got[1] and bool(du)    # нет единицы в накладной: возможно, там уже кг — спросим
+    if du in PACKS and iu in ("шт", "порц") and du != "шт":
+        m = re.search(r"(\d+)\s*шт", norm(name))
+        if m:
             return float(m.group(1)), True
     return 1.0, False
 
@@ -528,10 +558,11 @@ def screen(data, catalog, links, vendor_links, hist):
         if prod:
             if "factor" in e:
                 factor = e["factor"]
-            elif link and how == "known":
+            elif link and how == "known" and ((link.get("factor") or 1.0) != 1.0 or (link.get("updated") or 0) >= UNITS_FIXED
+                                              or unit_of(r["unit"]) == unit_of(prod["unit"])):
                 factor = link.get("factor") or 1.0
-            else:
-                factor, sure = factor_guess(r["name"], r["unit"], prod["unit"])
+            else:                                # до 19.11.2026 при разных единицах запоминалось 1 без вопроса — подберём заново
+                factor, sure = factor_guess(r["name"], r["unit"], prod["unit"], prod["name"])
         if e.get("ok") and how == "guess":
             how = "chef"
         skip = bool(e.get("skip"))
@@ -577,6 +608,9 @@ def screen(data, catalog, links, vendor_links, hist):
     bad = [r for r in live if not r["product_id"] or not r["iiko_qty"] or r["gross"] is None]
     if bad:
         blockers.append("строк без товара iiko или количества: %d" % len(bad))
+    units = [r for r in live if r not in bad and "unit" in r["flags"]]
+    if units:
+        blockers.append("строк, где непонятно, сколько это в единицах iiko: %d" % len(units))
     return {"kind": KIND_NAMES.get(doc.get("kind", ""), "Документ"), "supplier_doc": doc.get("supplier", ""), "inn": doc.get("inn", ""),
             "supplier": vendor, "supplier_how": vendor_how if vendor else "", "vendors": vendors,
             "number": number_, "date": date, "total": money(total), "total_doc": doc.get("total"), "rows": rows,
