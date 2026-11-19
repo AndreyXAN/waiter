@@ -888,6 +888,37 @@ def check_invoices(boss, stranger, fake):
           and invoice.factor_guess("Яйцо куриное 180шт/кор", "кор", "шт") == (180.0, True)
           and invoice.factor_guess("Соус соевый 20л/уп", "кг", "л") == (1.0, False)
           and invoice.factor_guess("Судак", "кг", "кг") == (1.0, True), "единицы: фасовка из названия, литры и килограммы под вопросом")
+    fg = invoice.factor_guess
+    check(fg("Основа для рамена 1,2 л", "шт", "л") == (1.2, True) and fg("Основа для рамена 1,2 литра", "шт", "л") == (1.2, True)
+          and fg("Сливки 33% 1л", "шт", "мл") == (1000.0, True) and fg("Вода 12шт*0,5л", "кор", "л") == (6.0, True)
+          and fg("Сыр 200г х 10", "кор", "кг") == (2.0, True) and fg("Масло 2 килограмма", "бан", "кг") == (2.0, True),
+          "единицы: 2 шт по 1,2 л = 2,4 л; литры словом; коробка из 12 по 0,5 л")
+    check(fg("Основа для рамена", "шт", "л", "Основа для рамена 1,2л") == (1.2, True), "фасовка из названия товара iiko, если в накладной её нет")
+    check(fg("Основа для рамена 1,2 л", "", "л") == (1.2, False) and fg("Креветка", "шт", "кг") == (1.0, False)
+          and fg("Креветка", "шт", "") == (1.0, False) and fg("Молоко", "л", "кг") == (1.0, False),
+          "единица не прочитана, фасовки нет или литры против кг: спросим шефа")
+    cat = [{"id": "p-ram", "name": "Основа для рамена", "unit": "л"}, {"id": "p-shr", "name": "Креветка", "unit": "кг"}]
+    row = lambda n, name, qty, unit, gross: {"n": n, "code": "", "name": name, "qty": qty, "unit": unit, "price": None, "net": None,  # noqa: E731
+                                             "gross": gross, "note": "", "flags": []}
+    data = {"doc": {"kind": "упд", "supplier": "ООО Выдумка", "inn": "", "number": "1", "date": "2026-11-18", "total": 900.0,
+                    "rows": [row("1", "Основа для рамена 1,2 л", 2, "шт", 600.0), row("2", "Креветка", 3, "шт", 300.0)]},
+            "edits": {"supplier": "ООО Выдумка"}}
+    sv = invoice.screen(data, cat, {}, {}, {})
+    check(sv["rows"][0]["iiko_qty"] == 2.4 and sv["rows"][0]["iiko_unit"] == "л" and sv["rows"][0]["price"] == 250.0
+          and "unit" not in sv["rows"][0]["flags"], "2 шт по 1,2 л в iiko идут как 2,4 л, цена за литр")
+    check("unit" in sv["rows"][1]["flags"] and any("единицах iiko" in b for b in sv["blockers"]),
+          "шт против кг без фасовки: вопрос шефу, пока нет ответа — не передать")
+    data["edits"]["rows"] = {"1": {"factor": 0.5}}
+    sv = invoice.screen(data, cat, {}, {}, {})
+    check(sv["rows"][1]["iiko_qty"] == 1.5 and not any("единицах iiko" in b for b in sv["blockers"]), "шеф сказал, сколько кг в 1 шт: пересчитано")
+    data["edits"]["rows"] = {}
+    key = invoice.supplier_key("", "ООО Выдумка")
+    old = {(key, invoice.item_key(data["doc"]["rows"][0])): {"product_id": "p-ram", "factor": 1.0, "updated": invoice.UNITS_FIXED - 86400}}
+    sv = invoice.screen(data, cat, old, {}, {})
+    check(sv["rows"][0]["iiko_qty"] == 2.4, "старая связка с 1 при разных единицах пересчитана по фасовке")
+    old[next(iter(old))]["updated"] = invoice.UNITS_FIXED + 60
+    sv = invoice.screen(data, cat, old, {}, {})
+    check(sv["rows"][0]["iiko_qty"] == 2 and sv["rows"][0]["how"] == "known", "связку, которую шеф подтвердил после исправления, не трогаем")
     sh = invoice.parse_sheet(UPD, UPD)
     check(sh["kind"] == "упд" and sh["inn"] == "123456789012" and sh["date"] == "2026-11-08" and sh["total"] == 4460.0
           and len(sh["rows"]) == 3 and not any(r["flags"] for r in sh["rows"]), "УПД: шапка и строки, арифметика сошлась")

@@ -571,7 +571,9 @@ function cmpHtml(c, unit) {
   return `<span class="${c.level === "down" ? "good" : "muted"}">${c.level === "down" ? "Дешевле" : "Дороже"} на ${qn(Math.abs(c.pct))}%: ${was}</span>`;
 }
 function rowHtml(x, ro) {
-  const marks = x.flags.filter(f => FLAGS[f]).map(f => FLAGS[f]);
+  const marks = x.flags.filter(f => FLAGS[f]).map(f => f === "unit"
+    ? `в накладной ${x.unit || "единица не прочитана"}, в iiko ${x.iiko_unit}: сколько ${x.iiko_unit} в 1 ${x.unit || "ед."}? Откройте строку и укажите`
+    : FLAGS[f]);
   if (x.flags.includes("note")) marks.push(`рядом от руки: «${x.note}». Сколько пришло на самом деле?`);
   if (x.how === "guess") marks.push("товар подобран по названию: проверьте");
   const same = x.iiko_unit && x.unit === x.iiko_unit && x.factor === 1;
@@ -587,6 +589,7 @@ function editHtml(x) {
   return `<form class="ied" data-ed="${x.i}">
     <label>Товар в iiko<input name="product" list="cat" value="${esc(x.product)}" autocomplete="off" placeholder="начните писать название"></label>
     <div class="row"><label style="flex:1 1 110px">Пришло, ${esc(x.unit || "ед.")}<input name="qty" type="number" min="0" step="any" inputmode="decimal" value="${x.qty ?? ""}"></label>
+      ${x.product && x.iiko_unit && x.unit !== x.iiko_unit ? `<label style="flex:1 1 110px">В 1 ${esc(x.unit || "ед.")}, ${esc(x.iiko_unit)}<input name="per" type="number" min="0" step="any" inputmode="decimal" value="${x.flags.includes("unit") ? "" : qn(x.factor).replace(/\s/g, "").replace(",", ".")}"></label>` : ""}
       <label style="flex:1 1 110px">В iiko${x.iiko_unit ? ", " + esc(x.iiko_unit) : ""}<input name="iiko_qty" type="number" min="0" step="any" inputmode="decimal" value="${x.iiko_qty ?? ""}"></label>
       <label style="flex:1 1 110px">Сумма с НДС, ₽<input name="gross" type="number" min="0" step="any" inputmode="decimal" value="${x.gross ?? ""}"></label></div>
     <div class="row"><button class="primary">Верно, сохранить</button><button type="button" data-skip="${x.i}">${x.skip ? "Вернуть строку" : "Не вносить строку"}</button></div></form>`;
@@ -717,7 +720,9 @@ function drawInvoice(r) {
   });
   box.querySelectorAll("[data-ed]").forEach(f => {      // поменяли «пришло» — «в iiko» идёт следом по тому же пересчёту
     const cur = v.rows.find(x => x.i === +f.dataset.ed);
-    f.qty.oninput = () => { const q = parseFloat(f.qty.value); if (q >= 0 && cur.product_id) f.iiko_qty.value = Math.round(q * cur.factor * 1000) / 1000; };
+    const per = () => f.per && f.per.value !== "" ? parseFloat(f.per.value) : cur.factor;
+    f.qty.oninput = () => { const q = parseFloat(f.qty.value); if (q >= 0 && cur.product_id) f.iiko_qty.value = Math.round(q * per() * 1000) / 1000; };
+    if (f.per) f.per.oninput = f.qty.oninput;     // «в 1 шт — 1,2 л»: 2 шт = 2,4 л
   });
   box.querySelectorAll("[data-ed]").forEach(f => f.onsubmit = ev => {
     ev.preventDefault();
@@ -725,7 +730,8 @@ function drawInvoice(r) {
     once(f, async () => {
       const row = { i: +f.dataset.ed, product: f.product.value.trim(), qty: num("qty"), gross: num("gross"), ok: true };
       const cur = v.rows.find(x => x.i === row.i);
-      if (num("iiko_qty") !== undefined && (num("iiko_qty") !== cur.iiko_qty || row.qty === cur.qty)) row.iiko_qty = num("iiko_qty");
+      if (f.per && f.per.value === "" && cur.flags.includes("unit") && num("iiko_qty") === cur.iiko_qty) return alert(`Укажите, сколько ${cur.iiko_unit} в 1 ${cur.unit || "ед."}.`);
+      if (num("iiko_qty") !== undefined && (num("iiko_qty") !== cur.iiko_qty || row.qty === cur.qty || f.per)) row.iiko_qty = num("iiko_qty");
       inv.open = -1;
       if (!await invSend("invoice/edit", { row })) inv.open = row.i;
     });
