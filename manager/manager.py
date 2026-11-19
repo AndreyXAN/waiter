@@ -57,6 +57,9 @@ QUIZ_DIR = os.environ.get("QUIZ_DIR", os.path.join(HERE, "..", "quiz"))
 QUIZ_DB = os.environ.get("QUIZ_DB", os.path.join(QUIZ_DIR, "quiz_data", "quiz.db"))
 QUIZ_URL = os.environ.get("QUIZ_URL", "http://127.0.0.1:8800").rstrip("/")
 QUIZ_TOKEN = os.environ.get("QUIZ_INTERNAL_TOKEN", "")
+# кабинет ресторана (экран «Доступ» у администратора сервиса) управляет входом сюда: только с этой машины, с общим секретом
+# из /etc/waiter/access-internal.env (его создаёт и подключает службам waiter-deploy.sh, setup_access)
+ACCESS_TOKEN = os.environ.get("ACCESS_INTERNAL_TOKEN", "")
 REFRESH_GAP = 60            # «Обновить данные» не чаще раза в минуту: каждый поход в iiko занимает лицензию
 
 db = None
@@ -291,6 +294,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(HTTPStatus.OK, f.read(), "text/html; charset=utf-8")
             if method == "GET" and path == PREFIX + "/health":
                 return self.send(HTTPStatus.OK, {"ok": True})
+            if path.startswith(PREFIX + "/internal/"):
+                return self.internal(method, path[len(PREFIX + "/internal/"):].strip("/"))
             need(path.startswith(PREFIX + "/api/"), "Нет такой страницы.", HTTPStatus.NOT_FOUND)
             if method != "GET":
                 # защита от подделки запросов с чужих сайтов: такой заголовок чужая страница поставить не может
@@ -304,6 +309,43 @@ class Handler(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             return self.send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Ошибка на сервере. Попробуйте ещё раз."})
+
+    def internal(self, method, what):
+        """Для кабинета ресторана (экран «Доступ»): кто входит сюда, приглашения, новая ссылка входа, убрать доступ.
+        Только прямо с этой машины (не через Caddy) и только с общим секретом ACCESS_INTERNAL_TOKEN."""
+        need(ACCESS_TOKEN and not self.headers.get("X-Forwarded-For") and self.client_address[0] == "127.0.0.1"
+             and hmac.compare_digest(self.headers.get("X-Access-Internal", ""), ACCESS_TOKEN),
+             "Нет такой страницы.", HTTPStatus.NOT_FOUND)
+        if what == "users" and method == "GET":
+            users = db.all("SELECT u.id, u.email, u.name, u.created, (SELECT MAX(expires) FROM sessions s WHERE s.user_id = u.id) "
+                           "AS last FROM users u ORDER BY u.id")
+            known = {u["email"] for u in users}
+            return self.send(HTTPStatus.OK, {
+                "users": [{"email": u["email"], "name": u["name"], "created": u["created"], "owner": False,
+                           "seen": u["last"] - SESSION_DAYS * 86400 if u["last"] else None} for u in users],
+                "invites": [{"email": i["email"], "name": i["name"], "expires": i["expires"], "user": i["email"] in known}
+                            for i in db.all("SELECT email, name, MAX(expires) AS expires FROM invites WHERE used IS NULL "
+                                            "AND expires > ? GROUP BY email ORDER BY email", int(time.time()))]})
+        body = self.json_body() if method == "POST" else {}
+        email = str(body.get("email") or "").strip().lower()[:200]
+        by = str(body.get("by") or "")[:200]
+        if what == "invite" and method == "POST":
+            need(EMAIL_RE.match(email), "Укажите почту.")
+            base = str(body.get("base") or "")      # адрес, по которому открыт кабинет ресторана, если PUBLIC_URL не задан
+            base = base if re.fullmatch(r"https?://[A-Za-z0-9.\-:]{1,200}", base) else "http://%s:%d" % (HOST, PORT)
+            token = db.invite(email, str(body.get("name") or "").strip()[:100])
+            log("Ссылка входа из кабинета ресторана: %s (выдал %s)" % (email, by))
+            return self.send(HTTPStatus.OK, {"link": "%s%s/#invite=%s" % ((PUBLIC_URL or base).rstrip("/"), PREFIX, token),
+                                             "days": INVITE_DAYS})
+        if what == "cancel" and method == "POST":      # отменить неиспользованные ссылки входа, сам доступ не трогая
+            db.run("UPDATE invites SET used = ? WHERE email = ? AND used IS NULL", int(time.time()), email)
+            log("Ссылки входа отменены из кабинета ресторана: %s (%s)" % (email, by))
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "remove" and method == "POST":
+            gone = db.remove(email)
+            log("Доступ убран из кабинета ресторана: %s (убрал %s)" % (email, by))
+            return self.send(HTTPStatus.OK, {"ok": True, "user": gone})
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api(self, method, what):
         if what == "login" and method == "POST":

@@ -46,7 +46,7 @@ CREATE TABLE IF NOT EXISTS invites (
     token_hash TEXT NOT NULL UNIQUE,
     email TEXT NOT NULL,
     restaurant_id INTEGER REFERENCES restaurants(id) ON DELETE CASCADE,   -- NULL: приглашение суперадминистратора
-    role TEXT NOT NULL,                       -- super | owner | admin
+    role TEXT NOT NULL,                       -- super | owner | admin | reset (новый пароль тому, кто уже есть)
     created_by INTEGER,
     created INTEGER NOT NULL,
     expires INTEGER NOT NULL,
@@ -291,6 +291,13 @@ class Store:
             if not inv:
                 return None
             u = self.user_by_email(inv["email"])
+            if inv["role"] == "reset":       # «новая ссылка входа»: человек уже есть, задаёт пароль заново, остальные входы закрываются
+                if not u:
+                    return None
+                self.run("UPDATE users SET pw_hash = ? WHERE id = ?", hash_password(password), u["id"])
+                self.run("DELETE FROM sessions WHERE user_id = ?", u["id"])
+                self.run("UPDATE invites SET used = ? WHERE id = ?", now(), inv["id"])
+                return self.user(u["id"])
             if not u:
                 uid = self.run("INSERT INTO users (email, name, pw_hash, is_super, created) VALUES (?, ?, ?, 0, ?)",
                                inv["email"], name.strip(), hash_password(password), now())
@@ -357,6 +364,8 @@ class Store:
                     self.one("SELECT COUNT(*) AS n FROM members WHERE restaurant_id = ? AND role = 'owner'", rid)["n"] <= 1:
                 return "last_owner"
             self.run("DELETE FROM members WHERE user_id = ? AND restaurant_id = ?", uid, rid)
+            self.run("DELETE FROM invites WHERE role = 'reset' AND used IS NULL AND restaurant_id = ? "
+                     "AND email = (SELECT email FROM users WHERE id = ?)", rid, uid)
             return "ok"
 
     # ---------------------------------------------------------------- столы

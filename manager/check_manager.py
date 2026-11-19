@@ -161,6 +161,49 @@ def main():
     sys.exit(1 if failed else 0)
 
 
+def internal(port, method, what, body=None, token="wrong-token", fwd=False):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"Content-Type": "application/json", "X-Access-Internal": token}
+    if fwd:
+        h["X-Forwarded-For"] = "1.2.3.4"
+    c.request(method, "/manager/internal/" + what, body=json.dumps(body).encode() if body is not None else None, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    try:
+        return r.status, json.loads(data)
+    except ValueError:
+        return r.status, data
+
+
+def check_internal(port):
+    """Кабинет ресторана управляет входом сюда: /internal/ только с этой машины и с общим секретом."""
+    print("Доступ из кабинета ресторана")
+    manager.ACCESS_TOKEN = ""
+    check(internal(port, "GET", "users")[0] == 404, "без настроенного секрета адреса /internal/ нет")
+    manager.ACCESS_TOKEN = tok = "access-token-1"
+    check(internal(port, "GET", "users")[0] == 404 and internal(port, "GET", "users", token=tok, fwd=True)[0] == 404,
+          "чужой секрет и запрос через Caddy не пускают")
+    st, r = internal(port, "GET", "users", token=tok)
+    check(st == 200 and [u["email"] for u in r["users"]] == ["boss@example.com"] and r["users"][0]["seen"]
+          and "pw_hash" not in json.dumps(r), "список: кто входит и когда входил, без паролей")
+    st, r = internal(port, "POST", "invite", {"email": "boss@example.com", "base": "https://embiant.ru"}, token=tok)
+    check(st == 200 and r["link"].startswith("https://embiant.ru/manager/#invite="), "новая ссылка входа")
+    who = Client(port)
+    st, _ = who.call("POST", "invite/accept", {"token": r["link"].split("#invite=")[1], "name": "Андрей", "password": "новый-пароль-упр"})
+    st2, _ = who.call("POST", "login", {"email": "boss@example.com", "password": "очень-надёжный-1"})
+    check(st == 200 and st2 == 401, "по новой ссылке задан новый пароль, старый не подходит")
+    st, r = internal(port, "POST", "invite", {"email": "deputy@example.com"}, token=tok)
+    internal(port, "POST", "cancel", {"email": "deputy@example.com"}, token=tok)
+    check(not internal(port, "GET", "users", token=tok)[1]["invites"], "приглашение отменено")
+    st, r = internal(port, "POST", "invite", {"email": "deputy@example.com"}, token=tok)
+    dep = Client(port)
+    dep.call("POST", "invite/accept", {"token": r["link"].split("#invite=")[1], "name": "Зам", "password": "пароль-зама-1"})
+    check(dep.call("GET", "me")[0] == 200, "приглашённый вошёл")
+    st, r = internal(port, "POST", "remove", {"email": "deputy@example.com"}, token=tok)
+    check(st == 200 and r["user"] and dep.call("GET", "me")[0] == 401, "убрать доступ: вход закрыт сразу")
+
+
 def run(port):
     db = manager.db
     boss, stranger = Client(port), Client(port)
@@ -192,6 +235,9 @@ def run(port):
     check(st == 200, "вход по почте и паролю")
     st, _ = boss.call("POST", "login", {"email": "boss@example.com", "password": " очень-надёжный-1 "})
     check(st == 200, "пробелы по краям пароля (клавиатура телефона) не мешают входу")
+
+    check_internal(port)
+    st, _ = boss.call("POST", "login", {"email": "boss@example.com", "password": "новый-пароль-упр"})
 
     print("Отчёты из iiko: только чтение")
     check(reports.from_env({"IIKO_SERVER_URL": "https://x/resto"}) is None, "без логина iiko отчёты выключены")

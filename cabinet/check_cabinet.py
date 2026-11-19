@@ -269,9 +269,116 @@ def run(port):
     st, _ = owner.call("DELETE", "r/%d/members/%d" % (rid, owner_id))
     check(st == 400, "единственного владельца не убрать")
     admin_id = next(m["id"] for m in mem["members"] if m["role"] == "admin")
+    st, _ = admin.call("POST", "r/%d/members/%d/reset" % (rid, owner_id))
+    check(st == 403, "администратор не выдаёт ссылки входа")
+    st, rs = owner.call("POST", "r/%d/members/%d/reset" % (rid, admin_id))
+    check(st == 200 and "#invite=" in rs["invite_link"], "владелец выдал администратору новую ссылку входа")
+    st, inv = stranger.call("GET", "invite?token=" + token_of(rs["invite_link"]))
+    check(st == 200 and inv["role"] == "reset" and inv["user_exists"], "ссылка входа читается как «новый пароль»")
+    st, _ = stranger.call("POST", "invite/accept", {"token": token_of(rs["invite_link"]), "password": "short"})
+    check(st == 400, "короткий новый пароль не принимается")
+    st, _ = stranger.call("POST", "invite/accept", {"token": token_of(rs["invite_link"]), "password": "новый-пароль-админа"})
+    st2, _ = admin.call("GET", "me")
+    st3, _ = Client(port).call("POST", "login", {"email": "admin@example.com", "password": "пароль-админа"})
+    check(st == 200 and st2 == 401 and st3 == 401, "новый пароль задан, старый не подходит, прежние входы закрыты")
+    st, _ = admin.call("POST", "login", {"email": "admin@example.com", "password": "новый-пароль-админа"})
+    st2, mem2 = owner.call("GET", "r/%d" % rid)
+    check(st == 200 and [m["role"] for m in mem2["members"] if m["id"] == admin_id] == ["admin"], "роль в ресторане не изменилась")
+    st, _ = owner.call("POST", "r/%d/members/%d/reset" % (rid2, admin_id))
+    check(st == 403, "в чужом ресторане ссылки не выдать")
+    andrey_id = me_id(andrey)
+    store.run("INSERT INTO members (user_id, restaurant_id, role) VALUES (?, ?, 'admin')", andrey_id, rid)
+    st, _ = owner.call("POST", "r/%d/members/%d/reset" % (rid, andrey_id))
+    check(st == 403, "владелец не сбрасывает пароль администратору сервиса")
+    store.run("DELETE FROM members WHERE user_id = ? AND restaurant_id = ?", andrey_id, rid)
     st, _ = owner.call("DELETE", "r/%d/members/%d" % (rid, admin_id))
     st, _ = admin.call("GET", "r/%d" % rid)
     check(st == 403, "убранный администратор теряет доступ")
+    check_staff_access(andrey, owner)
+
+
+def me_id(client):
+    return client.call("GET", "me")[1]["user"]["id"]
+
+
+class FakeStaff:
+    """Подставная служба кабинета сотрудников (шеф, бармен, управляющий): адреса /internal/ с общим секретом."""
+    def __init__(self, prefix):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        me = self
+        self.prefix, self.calls = prefix, []
+        self.users = [{"email": "chef@example.com", "name": "Шеф", "created": 1, "owner": True, "seen": 1700000000}]
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.go()
+
+            def do_POST(self):
+                self.go()
+
+            def go(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n)) if n else None
+                me.calls.append((self.command, self.path, body, self.headers.get("X-Access-Internal")))
+                code, out = 200, {"ok": True}
+                if self.headers.get("X-Access-Internal") != cabinet.ACCESS_TOKEN or not self.path.startswith(me.prefix + "/"):
+                    code, out = 404, {"error": "Нет такой страницы."}
+                elif self.path == me.prefix + "/internal/users":
+                    out = {"users": me.users, "invites": []}
+                elif self.path == me.prefix + "/internal/invite":
+                    out = {"link": body["base"] + me.prefix + "/#invite=abc", "days": 7}
+                elif self.path == me.prefix + "/internal/remove" and body["email"] == "chef@example.com":
+                    code, out = 400, {"error": "Это владелец кабинета: его доступ не убирается."}
+                data = json.dumps(out).encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d%s" % (self.srv.server_address[1], prefix)
+
+
+def check_staff_access(andrey, owner):
+    print("Доступ: кабинеты сотрудников (шеф, бармен, управляющий)")
+    saved = (cabinet.ACCESS_TOKEN, list(cabinet.STAFF_CABINETS))
+    chef_srv = FakeStaff("/chef")
+    cabinet.ACCESS_TOKEN = ""
+    cabinet.STAFF_CABINETS = [("chef", "Шеф-повар", "/chef/", chef_srv.url),
+                              ("bar", "Старший бармен", "/bar/", "http://127.0.0.1:1/bar"),
+                              ("manager", "Управляющий", "/manager/", chef_srv.url.replace("/chef", "/manager"))]
+    st, _ = owner.call("GET", "access")
+    check(st == 404, "владельцу ресторана раздел не виден (только администратору сервиса)")
+    st, r = andrey.call("GET", "access")
+    check(st == 200 and all(c["error"] for c in r["cabinets"]) and not chef_srv.calls, "без секрета на сервере — понятная надпись, никуда не ходим")
+    cabinet.ACCESS_TOKEN = "access-test-token"
+    st, r = andrey.call("GET", "access")
+    cab = {c["key"]: c for c in r["cabinets"]}
+    check(st == 200 and cab["chef"]["users"][0]["email"] == "chef@example.com" and not cab["chef"]["error"],
+          "кабинет шефа: кто входит")
+    check(cab["bar"]["error"] and "не отвечает" in cab["bar"]["error"], "кабинет бармена не отвечает — так и написано, остальное работает")
+    check(cab["manager"]["error"] and "обновился" in cab["manager"]["error"], "старая служба без /internal/ — «ещё не обновился»")
+    check(all(c[3] == "access-test-token" for c in chef_srv.calls), "к службе ходим с общим секретом")
+    st, r = andrey.call("POST", "access/chef/invite", {"email": "Sous@Example.com", "name": "Су-шеф"})
+    check(st == 200 and "/chef/#invite=" in r["link"], "приглашение в кабинет шефа")
+    last = chef_srv.calls[-1]
+    check(last[1] == "/chef/internal/invite" and last[2]["email"] == "sous@example.com" and last[2]["by"] == "andrey@example.com",
+          "служба шефа получила почту и кто выдал")
+    st, r = andrey.call("POST", "access/chef/remove", {"email": "chef@example.com"})
+    check(st == 400 and "владелец" in r["error"], "ответ службы («владельца не убрать») виден в кабинете")
+    st, _ = andrey.call("POST", "access/chef/remove", {"email": "cook@example.com"}, csrf=False)
+    check(st == 403, "без заголовка X-Cabinet не менять")
+    st, _ = andrey.call("POST", "access/kassa/invite", {"email": "a@example.com"})
+    st2, _ = andrey.call("POST", "access/chef/drop", {"email": "a@example.com"})
+    check(st == 404 and st2 == 404, "только известные кабинеты и действия")
+    st, _ = owner.call("POST", "access/chef/invite", {"email": "a@example.com"})
+    check(st == 404, "владелец ресторана доступы сотрудников не меняет")
+    chef_srv.srv.shutdown()
+    cabinet.ACCESS_TOKEN, cabinet.STAFF_CABINETS = saved[0], saved[1]
 
 
 class FakeIiko:

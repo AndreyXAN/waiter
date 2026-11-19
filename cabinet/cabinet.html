@@ -128,7 +128,7 @@
 <script>
 "use strict";
 const API = "/cabinet/api/";
-const ROLE = { owner: "владелец", admin: "администратор", super: "администратор сервиса" };
+const ROLE = { owner: "владелец", admin: "администратор", super: "администратор сервиса", reset: "новая ссылка входа" };
 const app = document.getElementById("app");
 let me = null, cur = null, tab = "overview", tablesCache = [];
 
@@ -205,6 +205,14 @@ async function showInvite(token) {
   let inv;
   try { inv = await api("GET", "invite?token=" + encodeURIComponent(token)); }
   catch (e) { history.replaceState(null, "", location.pathname); app.innerHTML = `<div class="card narrow"><h1>Приглашение</h1><p class="bad">${esc(e.message)}</p><a class="btn" href="./">Вход</a></div>`; return; }
+  if (inv.role === "reset") {
+    app.innerHTML = `<div class="card narrow"><h1>Новый пароль</h1>
+      <p>Задайте новый пароль для входа в кабинет${inv.restaurant ? ` ресторана «${esc(inv.restaurant)}»` : ""}.</p><p class="muted">Почта: <b>${esc(inv.email)}</b></p>
+      <form id="af" class="list">
+        <label>Новый пароль (не меньше 8 символов)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>
+        <button class="primary">Сохранить и войти</button>
+      </form><p class="muted">На других устройствах кабинет попросит войти заново.</p></div>`;
+  } else {
   const what = inv.role === "super" ? "администратором сервиса"
              : `${inv.role === "owner" ? "владельцем" : "администратором"} ресторана «${esc(inv.restaurant)}»`;
   app.innerHTML = `<div class="card narrow"><h1>Приглашение</h1>
@@ -217,6 +225,7 @@ async function showInvite(token) {
            <label>Придумайте пароль (не меньше 8 символов)<input name="password" type="password" autocomplete="new-password" minlength="8" required></label>`}
       <button class="primary">Принять приглашение</button>
     </form></div>`;
+  }
   document.getElementById("af").onsubmit = async ev => {
     ev.preventDefault();
     try {
@@ -901,15 +910,18 @@ async function people(pane) {
   const owner = ["owner", "super"].includes(cur.restaurant.role);
   pane.innerHTML = `<div class="card"><h2>Кто управляет рестораном</h2><div class="list">
       ${cur.members.map(m => `<div class="item"><div class="grow"><b>${esc(m.name || m.email)}</b><div class="muted">${esc(m.email)} · ${esc(ROLE[m.role])}</div></div>
+        ${owner && m.id !== me.user.id ? `<button class="small" data-rs="${m.id}" data-em="${esc(m.email)}">Новая ссылка входа</button>` : ""}
         ${owner && m.id !== me.user.id || m.id === me.user.id && m.role !== "owner" ? `<button class="small danger" data-rm="${m.id}">${m.id === me.user.id ? "Выйти из ресторана" : "Убрать"}</button>` : ""}</div>`).join("") || `<p class="muted">Пока никого.</p>`}
     </div></div>
     ${owner ? `<div class="card"><h2>Пригласить</h2>
       <form id="inv" class="row"><label>Почта<input name="email" type="email" required></label>
       <label>Роль<select name="role"><option value="admin">администратор</option><option value="owner">владелец</option></select></label>
       <button class="primary">Получить ссылку</button></form>
-      <p class="muted">Администратор настраивает столы, официантов и меню. Владелец ещё и приглашает людей.</p>
+      <p class="muted">Администратор настраивает столы, официантов и меню. Владелец ещё и приглашает людей.
+        Забыл пароль — «Новая ссылка входа»: по ней человек задаёт новый пароль, почта остаётся та же.</p>
       ${cur.invites.length ? `<div class="list">${cur.invites.map(i => `<div class="item"><div class="grow">${esc(i.email)} <span class="muted">· ${esc(ROLE[i.role])} · ждёт ответа</span></div>
-        <button class="small" data-ci="${i.id}">Отменить</button></div>`).join("")}</div>` : ""}</div>` : ""}`;
+        <button class="small" data-ci="${i.id}">Отменить</button></div>`).join("")}</div>` : ""}</div>` : ""}
+    ${me.user.is_super ? `<div id="staffacc" class="list"><div class="card"><h2>Кабинеты сотрудников</h2><p class="muted">Загружаю…</p></div></div>` : ""}`;
   pane.querySelectorAll("[data-rm]").forEach(b => b.onclick = async () => {
     if (!confirm("Убрать доступ к ресторану?")) return;
     try { await api("DELETE", R() + "/members/" + b.dataset.rm);
@@ -918,12 +930,59 @@ async function people(pane) {
   pane.querySelectorAll("[data-ci]").forEach(b => b.onclick = async () => {
     try { await api("DELETE", R() + "/invites/" + b.dataset.ci); reload(); } catch (e) { fail(e); }
   });
+  pane.querySelectorAll("[data-rs]").forEach(b => b.onclick = async () => {
+    try { const r = await api("POST", R() + "/members/" + b.dataset.rs + "/reset"); await reload();
+          showSecret("Новая ссылка входа", r.invite_link, `Отправьте ссылку человеку (${esc(b.dataset.em)}). По ней он задаст новый пароль; старый перестанет работать, когда он это сделает. Ссылка одноразовая и действует 7 дней.`); } catch (e) { fail(e); }
+  });
+  if (me.user.is_super) staffAccess(document.getElementById("staffacc"));
   const inv = document.getElementById("inv");
   if (inv) inv.onsubmit = async ev => {
     ev.preventDefault();
     try { const r = await api("POST", R() + "/invites", fdata(ev.target)); await reload();
           showSecret("Ссылка-приглашение", r.invite_link, "Отправьте ссылку этому человеку. Она одноразовая и действует 7 дней."); } catch (e) { fail(e); }
   };
+}
+
+// ---------- доступ к кабинетам сотрудников (шеф, бармен, управляющий): только администратор сервиса
+function day(ts) { return ts ? new Date(ts * 1000).toLocaleDateString("ru-RU") : ""; }
+async function staffAccess(box) {
+  if (!box) return;
+  let data;
+  try { data = await api("GET", "access"); }
+  catch (e) { box.innerHTML = `<div class="card"><h2>Кабинеты сотрудников</h2><p class="bad">${esc(e.message)}</p></div>`; return; }
+  box.innerHTML = data.cabinets.map(c => `<div class="card"><h2>${esc(c.title)} · <a href="${esc(c.path)}" target="_blank" rel="noopener" style="text-transform:none;color:var(--accent-ink)">${esc(c.path)}</a></h2>
+    ${c.error ? `<p class="muted">Сейчас недоступно: ${esc(c.error)}.</p>` : `<div class="list">
+      ${c.users.map(u => `<div class="item"><div class="grow"><b>${esc(u.name || u.email)}</b>${u.owner ? ` <span class="muted">· владелец кабинета</span>` : ""}
+          <div class="muted">${esc(u.email)}${u.seen ? ` · входил ${day(u.seen)}` : ""}</div></div>
+        <button class="small" data-sk="${c.key}" data-sa="invite" data-se="${esc(u.email)}" data-sn="${esc(u.name)}">Новая ссылка входа</button>
+        ${u.owner ? "" : `<button class="small danger" data-sk="${c.key}" data-sa="remove" data-se="${esc(u.email)}">Убрать</button>`}</div>`).join("")
+        || `<p class="muted">Пока никого.</p>`}
+      ${c.invites.map(i => `<div class="item"><div class="grow">${esc(i.email)} <span class="muted">· ${i.user ? "новая ссылка входа" : "приглашение"} ждёт ответа до ${day(i.expires)}</span></div>
+        <button class="small" data-sk="${c.key}" data-sa="cancel" data-se="${esc(i.email)}">Отменить</button></div>`).join("")}
+      </div>
+      <form class="row" data-sf="${c.key}"><label>Почта<input name="email" type="email" required></label>
+        <label>Имя<input name="name" maxlength="100" placeholder="необязательно"></label>
+        <button class="primary">Пригласить</button></form>`}
+    </div>`).join("") + `<p class="muted">Ссылка входа одноразовая, действует 7 дней. Новому человеку это приглашение; тому, кто уже есть и забыл пароль, —
+    новая ссылка: по ней он задаёт пароль заново, почта та же. «Убрать» закрывает вход сразу на всех устройствах.
+    Владелец кабинета (вошёл первым) задаёт учётку iiko для накладных; его доступ не убирается.</p>`;
+  const done = (c, r, email) => showSecret("Ссылка входа: " + c.title.toLowerCase(), r.link,
+    `Отправьте ссылку ${esc(email)}. Она одноразовая и действует ${r.days || 7} дней.`);
+  box.querySelectorAll("[data-sk]").forEach(b => b.onclick = async () => {
+    const c = data.cabinets.find(x => x.key === b.dataset.sk), act = b.dataset.sa, email = b.dataset.se;
+    if (act === "remove" && !confirm(`Убрать доступ ${email} к кабинету «${c.title}»?`)) return;
+    try {
+      const r = await api("POST", "access/" + c.key + "/" + act, { email, name: b.dataset.sn || "" });
+      await staffAccess(box);
+      if (act === "invite") done(c, r, email);
+    } catch (e) { fail(e); }
+  });
+  box.querySelectorAll("[data-sf]").forEach(f => f.onsubmit = async ev => {
+    ev.preventDefault();
+    const c = data.cabinets.find(x => x.key === f.dataset.sf), body = fdata(f);
+    try { const r = await api("POST", "access/" + c.key + "/invite", body); await staffAccess(box); done(c, r, body.email); }
+    catch (e) { fail(e); }
+  });
 }
 
 // ---------------------------------------------------------------- «Показать пароль»

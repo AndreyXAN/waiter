@@ -500,6 +500,68 @@ def names_of(r):
     return [i["name"] for g in r.get("groups", []) for i in g["items"]]
 
 
+def internal(port, method, what, body=None, token="wrong-token", fwd=False):
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    h = {"Content-Type": "application/json"}
+    if token:
+        h["X-Access-Internal"] = token
+    if fwd:
+        h["X-Forwarded-For"] = "1.2.3.4"
+    c.request(method, chef.PREFIX + "/internal/" + what, body=json.dumps(body).encode() if body is not None else None, headers=h)
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    try:
+        return r.status, json.loads(data)
+    except ValueError:
+        return r.status, data
+
+
+def check_internal(port):
+    """Кабинет ресторана управляет входом сюда: /internal/ только с этой машины и с общим секретом."""
+    print("Доступ из кабинета ресторана")
+    chef.ACCESS_TOKEN = ""
+    st, _ = internal(port, "GET", "users")
+    check(st == 404, "без настроенного секрета адреса /internal/ нет")
+    chef.ACCESS_TOKEN = "секрет-доступа".encode().hex()
+    tok = chef.ACCESS_TOKEN
+    st, _ = internal(port, "GET", "users", token="other-token")
+    st2, _ = internal(port, "GET", "users", token=tok, fwd=True)
+    check(st == 404 and st2 == 404, "чужой секрет и запрос через Caddy (X-Forwarded-For) не пускают")
+    st, r = internal(port, "GET", "users", token=tok)
+    check(st == 200 and [(u["email"], u["owner"]) for u in r["users"]] == [("chef@example.com", True)] and r["users"][0]["seen"]
+          and "pw_hash" not in json.dumps(r), "список: кто входит, владелец, когда входил; без паролей")
+    st, r = internal(port, "POST", "invite", {"email": "Sous@Example.com", "name": "Су-шеф", "base": "https://embiant.ru"}, token=tok)
+    check(st == 200 and r["link"].startswith("https://embiant.ru" + chef.PREFIX + "/#invite=") and r["days"] == chef.INVITE_DAYS,
+          "приглашение нового человека")
+    st, r2 = internal(port, "GET", "users", token=tok)
+    check([(i["email"], i["user"]) for i in r2["invites"]] == [("sous@example.com", False)], "приглашение ждёт ответа")
+    st, _ = internal(port, "POST", "cancel", {"email": "sous@example.com"}, token=tok)
+    st2, r2 = internal(port, "GET", "users", token=tok)
+    check(st == 200 and not r2["invites"] and Client(port).call("GET", "invite?token=" + r["link"].split("=")[1])[0] == 404,
+          "приглашение отменено")
+    st, r = internal(port, "POST", "invite", {"email": "chef@example.com"}, token=tok)
+    token = r["link"].split("#invite=")[1]
+    who = Client(port)
+    st, _ = who.call("POST", "invite/accept", {"token": token, "name": "Ольга", "password": "новый-пароль-шефа"})
+    st2, me = who.call("GET", "me")
+    check(st == 200 and st2 == 200 and me["owner"], "владелец забыл пароль: новая ссылка входа, он остаётся владельцем")
+    st, _ = who.call("POST", "logout")
+    st, _ = who.call("POST", "login", {"email": "chef@example.com", "password": "очень-надёжный-1"})
+    st2, _ = who.call("POST", "login", {"email": "chef@example.com", "password": "новый-пароль-шефа"})
+    check(st == 401 and st2 == 200, "старый пароль больше не подходит, новый подходит")
+    st, r = internal(port, "POST", "remove", {"email": "chef@example.com"}, token=tok)
+    check(st == 400 and chef.db.one("SELECT 1 FROM users WHERE email = 'chef@example.com'"), "доступ владельца не убирается")
+    st, r = internal(port, "POST", "invite", {"email": "cook2@example.com"}, token=tok)
+    other = Client(port)
+    other.call("POST", "invite/accept", {"token": r["link"].split("#invite=")[1], "name": "Повар", "password": "пароль-повара-2"})
+    check(other.call("GET", "me")[0] == 200, "приглашённый вошёл")
+    st, r = internal(port, "POST", "remove", {"email": "cook2@example.com"}, token=tok)
+    check(st == 200 and r["user"] and other.call("GET", "me")[0] == 401, "убрать доступ: вход закрыт сразу")
+    st, _ = internal(port, "POST", "invite", {"email": "не почта"}, token=tok)
+    check(st == 400, "кривая почта не принимается")
+
+
 def run(port, tmp=None):
     db = chef.db
     boss, stranger = Client(port), Client(port)
@@ -532,6 +594,8 @@ def run(port, tmp=None):
     check(st == 401, "неверный пароль не пускает")
     st, _ = boss.call("POST", "login", {"email": "CHEF@example.com ", "password": " очень-надёжный-1 "})
     check(st == 200, "вход по почте и паролю, пробелы по краям не мешают")
+
+    check_internal(port)
 
     print("iiko: только чтение")
     check(stock.from_env({"IIKO_SERVER_URL": "https://x/resto"}) is None, "без логина iiko остатки выключены")

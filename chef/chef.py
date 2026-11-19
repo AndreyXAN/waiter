@@ -62,6 +62,9 @@ COOKIE = ROLE + "_session"
 # бармен впервые входит почтой и паролем владельца кабинета шефа (у Андрея нет доступа к серверу для приглашения):
 # пока в кабинете бара никого нет, его база кабинета шефа читается (только чтение) для этого одного входа
 CHEF_DB = os.environ.get("CHEF_OWNER_DB", "/var/lib/waiter/chef/chef.db")
+# кабинет ресторана (экран «Доступ» у администратора сервиса) управляет входом сюда: только с этой машины, с общим секретом
+# из /etc/waiter/access-internal.env (его создаёт и подключает службам waiter-deploy.sh, setup_access)
+ACCESS_TOKEN = os.environ.get("ACCESS_INTERNAL_TOKEN", "")
 SESSION_DAYS = 90             # телефон на кухне: входить заново раз в три месяца
 INVITE_DAYS = 7
 MAX_JSON = 16 * 1024
@@ -399,6 +402,20 @@ def first_from_chef(email, password):
     db.run("INSERT OR IGNORE INTO users (email, name, pw_hash, created) VALUES (?, ?, ?, ?)", row[0], row[1], row[2], int(time.time()))
     log("Первый вход: владелец кабинета шефа стал владельцем кабинета", row[0])
     return db.one("SELECT * FROM users WHERE email = ?", email)
+
+
+def access_list(d, session_days):
+    """Кто входит в кабинет и кто ещё не принял приглашение: для экрана «Доступ» кабинета ресторана. Без паролей и ссылок."""
+    first = d.all("SELECT MIN(id) AS id FROM users")[0]["id"]
+    users = d.all("SELECT u.id, u.email, u.name, u.created, (SELECT MAX(expires) FROM sessions s WHERE s.user_id = u.id) AS last "
+                  "FROM users u ORDER BY u.id")
+    out = [{"email": u["email"], "name": u["name"], "created": u["created"], "owner": u["id"] == first,
+            "seen": u["last"] - session_days * 86400 if u["last"] else None} for u in users]
+    known = {u["email"] for u in users}
+    invites = [{"email": i["email"], "name": i["name"], "expires": i["expires"], "user": i["email"] in known}
+               for i in d.all("SELECT email, name, MAX(expires) AS expires FROM invites WHERE used IS NULL AND expires > ? "
+                              "GROUP BY email ORDER BY email", int(time.time()))]
+    return {"users": out, "invites": invites}
 
 
 def is_owner(user):
@@ -1071,6 +1088,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(HTTPStatus.OK, {"ok": True})
             if method == "GET" and path.startswith(PREFIX + "/p/") and invoice is not None:
                 return self.shared(path[len(PREFIX + "/p/"):].strip("/").split("/"))
+            if path.startswith(PREFIX + "/internal/"):
+                return self.internal(method, path[len(PREFIX + "/internal/"):].strip("/"))
             need(path.startswith(PREFIX + "/api/"), "Нет такой страницы.", HTTPStatus.NOT_FOUND)
             if method != "GET":
                 # защита от подделки запросов с чужих сайтов: такой заголовок чужая страница поставить не может
@@ -1084,6 +1103,37 @@ class Handler(BaseHTTPRequestHandler):
             import traceback
             traceback.print_exc()
             return self.send(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Ошибка на сервере. Попробуйте ещё раз."})
+
+    def internal(self, method, what):
+        """Для кабинета ресторана (экран «Доступ»): кто входит сюда, приглашения, новая ссылка входа, убрать доступ.
+        Только прямо с этой машины (не через Caddy) и только с общим секретом ACCESS_INTERNAL_TOKEN."""
+        need(ACCESS_TOKEN and not self.headers.get("X-Forwarded-For") and self.client_address[0] == "127.0.0.1"
+             and hmac.compare_digest(self.headers.get("X-Access-Internal", ""), ACCESS_TOKEN),
+             "Нет такой страницы.", HTTPStatus.NOT_FOUND)
+        if what == "users" and method == "GET":
+            return self.send(HTTPStatus.OK, access_list(db, SESSION_DAYS))
+        body = self.json_body() if method == "POST" else {}
+        email = str(body.get("email") or "").strip().lower()[:200]
+        by = str(body.get("by") or "")[:200]
+        if what == "invite" and method == "POST":
+            need(EMAIL_RE.match(email), "Укажите почту.")
+            base = str(body.get("base") or "")      # адрес, по которому открыт кабинет ресторана, если PUBLIC_URL не задан
+            base = base if re.fullmatch(r"https?://[A-Za-z0-9.\-:]{1,200}", base) else "http://%s:%d" % (HOST, PORT)
+            token = db.invite(email, str(body.get("name") or "").strip()[:100])
+            log("Ссылка входа из кабинета ресторана: %s (выдал %s)" % (email, by))
+            return self.send(HTTPStatus.OK, {"link": "%s%s/#invite=%s" % ((PUBLIC_URL or base).rstrip("/"), PREFIX, token),
+                                             "days": INVITE_DAYS})
+        if what == "cancel" and method == "POST":      # отменить неиспользованные ссылки входа, сам доступ не трогая
+            db.run("UPDATE invites SET used = ? WHERE email = ? AND used IS NULL", int(time.time()), email)
+            log("Ссылки входа отменены из кабинета ресторана: %s (%s)" % (email, by))
+            return self.send(HTTPStatus.OK, {"ok": True})
+        if what == "remove" and method == "POST":
+            u = db.one("SELECT id FROM users WHERE email = ?", email)
+            need(not (u and is_owner(u)), "Это владелец кабинета: его доступ не убирается. Забыл пароль — «Новая ссылка входа».")
+            gone = db.remove(email)
+            log("Доступ убран из кабинета ресторана: %s (убрал %s)" % (email, by))
+            return self.send(HTTPStatus.OK, {"ok": True, "user": gone})
+        raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api(self, method, what):
         if what == "login" and method == "POST":
