@@ -353,9 +353,23 @@ def merge(sheets):
         kinds.append(last)
     nxt = next((k for k in kinds if k), "doc")
     kinds = [k or nxt for k in kinds]            # лист без шапки — продолжение соседнего
+    doc_nums = {norm(s["number"]) for s, k in zip(sheets, kinds) if k == "doc" and s["number"]}
+    for i, s in enumerate(sheets):
+        # второй лист УПД модель иногда зовёт «счётом» (на нём «Счёт-фактура №»): без своего номера или с номером УПД
+        # это продолжение УПД, а не счёт на оплату; иначе его строки пропали бы как «счёт для сверки»
+        if kinds[i] == "bill" and doc_nums and (not s["number"] or norm(s["number"]) in doc_nums):
+            kinds[i] = "doc"
     doc = pack([s for s, k in zip(sheets, kinds) if k == "doc"]) if "doc" in kinds else None
     bill = pack([s for s, k in zip(sheets, kinds) if k == "bill"]) if "bill" in kinds else None
     main, other, notes, warns = doc or bill, bill if doc else None, [], []
+    if doc and bill and bill["rows"] and doc["rows"]:
+        seen_names = {norm(r["name"])[:14] for r in doc["rows"]}
+        same = sum(1 for r in bill["rows"] if norm(r["name"])[:14] in seen_names)
+        if same * 2 < min(len(bill["rows"]), len(doc["rows"])):     # «счёт» про другие товары — это не копия, а ещё лист той же поставки
+            doc = pack([s for s, k in zip(sheets, kinds) if k == "doc"] + [s for s, k in zip(sheets, kinds) if k == "bill"])
+            doc["kind"] = doc["kind"] or "упд"
+            main, other, bill = doc, None, None
+            warns.append("Один из листов похож на счёт, но товары в нём другие: его строки добавлены к накладной. Проверьте, нет ли повторов.")
     if doc and bill:
         if not doc["complete"] and bill["complete"]:
             main, other = bill, doc

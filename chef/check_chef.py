@@ -931,6 +931,14 @@ def check_invoices(boss, stranger, fake):
     check(invoice.table_sheet("ТЕКСТ ЛИСТА:\nпросто текст") is None, "нет таблицы с товарами: запасной разбор молчит")
     twice = invoice.merge([invoice.parse_sheet(UPD, UPD), invoice.parse_sheet(UPD, UPD)])
     check(len(twice["rows"]) == 3, "один лист, снятый дважды, строки не двоит")
+    head, tail = invoice.parse_sheet(UPD.replace("\n3 | 503 |", "\n#3 | 503 |"), UPD), invoice.parse_sheet(UPD_TAIL, UPD_TAIL)
+    head["rows"] = head["rows"][:2]
+    tail["kind"] = "счёт"                       # второй лист УПД модель назвала «счётом»: на нём «Счёт-фактура №»
+    two = invoice.merge([head, tail])
+    check(len(two["rows"]) == 3 and two["kind"] == "упд" and not two["warns"], "второй лист УПД, названный «счётом», не теряется")
+    tail["number"] = "77"
+    two = invoice.merge([head, tail])
+    check(len(two["rows"]) == 3 and "другие" in two["warns"][0], "«счёт» с другими товарами: строки не теряются, шефу предупреждение")
     check(invoice.merge([]) is None, "без листов накладной нет")
 
     print("Накладные по фото: экран шефа")
@@ -955,6 +963,8 @@ def check_invoices(boss, stranger, fake):
     v = r.get("view") or {}
     check(r["state"] == "draft" and r["pages"] == 2 and v.get("kind") == "УПД" and v.get("number") == "УПД-9", "два листа прочитаны в один приход")
     check(ocr.models == ["table", "table"], "лист, где всё сошлось, читается одним проходом")
+    check([(x["n"], x["rows"], x["kind"]) for x in r["sheets"]] == [(1, 3, "Счёт на оплату"), (2, 3, "УПД")],
+          "на экране видно, что дал каждый лист")
     check(v["supplier"] == "ИП Рыбак" and v["supplier_how"] == "guess" and "ООО Молоко" in v["vendors"], "поставщик iiko подобран по названию и помечен")
     rows = {x["i"]: x for x in v["rows"]}
     check(rows[0]["product"] == "Судак" and rows[0]["how"] == "guess" and rows[0]["price"] == 550.0, "товар подобран по названию, цена с НДС")

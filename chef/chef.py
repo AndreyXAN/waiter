@@ -486,7 +486,7 @@ def invoice_out(inv):
     d = inv["data"]
     stale = inv["state"] == "reading" and time.time() - d.get("started", 0) > READ_STALE
     out = {"id": inv["id"], "ts": inv["ts"], "state": "error" if stale else inv["state"], "pages": inv["pages"],
-           "progress": d.get("progress", ""), "via": d.get("via", ""),
+           "progress": d.get("progress", ""), "via": d.get("via", ""), "sheets": d.get("sheets") or [],
            "error": "Чтение прервалось. Нажмите «Прочитать ещё раз»." if stale else d.get("error", "")}
     if inv["state"] in ("draft", "ready"):
         out["view"] = invoice_view(inv)
@@ -504,7 +504,7 @@ def read_invoice(iid):
     inv = db.invoice(iid)
     data = inv["data"]
     try:
-        sheets, via, problems = [], [], []
+        sheets, via, problems, info = [], [], [], []
         for n in range(1, inv["pages"] + 1):
             data["progress"] = "Читаю лист %d из %d…" % (n, inv["pages"])
             db.save_invoice(iid, data)
@@ -515,8 +515,12 @@ def read_invoice(iid):
                 sheet, how = reader().read_page(image)
                 sheets.append(sheet)
                 via.append(how)
+                info.append({"n": n, "rows": len(sheet["rows"]), "kind": invoice.KIND_NAMES.get(sheet["kind"], ""),
+                             "number": sheet["number"], "how": how,
+                             "sum": round(sum(r["gross"] or 0 for r in sheet["rows"]), 2)})
             except invoice.ReadError as e:
                 problems.append("Лист %d: %s" % (n, e))
+                info.append({"n": n, "error": str(e)[:300]})
             finally:           # что вернули распознавание и модель — рядом с фото, чтобы разобрать сбой чтения
                 trace = getattr(reader(), "trace", None)
                 if trace:
@@ -528,7 +532,7 @@ def read_invoice(iid):
             db.save_invoice(iid, data, state="error")
             return
         doc["warns"] = problems + doc["warns"]
-        data.update(doc=doc, edits={}, via="; ".join(sorted(set(via))), error="", progress="")
+        data.update(doc=doc, edits={}, via="; ".join(sorted(set(via))), sheets=info, error="", progress="")
         db.save_invoice(iid, data, state="draft", supplier=doc["supplier"], number=doc["number"], doc_date=doc["date"],
                         total=round(sum(r["gross"] or 0 for r in doc["rows"]), 2))
         log("Накладная %d прочитана: %d строк, %s" % (iid, len(doc["rows"]), data["via"]))
@@ -1262,7 +1266,7 @@ class Handler(BaseHTTPRequestHandler):
         if what == "invoice/read":
             inv = self.the_invoice(body.get("id"))
             stale = inv["state"] == "reading" and time.time() - inv["data"].get("started", 0) > READ_STALE
-            need(inv["state"] in ("new", "error") or stale, "Эта накладная уже прочитана.", HTTPStatus.CONFLICT)
+            need(inv["state"] in ("new", "error", "draft") or stale, "Эта накладная уже готова: верните её на правку.", HTTPStatus.CONFLICT)
             need(inv["pages"] > 0, "Сначала сфотографируйте хотя бы один лист.")
             need(reader().enabled(), "Чтение накладных на сервере не настроено: нет ключей ИИ.")
             db.save_invoice(inv["id"], dict(inv["data"], started=time.time(), progress="Читаю…", error=""), state="reading")
@@ -1334,7 +1338,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def api_invoice_page(self, iid, n, copy):
         """Фото одного листа: сначала как снято (хранится), затем уменьшенная копия для распознавания."""
-        inv = self.the_invoice(iid, "new", "error")
+        inv = self.the_invoice(iid, "new", "error", "draft")
         need(n.isdigit() and 1 <= int(n) <= invoice.MAX_PAGES, "Не больше %d листов в одной накладной." % invoice.MAX_PAGES)
         need(int(n) <= inv["pages"] + 1, "Листы добавляются по порядку.")
         kind = invoice.mime_of(self.raw)
