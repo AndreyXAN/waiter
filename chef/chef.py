@@ -504,7 +504,7 @@ def read_invoice(iid):
     inv = db.invoice(iid)
     data = inv["data"]
     try:
-        sheets, via, problems, info = [], [], [], []
+        sheets, via, problems, info, hint = [], [], [], [], None
         for n in range(1, inv["pages"] + 1):
             data["progress"] = "Читаю лист %d из %d…" % (n, inv["pages"])
             db.save_invoice(iid, data)
@@ -512,7 +512,7 @@ def read_invoice(iid):
             with open(path if os.path.exists(path) else photo_path(iid, n), "rb") as f:
                 image = f.read()
             try:
-                sheet, how = reader().read_page(image)
+                sheet, how = reader().read_page(image, hint)
                 sheets.append(sheet)
                 via.append(how)
                 info.append({"n": n, "rows": len(sheet["rows"]), "kind": invoice.KIND_NAMES.get(sheet["kind"], ""),
@@ -522,6 +522,7 @@ def read_invoice(iid):
                 problems.append("Лист %d: %s" % (n, e))
                 info.append({"n": n, "error": str(e)[:300]})
             finally:           # что вернули распознавание и модель — рядом с фото, чтобы разобрать сбой чтения
+                hint = getattr(reader(), "hint", None) or hint      # колонки таблицы — для следующего листа без шапки
                 trace = getattr(reader(), "trace", None)
                 if trace:
                     with open(photo_path(iid, n) + ".txt", "w", encoding="utf-8") as f:
