@@ -4996,8 +4996,43 @@ def process_request(*args):
         resp.headers["Content-Length"] = str(len(body))
         for h, v in extra.items():
             resp.headers[h] = v
+        if len(body) > BIG_BODY:
+            soft_close(a)
         return resp
     return status, [("Content-Type", ctype), ("Content-Length", str(len(body)))] + list(extra.items()), body
+
+
+BIG_BODY = 64 * 1024
+
+
+def soft_close(conn):
+    """Большой ответ (прошивка 3 МБ) не обрывать на середине.
+    websockets ждёт отправки ответа не дольше open_timeout (10 с), потом зовёт transport.abort(), и недоставленная
+    часть выбрасывается. Плата качает прошивку дольше 10 с, и загрузка обрывалась на 80-90% («Update error: Aborted»,
+    22.11.2026; повторено на копии: медленный клиент получал половину файла). Здесь abort заменяем на close():
+    asyncio сначала дошлёт всё из буфера, потом закроет соединение. Через 10 минут — обычный abort,
+    чтобы зависший клиент не держал память."""
+    tr = getattr(conn, "transport", None)
+    if tr is None or not hasattr(tr, "abort"):
+        return
+    orig = tr.abort
+
+    def hard():
+        if not tr.is_closing() or tr.get_write_buffer_size():
+            orig()
+
+    def gentle():
+        tr.abort = orig
+        try:
+            tr.close()
+            asyncio.get_running_loop().call_later(600, hard)
+        except Exception:
+            orig()
+
+    try:
+        tr.abort = gentle
+    except Exception:
+        pass
 
 
 def report_request(conn, path, headers, new_api):
