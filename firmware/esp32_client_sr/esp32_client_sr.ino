@@ -149,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 7
+#define FW_VERSION 8
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -205,7 +205,11 @@ const uint32_t SAMPLE_RATE = 16000;
 int MIC_SHIFT = 15;                       // 32-битный отсчёт микрофона -> 16 бит (меньше = громче). 14 давало перегруз
 int playVolume = 70;                      // громкость ответа, %. Команда /vol N в Serial Monitor меняет и запоминает её
 const uint32_t NO_SPEECH_MS = 6000;       // если гость так и не заговорил: ход окончен (бесплатно)
-const uint32_t END_SILENCE_MS = 800;      // столько тишины после речи = гость договорил
+const uint32_t END_SILENCE_MS = 800;
+// Прошивка 8: детектор голоса ESP-SR принимал за речь шум в комнате (в журнале «Гость говорит» при молчании,
+// сервер ничего не распознавал, Катя прощалась). Теперь начало речи засчитываем, только если звук громче
+// фона зала (noise на панели) хотя бы на SPEECH_OVER_DB. Команда /speechdb N меняет, /speechdb 0 выключает.
+float SPEECH_OVER_DB = 15;      // столько тишины после речи = гость договорил
 const uint32_t MAX_SPEECH_MS = 15000;     // самая длинная фраза
 const uint32_t BARGE_IN_MS = 400;         // столько речи гостя во время ответа = перебил
 const uint32_t REPLY_TIMEOUT_MS = 25000;  // ждём ответ сервера; отсчёт заново после каждого проигрывания
@@ -228,6 +232,10 @@ volatile int32_t gMicPeakR = 0;       // то же для второго (пра
 // шум зала: сумма квадратов отсчётов обоих микрофонов в единицах «как при MIC_SHIFT 20» (не зависит от /micshift)
 volatile float gNoiseSum = 0;
 volatile uint32_t gNoiseCnt = 0;
+// то же для проверки «это речь, а не шум»: громкость звука в «Слушаю...» против фона зала (свои счётчики,
+// чтобы не мешать замеру шума)
+volatile float gLvlSum = 0;
+volatile uint32_t gLvlCnt = 0;
 // самопроверка: задача микрофонов копирует сюда сырые отсчёты (левый, правый, левый, ...)
 int32_t *volatile gCap = nullptr;
 volatile uint32_t gCapN = 0, gCapMax = 0;
@@ -300,6 +308,8 @@ inline int16_t clamp16(int32_t v) {
 
 // ---------- Кнопка: механическая, TTP223 или встроенный сенсор ----------
 uint32_t touchBase = 0;
+uint32_t touchHitV = 0;               // показание, на котором засчитали последнее касание (пишем в журнал)
+const uint8_t TOUCH_HOLD = 10;        // столько замеров подряд (по 10 мс) выше порога = касание
 volatile bool spkOn = false;          // динамик играет: показания сенсора искажаются, не подстраиваемся
 volatile uint32_t spkOffAt = 0;
 
@@ -350,11 +360,12 @@ bool btnDown() {
   lastT = millis();
   uint32_t v = touchRead(BTN_PIN);
   static uint8_t streak = 0;
-  // касание засчитываем, только если показание выше порога 3 раза подряд (30 мс): одиночные всплески помех не в счёт
+  // касание засчитываем, только если показание выше порога TOUCH_HOLD раз подряд (100 мс): всплески помех не в счёт.
+  // Прошивка 8: было 3 раза (30 мс) — после перепайки провода сенсора плата начинала разговор сама
   bool above = v > touchBase * TOUCH_SENS;  // у ESP32-S3 при касании показание растёт
-  streak = above ? (streak < 3 ? streak + 1 : 3) : 0;
-  bool now = streak >= 3 || (last && above);
-  if (now && !last) touchedSince = millis();
+  streak = above ? (streak < TOUCH_HOLD ? streak + 1 : TOUCH_HOLD) : 0;
+  bool now = streak >= TOUCH_HOLD || (last && above);
+  if (now && !last) { touchedSince = millis(); touchHitV = v; }
   if (now && millis() - touchedSince > 4000) {
     // «касание» дольше 4 секунд — это не палец, а залипание (сдвинулся провод, вода, другое заземление):
     // принимаем текущее показание за новое «без касания», иначе плата ждёт отпускания вечно и кажется зависшей
@@ -451,6 +462,8 @@ void feedTask(void *) {
     if (pkR > gMicPeakR) gMicPeakR = pkR;
     gNoiseSum += ss;
     gNoiseCnt += n * (MIC_COUNT >= 2 ? 2 : 1);
+    gLvlSum += ss;
+    gLvlCnt += n * (MIC_COUNT >= 2 ? 2 : 1);
     int32_t *cap = gCap;
     if (cap) {
       uint32_t k = gCapN;
@@ -926,7 +939,11 @@ void startDialog() {
     beep(300, 250);
     return;
   }
-  Log.println("Начинаю разговор");
+  if (BUTTON_TYPE == 2 && touchHitV)
+    Log.printf("Начинаю разговор (касание: сенсор %u, без касания %u, порог %u)\n", (unsigned)touchHitV,
+               (unsigned)touchBase, (unsigned)(touchBase * TOUCH_SENS));
+  else Log.println("Начинаю разговор");
+  touchHitV = 0;
   noiseIdleStop();
   micStop();
   resetFlags();
@@ -965,7 +982,7 @@ bool listenTurn(bool skipBeep) {
   bool wasRunning = gMicRun;
   micStart();
   if (!skipBeep || !wasRunning) {
-    delay(60);
+    delay(150);                             // прошивка 8: было 60 мс, и хвост сигнала «говорите» попадал в запись
     afeFlush();                             // наш сигнал «говорите» в запись не попадает
   }                                         // а если гость перебил голосом, его речь уже в буфере: не трогаем
   Log.println("Слушаю...");
@@ -977,6 +994,11 @@ bool listenTurn(bool skipBeep) {
   size_t n = 0;
   bool speaking = false, userEnd = false;
   uint32_t t0 = millis(), speechStart = 0, sent = 0;
+  // громкость звука по 0,1 с (в шкале шума зала): три последних окна и самое громкое за фразу
+  float lv[3] = {-120, -120, -120}, lvMax = -120;
+  uint32_t lvAt = millis(), quietVad = 0;
+  gLvlSum = 0;
+  gLvlCnt = 0;
 
   auto push = [&](const int16_t *d, size_t cnt) {
     while (cnt > 0) {
@@ -997,6 +1019,16 @@ bool listenTurn(bool skipBeep) {
     logPump();
     if (convoActive && btnDown()) { userEnd = true; break; }
     noiseTick(!speaking);
+    if (millis() - lvAt >= 100) {
+      lvAt = millis();
+      float s = gLvlSum;
+      uint32_t c = gLvlCnt;
+      gLvlSum = 0;
+      gLvlCnt = 0;
+      float db = (c > 0 && s > 0) ? 20.0f * log10f(sqrtf(s / c) / 32768.0f) : -120.0f;
+      lv[0] = lv[1]; lv[1] = lv[2]; lv[2] = db;
+      if (speaking && db > lvMax) lvMax = db;
+    }
     afe_fetch_result_t *res = afe->fetch_with_delay(afeData, pdMS_TO_TICKS(30));
     if (!res || res->ret_value == ESP_FAIL) continue;
     uint32_t now = millis();
@@ -1006,10 +1038,21 @@ bool listenTurn(bool skipBeep) {
     }
 
     if (!speaking) {
-      if (res->vad_state == VAD_SPEECH) {
+      float loud = lv[0] > lv[1] ? lv[0] : lv[1];
+      if (lv[2] > loud) loud = lv[2];
+      bool gateOk = SPEECH_OVER_DB <= 0 || isnan(noiseDb) || loud >= noiseDb + SPEECH_OVER_DB;
+      if (res->vad_state == VAD_SPEECH && !gateOk) {
+        // детектор голоса сработал, а звук почти на уровне фона: это шум, не отправляем
+        if (quietVad++ == 0)
+          Log.printf("Похоже на шум, не на речь: громче фона на %.0f дБ (нужно %.0f). Не отправляю\n",
+                     loud - noiseDb, SPEECH_OVER_DB);
+        if (now - t0 > NO_SPEECH_MS) { Log.println("Гость молчит: ничего не отправлено"); break; }
+      } else if (res->vad_state == VAD_SPEECH) {
         speaking = true;
         speechStart = now;
-        Log.println("Гость говорит, передаю звук");
+        lvMax = loud;
+        if (isnan(noiseDb)) Log.println("Гость говорит, передаю звук");
+        else Log.printf("Гость говорит, передаю звук (громче фона на %.0f дБ)\n", loud - noiseDb);
         if (res->vad_cache_size > 0) push(res->vad_cache, res->vad_cache_size / 2);   // начало фразы
         push(res->data, res->data_size / 2);
       } else if (now - t0 > NO_SPEECH_MS) {
@@ -1019,7 +1062,8 @@ bool listenTurn(bool skipBeep) {
     } else {
       push(res->data, res->data_size / 2);
       if (res->vad_state == VAD_SILENCE) {     // AFE уже выждал END_SILENCE_MS тишины
-        Log.println("Гость договорил");
+        if (isnan(noiseDb)) Log.println("Гость договорил");
+        else Log.printf("Гость договорил (самое громкое: фон +%.0f дБ)\n", lvMax - noiseDb);
         break;
       }
       if (now - speechStart > MAX_SPEECH_MS) break;
@@ -1171,6 +1215,7 @@ void micMeter(int seconds) {
 //   /fw       — версия прошивки и состояние обновления
 //   /status   — состояние платы (связь, память, сенсор, настройки)
 //   /sens 1.2 — чувствительность сенсора;  /micshift 15 — усиление микрофона (меньше = громче)
+//   /speechdb 15 — речь засчитывается, если громче фона зала на 15 дБ (0 = не проверять)
 //   /stop     — прервать тест;  /reboot — перезагрузить плату
 //   /ota      — спросить сервер, нет ли новой прошивки
 //   любой другой текст — вопрос помощнику текстом
@@ -1242,6 +1287,16 @@ bool handleCommand(String line) {
     TOUCH_SENS = v;
     prefs.putFloat("sens", v);
     Log.printf("Сенсор: порог x%.2f, срабатывает от %u\n", TOUCH_SENS, (unsigned)(touchBase * TOUCH_SENS));
+    return true;
+  }
+  if (line.startsWith("/speechdb")) {
+    String a = line.substring(9);
+    a.trim();
+    float v = a.toFloat();
+    if (a.length() && (v < 0 || v > 40)) { Log.println("Речь громче фона: /speechdb 0...40 дБ (0 = не проверять)"); return true; }
+    if (a.length()) { SPEECH_OVER_DB = v; prefs.putFloat("spdb", v); }
+    Log.printf("Речь засчитывается, если громче фона на %.0f дБ%s (фон сейчас %.0f дБ)\n", SPEECH_OVER_DB,
+               SPEECH_OVER_DB <= 0 ? " — проверка выключена" : "", noiseDb);
     return true;
   }
   if (line.startsWith("/micshift")) {
@@ -1642,7 +1697,7 @@ String statusJson() {
   if (!isnan(noiseDb)) j += ",\"noise\":" + String(noiseDb, 1);
   j += ",\"noise_q\":" + String(noiseQuietDb, 0) + ",\"noise_l\":" + String(noiseLoudDb, 0);
   if (selfTestText.length()) { j += ",\"selftest\":"; jsonStr(j, selfTestText.c_str()); }
-  j += ",\"button\":" + String(BUTTON_TYPE) + ",\"sens\":" + String(TOUCH_SENS, 2);
+  j += ",\"button\":" + String(BUTTON_TYPE) + ",\"sens\":" + String(TOUCH_SENS, 2) + ",\"speech_db\":" + String(SPEECH_OVER_DB, 0);
   if (BUTTON_TYPE == 2) j += ",\"touch_base\":" + String(touchBase) + ",\"touch_now\":" + String(touchRead(BTN_PIN));
   j += ",\"led1\":" + String(ledPct[0]) + ",\"led2\":" + String(ledPct[1]);
   j += ",\"ota_lan\":" + String(otaLanOn ? "true" : "false") + ",\"web\":" + String(webOn ? "true" : "false");
@@ -1889,6 +1944,7 @@ void setup() {
   playVolume = prefs.getInt("vol", playVolume);
   TOUCH_SENS = prefs.getFloat("sens", TOUCH_SENS);     // меняются с панели: /sens, /micshift
   MIC_SHIFT = prefs.getInt("mshift", MIC_SHIFT);
+  SPEECH_OVER_DB = prefs.getFloat("spdb", SPEECH_OVER_DB);
   if (playVolume > 100) playVolume = 100;   // выше 100% звук обрезается и усилитель берёт лишний ток (была перезагрузка)
   autoVol = prefs.getBool("avon", autoVol);
   volQuiet = prefs.getInt("vmin", volQuiet);

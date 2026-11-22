@@ -2986,7 +2986,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 DEVLOG_DIR = os.path.join(DATA_DIR, "device_logs")     # журнал плат: один файл на день
 DEV_LOG_KEEP = 500                                     # столько последних строк каждой платы держим в памяти
 DEV_CMD_RE = re.compile(r"^/(status|tone|touch|say|fw|ota|stop|reboot|mic( \d{1,3})?|vol \d{1,3}"
-                        r"|sens \d(\.\d{1,3})?|micshift \d{1,2}|selftest|noise|autovol (on|off)|volmin \d{1,3}"
+                        r"|sens \d(\.\d{1,3})?|micshift \d{1,2}|speechdb( \d{1,2}(\.\d)?)?|selftest|noise|autovol (on|off)|volmin \d{1,3}"
                         r"|touchcal|led( \d{1,3}( \d{1,3})?)?|micsd \d{1,2}"
                         r"|noiseq -?\d{1,3}(\.\d)? -?\d{1,3}(\.\d)?)$")
 dev_info = {}        # номер стола -> {"online", "seen", "status", "status_at", "log": deque[(n, время, строка)], "n"}
