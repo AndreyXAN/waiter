@@ -1315,7 +1315,7 @@ void autoTest() {
     }
     sum += "MIC_SHIFT " + String(MIC_SHIFT) + "; ";
     // 4. Громкость в тишине
-    if (!ttsSay("Сейчас я буду говорить всё громче. Коснитесь светильника, как только вам станет хорошо слышно.")) goto done;
+    if (!ttsSay("Сейчас я буду говорить всё громче. Коснитесь светильника сразу, как только вам станет слышно без напряжения. Самую большую громкость ждать не нужно.")) goto done;
     {
       int q = volumeRamp();
       if (q > 0 && !isnan(quiet)) { applyQuietVolume(q, quiet); sum += "тишина " + String(q) + "%; "; }
@@ -1356,7 +1356,7 @@ void autoTest() {
       prefs.putFloat("spdb", need);
       Log.printf("Автотест: речь в шуме +%.0f дБ → проверка речи %.0f дБ\n", over, need);
       sum += "речь " + String(need, 0) + " дБ; ";
-      if (!ttsSay("Теперь снова коснитесь, как только станет хорошо слышно.")) goto done;
+      if (!ttsSay("Теперь снова коснитесь сразу, как только станет слышно без напряжения, громче ждать не нужно.")) goto done;
       int v = volumeRamp();
       if (v > 0) { applyNoisyVolume(v, noisy); sum += "шум " + String(v) + "% при " + String(noisy, 0) + " дБ; "; }
       noiseDb = noisy;
