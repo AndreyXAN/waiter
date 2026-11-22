@@ -149,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 9
+#define FW_VERSION 10
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -182,7 +182,8 @@ const int  MIC_COUNT      = 2;       // сколько микрофонов по
 //   1 — сенсорный модуль TTP223 (VCC→3V3, GND→GND, I/O→GPIO7)            ← рекомендую
 //   2 — встроенный сенсор ESP32-S3: к GPIO7 провод и медная/фольговая площадка под крышкой, без модуля
 const int  BUTTON_TYPE    = 2;   // сейчас: встроенный сенсор (0 — обычная кнопка между GPIO7 и GND)
-float TOUCH_SENS          = 1.15;    // только для типа 2: во сколько раз должно вырасти показание при касании.
+float TOUCH_SENS          = 1.09;  // эталон 22.11.2026 (провод прямо к ножке): без касания ~52,5 тыс., касание ~59 тыс.
+                                     // только для типа 2: во сколько раз должно вырасти показание при касании.
                                      // Срабатывает само — увеличьте (1.25); не срабатывает — уменьшите (1.08).
                                      // Подобрать: команда /touch в Serial Monitor или на панели (/sens 1.2 меняет)
 // =====================================================================
@@ -198,18 +199,18 @@ const int BTN_PIN = 7;                                // GPIO7 = сенсорн�
 const int LED_PINS[2] = {10, 11};                     // управление светодиодами (плата «тест 3»: H2-5 = GPIO10, H2-6 = GPIO11)
 const bool LED_INVERT = false;                        // true, если светодиод горит при 0 на выводе (0% и 100% поменяются местами)
 const uint32_t LED_FREQ = 20000;                      // ШИМ 20 кГц: не слышно и не мерцает на камеру
-int ledPct[2] = {50, 50};                             // яркость, %. 50 = половина мощности. Команда /led, кнопки на странице
+int ledPct[2] = {25, 25};                             // яркость, %. 50 = половина мощности. Команда /led, кнопки на странице
 
 // ---------- Звук ----------
 const uint32_t SAMPLE_RATE = 16000;
-int MIC_SHIFT = 15;                       // 32-битный отсчёт микрофона -> 16 бит (меньше = громче). 14 давало перегруз
-int playVolume = 70;                      // громкость ответа, %. Команда /vol N в Serial Monitor меняет и запоминает её
+int MIC_SHIFT = 15;                       // 32-битный отсчёт микрофона -> 16 бит (меньше = громче). 12 и 14 давали перегруз (22.11.2026)
+int playVolume = 100;                     // громкость ответа, %. Команда /vol N в Serial Monitor меняет и запоминает её
 const uint32_t NO_SPEECH_MS = 6000;       // если гость так и не заговорил: ход окончен (бесплатно)
-const uint32_t END_SILENCE_MS = 800;
+const uint32_t END_SILENCE_MS = 800;      // столько тишины после речи = гость договорил
 // Прошивка 8: детектор голоса ESP-SR принимал за речь шум в комнате (в журнале «Гость говорит» при молчании,
 // сервер ничего не распознавал, Катя прощалась). Теперь начало речи засчитываем, только если звук громче
 // фона зала (noise на панели) хотя бы на SPEECH_OVER_DB. Команда /speechdb N меняет, /speechdb 0 выключает.
-float SPEECH_OVER_DB = 15;      // столько тишины после речи = гость договорил
+float SPEECH_OVER_DB = 13;      // эталон 22.11.2026: музыка рядом давала до +12 дБ, речь поверх неё +15…+33
 const uint32_t MAX_SPEECH_MS = 15000;     // самая длинная фраза
 const uint32_t BARGE_IN_MS = 400;         // столько речи гостя во время ответа = перебил
 const uint32_t REPLY_TIMEOUT_MS = 25000;  // ждём ответ сервера; отсчёт заново после каждого проигрывания
@@ -308,6 +309,23 @@ inline int16_t clamp16(int32_t v) {
 
 // ---------- Кнопка: механическая, TTP223 или встроенный сенсор ----------
 uint32_t touchBase = 0;
+// Прошивка 10: гость выключил Катю касанием, а сервер уже готовил ответ — через 16 с он всё равно звучал
+// (журнал 22.11.2026, 17:57). Теперь звук, пришедший после выключения касанием, не играем, пока не начнётся
+// новый разговор или не придёт команда с панели (не дольше DROP_AFTER_END_MS)
+const uint32_t DROP_AFTER_END_MS = 60000;
+uint32_t dropAudioSince = 0;          // 0 = не выбрасываем
+// режимы световых эффектов (см. «Световые эффекты»); int, а не enum: Arduino ставит объявления функций выше
+const int FX_IDLE = 0, FX_START = 1, FX_LISTEN = 2, FX_THINK = 3, FX_SPEAK = 4, FX_END = 5;
+volatile int fxMode = FX_IDLE;
+bool fxOn = true;
+uint32_t fxSince = 0, fxLastAt = 0;
+float fxK = 1.0f;                         // множитель яркости сейчас
+bool btnRamp = false;                 // идёт долгое касание (меняем яркость): залипанием не считать
+// Прошивка 9: после «выключить» касанием сенсор 2 с не слушаем. Раньше палец, убранный не сразу, или дрожание
+// показания сразу начинали новый разговор, и Катя снова говорила «Чем вам помочь?» (журнал 22.11.2026)
+const uint32_t BTN_COOLDOWN_MS = 2000;
+uint32_t btnFreeAt = 0;                   // раньше этого времени касание не начинает разговор
+bool touchCalPending = false;         // яркость сменили во время разговора: сенсор перекалибровать, когда закончится
 uint32_t touchHitV = 0;               // показание, на котором засчитали последнее касание (пишем в журнал)
 const uint8_t TOUCH_HOLD = 10;        // столько замеров подряд (по 10 мс) выше порога = касание
 volatile bool spkOn = false;          // динамик играет: показания сенсора искажаются, не подстраиваемся
@@ -336,6 +354,7 @@ void touchCalibrate() {
 
 // ---------- Светодиоды (ШИМ на GPIO10 и GPIO11) ----------
 void ledApply(int i) {
+  if (fxMode != FX_IDLE) return;          // идёт эффект: он сам возьмёт новую яркость
   int pct = constrain(ledPct[i], 0, 100);
   uint32_t duty = (uint32_t)pct * 1023 / 100;
   if (LED_INVERT) duty = 1023 - duty;
@@ -349,6 +368,54 @@ void ledSetup() {
     ledApply(i);
   }
   Log.printf("Светодиоды: GPIO%d %d%%, GPIO%d %d%%\n", LED_PINS[0], ledPct[0], LED_PINS[1], ledPct[1]);
+}
+
+// ---------- Световые эффекты вместо звуковых сигналов (прошивка 10, просьба Андрея 22.11.2026) ----------
+// Коснулись — свет разгорается; Катя слушает — свет медленно «дышит»; думает — лёгкое мерцание;
+// говорит — ровно и чуть ярче; разговор окончен — плавно к обычной яркости. /fx off — выключить эффекты
+// (тогда снова звуковые сигналы). Обычная яркость — ledPct (/led, /light, долгое касание), эффекты её не меняют.
+
+void ledOut(float k) {
+  for (int i = 0; i < 2; i++) {
+    float base = ledPct[i];
+    if (fxMode != FX_IDLE && base < 12) base = 12;   // свет выключен: эффект всё равно виден, но мягко
+    float pct = base * k;
+    if (pct > 100) pct = 100;
+    if (pct < 0) pct = 0;
+    uint32_t duty = (uint32_t)(pct * 1023 / 100);
+    if (LED_INVERT) duty = 1023 - duty;
+    ledcWrite(LED_PINS[i], duty);
+  }
+}
+
+void fxSet(int m) {
+  if (m == fxMode) return;
+  if (m == FX_END && fxMode == FX_IDLE) return;
+  fxMode = m;
+  fxSince = millis();
+  fxLastAt = 0;
+}
+
+void fxTick() {
+  uint32_t now = millis();
+  if (now - fxLastAt < 20) return;        // 50 раз в секунду хватает для плавности
+  fxLastAt = now;
+  if (!fxOn && fxMode != FX_IDLE) { fxMode = FX_IDLE; fxK = 1; ledOut(1); return; }
+  float t = (now - fxSince) / 1000.0f, k = 1;
+  switch (fxMode) {
+    case FX_IDLE: return;
+    case FX_START: k = 0.3f + 0.9f * (t < 0.4f ? t / 0.4f : 1); break;          // разгорается до 120%
+    case FX_LISTEN: k = 0.6f + 0.4f * (0.5f + 0.5f * cosf(2 * PI * t / 2.0f)); break;
+    case FX_THINK: k = 0.8f + 0.2f * (0.5f + 0.5f * sinf(2 * PI * t / 0.45f)); break;
+    case FX_SPEAK: k = 1.2f; break;
+    case FX_END:
+      k = fxK + (1 - fxK) * (t < 0.6f ? t / 0.6f : 1);
+      if (t >= 0.6f) { fxMode = FX_IDLE; fxK = 1; ledOut(1); return; }
+      ledOut(k);
+      return;
+  }
+  fxK = k;
+  ledOut(k);
 }
 
 bool btnDown() {
@@ -366,7 +433,7 @@ bool btnDown() {
   streak = above ? (streak < TOUCH_HOLD ? streak + 1 : TOUCH_HOLD) : 0;
   bool now = streak >= TOUCH_HOLD || (last && above);
   if (now && !last) { touchedSince = millis(); touchHitV = v; }
-  if (now && millis() - touchedSince > 4000) {
+  if (now && !btnRamp && millis() - touchedSince > 4000) {
     // «касание» дольше 4 секунд — это не палец, а залипание (сдвинулся провод, вода, другое заземление):
     // принимаем текущее показание за новое «без касания», иначе плата ждёт отпускания вечно и кажется зависшей
     Log.printf("Сенсор залип (%u при пороге %u): перенастроился\n", (unsigned)v, (unsigned)(touchBase * TOUCH_SENS));
@@ -377,7 +444,8 @@ bool btnDown() {
   last = now;
   // медленно подстраиваемся под влажность и температуру, но не во время звука и не сразу после него:
   // усилитель сбивает показания, и раньше «ноль» сенсора уползал вниз, а потом срабатывало ложное касание
-  if (!above && !spkOn && millis() - spkOffAt > 1000) touchBase = (touchBase * 63 + v) / 64;
+  if (!above && !spkOn && millis() - spkOffAt > 1000 && fxMode == FX_IDLE && !btnRamp)
+    touchBase = (touchBase * 63 + v) / 64;
   return last;
 }
 
@@ -555,8 +623,9 @@ bool setupAfe() {
 // Чем шумнее фон, тем громче ответ: от volQuiet (тихий зал) до playVolume (шумный зал, /vol), не выше 100%.
 // По своему писку громкость не подбираем: гость сидит дальше микрофонов, и ему мешает шум зала, а не динамик.
 bool autoVol = true;                      // /autovol on|off
-int volQuiet = 55;                        // громкость в тихом зале, % (/volmin N)
-float noiseQuietDb = -58, noiseLoudDb = -38;   // фон «тихо» и «шумно», дБ (/noiseq ТИХО ШУМНО). Подобрать по /noise
+int volQuiet = 20;                        // громкость в тихом зале, % (/volmin N)
+float noiseQuietDb = -75, noiseLoudDb = -55;   // эталон 22.11.2026: тихо −80, музыка рядом −66 → 40%
+                                                // фон «тихо» и «шумно», дБ (/noiseq ТИХО ШУМНО). Подобрать по /noise
 float noiseDb = NAN;                      // фон зала сейчас (середина последних 5 замеров)
 const uint32_t NOISE_EVERY_MS = 30000, NOISE_SAMPLE_MS = 1500;
 float nzWin[40];                          // уровни по 0,1 с текущего замера
@@ -791,6 +860,8 @@ PlayResult playRx(bool allowVoice) {
   else
     Log.printf("Проигрываю: %.1f с, громкость %d%%\n", (float)samples / SAMPLE_RATE, vol);
   if (listen) micStart();
+  fxSet(FX_SPEAK);
+  fxTick();
   spkOpen();
   const int16_t *pcm = (const int16_t *)rxBuf;
   static int16_t mono[256];
@@ -825,6 +896,467 @@ PlayResult playRx(bool allowVoice) {
   if (listen && result != PLAY_VOICE) micStop();
   rxLen = 0;
   return result;
+}
+
+// ---------- Автотест и калибровка вместе с человеком (прошивка 10, 22.11.2026) ----------
+// Запуск: голосом «автотест светильника НОМЕР» (сервер сверяет номер) или командой /autotest на панели.
+// Катя сама говорит, что делать (фразы озвучивает сервер без нейросети: {"type":"tts"}), светильник меряет
+// и сам сохраняет настройки: порог сенсора, усиление микрофона, громкость в тишине и в шуме, проверку речи.
+// Итог — строка «АВТОТЕСТ ИТОГ» в журнале. /calib — только шаг громкости при текущем фоне. /stop — прервать.
+const int CALIB_STEPS[] = {25, 35, 50, 65, 80, 100};
+const uint32_t CALIB_CLIP_MS = 3500, CALIB_WAIT_MS = 2500;
+const int AT_SAY_VOL = 70;                // громкость подсказок автотеста
+const int LIGHT_MIN = 10;                 // гость голосом / касанием не делает свет темнее (выключить — /led 0)
+bool autotestPending = false;             // попросили автотест во время разговора: запустить после него
+int lightPrev = 25;                       // яркость до «выключи свет» (для «включи свет»)
+
+int lightNow() { return max(ledPct[0], ledPct[1]); }
+
+// Обе линии к уровню pct, сохраняя их соотношение (без записи в память)
+void lightLevel(int pct) {
+  int cur = lightNow();
+  for (int i = 0; i < 2; i++) {
+    ledPct[i] = cur > 0 ? constrain((ledPct[i] * pct + cur / 2) / cur, 0, 100) : pct;
+    ledApply(i);
+  }
+}
+
+void lightSave() {
+  prefs.putInt("led1", ledPct[0]);
+  prefs.putInt("led2", ledPct[1]);
+  if (lightNow() > 0) prefs.putInt("lprev", lightNow());
+  if (state == IDLE && !convoActive) { delay(100); touchCalibrate(); }
+  else touchCalPending = true;
+}
+
+// /light up|down|on|off|N — свет голосом гостя (сервер шлёт команду); гостю 10–100%, «выключи» = 0
+void lightCmd(String a) {
+  a.trim();
+  int cur = lightNow(), t;
+  if (a == "up") t = cur < LIGHT_MIN ? 25 : cur + 20;
+  else if (a == "down") t = cur - 20;
+  else if (a == "off") { if (cur > 0) lightPrev = cur; t = 0; }
+  else if (a == "on") t = cur > 0 ? cur : lightPrev;
+  else if (a.length() && isDigit(a[0])) t = a.toInt();
+  else { Log.printf("Свет сейчас %d%%. /light up|down|on|off|10...100\n", cur); return; }
+  if (a != "off") t = constrain(t, LIGHT_MIN, 100);
+  lightLevel(t);
+  lightSave();
+  Log.printf("Свет: %d%% (GPIO%d %d%%, GPIO%d %d%%)\n", lightNow(), LED_PINS[0], ledPct[0], LED_PINS[1], ledPct[1]);
+}
+
+// Долгое касание (дольше 1 с) — свет плавно ярче до 100%, потом темнее до 10%, и так по кругу; отпустили — запомнили
+void lightRamp() {
+  btnRamp = true;
+  fxSet(FX_IDLE);
+  int dir = lightNow() >= 100 ? -1 : 1;
+  float lv = max(lightNow(), LIGHT_MIN);
+  Log.println("Долгое касание: меняю яркость");
+  while (btnDown()) {
+    lv += dir;
+    if (lv >= 100) { lv = 100; dir = -1; }
+    if (lv <= LIGHT_MIN) { lv = LIGHT_MIN; dir = 1; }
+    lightLevel((int)lv);
+    uint32_t t = millis();
+    while (millis() - t < 40) { ws.loop(); delay(5); }
+  }
+  btnRamp = false;
+  delay(200);
+  lightSave();
+  Log.printf("Яркость: %d%%\n", lightNow());
+  btnFreeAt = millis() + 500;
+}
+float calibNoise = NAN;
+
+// Фон зала за ms: тихие 20% окон по 0,1 с (как у замера шума); в burst — самое громкое окно (всплески музыки)
+float measureNoise(uint32_t ms, float *burst) {
+  bool was = gMicRun;
+  micStart();
+  noiseBegin();
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    afe_fetch_result_t *res;
+    while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {}
+    noiseTick(true);
+    ws.loop();
+    fxTick();
+    delay(5);
+  }
+  if (!was) micStop();
+  if (nzWinN < 5) { nzWinN = 0; return NAN; }
+  sortF(nzWin, nzWinN);
+  float v = nzWin[nzWinN / 5];
+  if (burst) *burst = nzWin[nzWinN - 1];
+  nzWinN = 0;
+  return v;
+}
+
+float measureNoiseNow(uint32_t ms) { return measureNoise(ms, nullptr); }
+
+// Проигрывает pcm (16 кГц моно) на громкости vol. stopOnTouch: касание прерывает, вернёт true
+bool playPcm(const int16_t *pcm, size_t n, int vol, bool stopOnTouch) {
+  static int16_t stereo[512];
+  bool touched = false;
+  fxSet(FX_SPEAK);
+  fxTick();
+  spkOpen();
+  for (size_t i = 0; i < n && !touched;) {
+    size_t c = n - i;
+    if (c > 256) c = 256;
+    for (size_t j = 0; j < c; j++) stereo[2 * j] = stereo[2 * j + 1] = clamp16(((int32_t)pcm[i + j] * vol) / 100);
+    spkI2S.write((uint8_t *)stereo, c * 2 * sizeof(int16_t));
+    i += c;
+    if (stopOnTouch && btnDown()) touched = true;
+  }
+  memset(stereo, 0, sizeof(stereo));
+  for (int q = 0; q < 4; q++) spkI2S.write((uint8_t *)stereo, sizeof(stereo));
+  spkI2S.end();
+  spkOn = false;
+  spkOffAt = millis();
+  fxSet(FX_THINK);
+  return touched;
+}
+
+// Озвучить фразу сервером: звук ложится в rxBuf. false — не пришла за 10 с
+bool ttsGet(const char *text) {
+  if (!ws.isConnected()) { Log.println("Автотест: нет связи с сервером"); return false; }
+  String t = text;
+  t.replace("\"", "'");
+  t.replace("\\", " ");
+  gPlayReady = gDone = gReplyGot = false;
+  rxLen = 0;
+  ws.sendTXT(String("{\"type\":\"tts\",\"text\":\"") + t + "\"}");
+  uint32_t t0 = millis();
+  while (!gPlayReady && millis() - t0 < 10000 && !gStopReq) { ws.loop(); fxTick(); logPump(); delay(5); }
+  if (!gPlayReady) { Log.println("Автотест: озвучка не пришла"); return false; }
+  gPlayReady = false;
+  return rxLen > 0;
+}
+
+bool ttsSay(const char *text) {
+  Log.printf("Автотест: «%s»\n", text);
+  logPump();
+  if (!ttsGet(text)) { beep(660, 150); return false; }
+  playPcm((const int16_t *)rxBuf, rxLen / 2, AT_SAY_VOL, false);
+  rxLen = 0;
+  return true;
+}
+
+// Ждать касания до ms. true — коснулись (палец уже убран)
+bool waitTouch(uint32_t ms) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms && !gStopReq) {
+    ws.loop();
+    fxTick();
+    logPump();
+    if (millis() - spkOffAt > 200 && btnDown()) {
+      waitRelease();
+      delay(300);
+      return true;
+    }
+    delay(10);
+  }
+  return false;
+}
+
+// Записать фразу человека: пики микрофонов (дБ от предела при нынешнем MIC_SHIFT), самое громкое окно 0,1 с
+// в шкале шума зала, был ли перегруз
+void recordPhrase(uint32_t ms, float &pkL, float &pkR, float &loud, bool &clip) {
+  micStart();
+  delay(100);
+  afeFlush();
+  gMicPeak = 0;
+  gMicPeakR = 0;
+  gLvlSum = 0;
+  gLvlCnt = 0;
+  int32_t mL = 0, mR = 0;
+  loud = -120;
+  uint32_t t0 = millis(), lvAt = millis();
+  fxSet(FX_LISTEN);
+  while (millis() - t0 < ms) {
+    afe_fetch_result_t *res;
+    while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {}
+    if (millis() - lvAt >= 100) {
+      lvAt = millis();
+      float s = gLvlSum;
+      uint32_t c = gLvlCnt;
+      gLvlSum = 0;
+      gLvlCnt = 0;
+      float db = (c > 0 && s > 0) ? 20.0f * log10f(sqrtf(s / c) / 32768.0f) : -120.0f;
+      if (db > loud) loud = db;
+    }
+    if (gMicPeak > mL) mL = gMicPeak;
+    if (gMicPeakR > mR) mR = gMicPeakR;
+    ws.loop();
+    fxTick();
+    delay(5);
+  }
+  micStop();
+  fxSet(FX_THINK);
+  clip = mL >= 32000 || mR >= 32000;
+  pkL = mL > 0 ? 20.0f * log10f(mL / 32768.0f) : -90;
+  pkR = mR > 0 ? 20.0f * log10f(mR / 32768.0f) : -90;
+}
+
+// Начало ответа Кати всё громче; человек касается, когда хорошо слышно. Вернёт громкость или -1
+int volumeRamp() {
+  if (!ttsGet("Добрый вечер! Я Катя, подскажу по меню и позову официанта.")) return -1;
+  size_t clip = SAMPLE_RATE * CALIB_CLIP_MS / 1000;
+  if (clip > rxLen / 2) clip = rxLen / 2;
+  for (size_t k = 0; k < sizeof(CALIB_STEPS) / sizeof(CALIB_STEPS[0]) && !gStopReq; k++) {
+    int vol = CALIB_STEPS[k];
+    Log.printf("Громкость: пробую %d%%\n", vol);
+    logPump();
+    bool hit = playPcm((const int16_t *)rxBuf, clip, vol, true);
+    if (!hit) hit = waitTouch(CALIB_WAIT_MS);
+    else { waitRelease(); delay(300); }
+    if (hit) { rxLen = 0; beep(880, 60); return vol; }
+  }
+  rxLen = 0;
+  return -1;
+}
+
+void applyQuietVolume(int chosen, float noise) {
+  volQuiet = chosen;
+  prefs.putInt("vmin", chosen);
+  noiseQuietDb = roundf(noise + 3);
+  if (noiseLoudDb < noiseQuietDb + 6) noiseLoudDb = noiseQuietDb + 15;
+  prefs.putFloat("nzq", noiseQuietDb);
+  prefs.putFloat("nzl", noiseLoudDb);
+  Log.printf("Громкость: в тишине (фон %.0f дБ) хорошо слышно с %d%%. Тихий зал теперь до %.0f дБ\n", noise, chosen,
+             noiseQuietDb);
+}
+
+void applyNoisyVolume(int chosen, float noise) {
+  int top = playVolume > 100 ? 100 : playVolume;
+  int lo = volQuiet < top ? volQuiet : top;
+  if (lo < 5) lo = 5;
+  if (chosen <= lo || noise <= noiseQuietDb) {
+    Log.printf("Громкость: при фоне %.0f дБ хватило %d%% — как в тишине, пороги не меняю\n", noise, chosen);
+    return;
+  }
+  float t = (top > lo) ? logf((float)chosen / lo) / logf((float)top / lo) : 1;
+  float loud = t >= 0.99f ? noise : noiseQuietDb + (noise - noiseQuietDb) / t;
+  if (loud < noiseQuietDb + 3) loud = noiseQuietDb + 3;
+  if (loud > 0) loud = 0;
+  noiseLoudDb = roundf(loud);
+  prefs.putFloat("nzl", noiseLoudDb);
+  Log.printf("Громкость: при фоне %.0f дБ хорошо слышно с %d%%. Пороги шума теперь %.0f %.0f\n", noise, chosen,
+             noiseQuietDb, noiseLoudDb);
+}
+
+// /calib: один шаг громкости при нынешнем фоне
+void calibStart() {
+  Log.println("Калибровка громкости: сядьте на место гостя. Меряю фон 2 с, не говорите...");
+  float noise = measureNoiseNow(2000);
+  if (isnan(noise)) { Log.println("Калибровка: фон не измерился"); return; }
+  Log.printf("Калибровка: фон %.0f дБ. Коснитесь светильника, как только станет хорошо слышно\n", noise);
+  int chosen = volumeRamp();
+  if (chosen < 0) { Log.println("Калибровка: касания не было даже на 100%. Ничего не меняю"); return; }
+  if (noise <= noiseQuietDb + 3) applyQuietVolume(chosen, noise);
+  else applyNoisyVolume(chosen, noise);
+  noiseDb = noise;
+  btnFreeAt = millis() + BTN_COOLDOWN_MS;
+  printNoise();
+}
+
+void autoTest() {
+  gStopReq = false;
+  noiseIdleStop();
+  micStop();
+  String sum = "";
+  Log.println("===== АВТОТЕСТ: начало =====");
+  // 0. Связь, температура, самопроверка динамика и микрофонов
+  int rs = 0;
+  for (int i = 0; i < 5; i++) { rs += WiFi.RSSI(); delay(50); }
+  rs /= 5;
+  Log.printf("Автотест: Wi-Fi %d дБм%s, %.0f °C\n", rs, rs < -72 ? " — слабо: роутер или повторитель ближе" : "",
+             temperatureRead());
+  sum += "Wi-Fi " + String(rs) + " дБм" + (rs < -72 ? " (слабо)" : "") + "; ";
+  selfTest();
+  sum += selfTestText + "; ";
+  if (!ttsSay("Начинаю автотест светильника. Не трогайте светильник и помолчите пять секунд.")) goto done;
+  {
+    // 1. Ноль сенсора и фон тишины; заодно — не путают ли сенсор световые эффекты
+    delay(500);
+    touchCalibrate();
+    uint32_t base = touchBase, maxNo = 0;
+    float quietBurst = NAN;
+    uint32_t t0 = millis();
+    fxSet(FX_IDLE); ledOut(1);
+    float quiet = NAN;
+    {
+      // 2 с тишины: фон и сенсор без касания
+      bool was = gMicRun;
+      micStart();
+      noiseBegin();
+      while (millis() - t0 < 2500) {
+        afe_fetch_result_t *res;
+        while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {}
+        noiseTick(true);
+        uint32_t v = touchRead(BTN_PIN);
+        if (v > maxNo) maxNo = v;
+        ws.loop();
+        delay(10);
+      }
+      if (!was) micStop();
+      if (nzWinN >= 5) { sortF(nzWin, nzWinN); quiet = nzWin[nzWinN / 5]; quietBurst = nzWin[nzWinN - 1]; }
+      nzWinN = 0;
+    }
+    uint32_t maxFx = 0;
+    if (fxOn) {
+      // 2,5 с эффектов «слушаю» и «думаю»: насколько они сдвигают сенсор
+      uint32_t t1 = millis();
+      fxSet(FX_LISTEN);
+      while (millis() - t1 < 2500) {
+        if (millis() - t1 > 1300 && fxMode == FX_LISTEN) fxSet(FX_THINK);
+        fxTick();
+        uint32_t v = touchRead(BTN_PIN);
+        if (v > maxFx) maxFx = v;
+        ws.loop();
+        delay(10);
+      }
+      fxSet(FX_END);
+      while (fxMode != FX_IDLE) { fxTick(); delay(10); }
+    }
+    Log.printf("Автотест: сенсор без касания %u (до %u), с эффектами света до %u; фон тишины %.0f дБ\n",
+               (unsigned)base, (unsigned)maxNo, (unsigned)maxFx, quiet);
+    logPump();
+    // 2. Касания: три раза держать до сигнала
+    if (!ttsSay("Теперь коснитесь светильника и держите, пока не услышите сигнал. Так три раза.")) goto done;
+    uint32_t touchMin = UINT32_MAX;
+    int got = 0;
+    for (int n = 0; n < 3 && !gStopReq; n++) {
+      uint32_t tw = millis(), above = 0;
+      bool held = false;
+      while (millis() - tw < 15000 && !gStopReq) {
+        uint32_t v = touchRead(BTN_PIN);
+        above = v > base * 1.03f ? above + 1 : 0;
+        if (above >= 5) { held = true; break; }
+        ws.loop();
+        logPump();
+        delay(10);
+      }
+      if (!held) break;
+      delay(150);
+      uint32_t mn = UINT32_MAX, ts = millis();
+      while (millis() - ts < 500) { uint32_t v = touchRead(BTN_PIN); if (v < mn) mn = v; delay(10); }
+      beep(880, 60);
+      if (mn < touchMin) touchMin = mn;
+      got++;
+      uint32_t tr = millis();
+      while (millis() - tr < 5000 && touchRead(BTN_PIN) > base * 1.02f) { ws.loop(); delay(10); }
+      delay(400);
+    }
+    uint32_t noTouch = maxNo > maxFx ? maxNo : maxFx;
+    if (got == 0) {
+      Log.println("Автотест: касания не дождалась — порог сенсора не меняю");
+      sum += "сенсор: не проверен; ";
+    } else if (touchMin <= noTouch + base / 50) {
+      Log.printf("Автотест: касание (%u) почти не отличается от «без касания» (%u): проверьте провод сенсора\n",
+                 (unsigned)touchMin, (unsigned)noTouch);
+      sum += "сенсор: ПЛОХО отличает касание; ";
+    } else {
+      float sens = ((noTouch + touchMin) / 2.0f) / base;
+      if (sens < 1.03f) sens = 1.03f;
+      if (sens > 1.6f) sens = 1.6f;
+      TOUCH_SENS = sens;
+      prefs.putFloat("sens", sens);
+      Log.printf("Автотест: касание от %u, без касания до %u → порог x%.2f (%u)\n", (unsigned)touchMin,
+                 (unsigned)noTouch, sens, (unsigned)(base * sens));
+      sum += "сенсор x" + String(sens, 2) + "; ";
+    }
+    logPump();
+    // 3. Микрофон: фраза с места гостя
+    if (!ttsSay("Сядьте на место гостя и после сигнала скажите обычным голосом: принесите, пожалуйста, меню.")) goto done;
+    for (int tries = 0; tries < 4 && !gStopReq; tries++) {
+      beep(880, 80);
+      float pkL, pkR, loud;
+      bool clip;
+      recordPhrase(4000, pkL, pkR, loud, clip);
+      float over = isnan(quiet) ? 99 : loud - quiet;
+      Log.printf("Автотест: микрофон 1 %.0f дБ, микрофон 2 %.0f дБ%s, речь громче фона на %.0f дБ (MIC_SHIFT %d)\n",
+                 pkL, pkR, clip ? ", ПЕРЕГРУЗ" : "", over, MIC_SHIFT);
+      logPump();
+      if (over < 10) { if (!ttsSay("Я вас не расслышала. Скажите, пожалуйста, ещё раз.")) goto done; continue; }
+      if (MIC_COUNT >= 2 && fabsf(pkL - pkR) > 10)
+        Log.printf("Автотест: микрофон %d тише другого на %.0f дБ — проверьте его\n", pkL < pkR ? 1 : 2, fabsf(pkL - pkR));
+      if (clip && MIC_SHIFT < 18) {
+        MIC_SHIFT++;
+        prefs.putInt("mshift", MIC_SHIFT);
+        if (!ttsSay("Громковато для микрофона. Скажите, пожалуйста, ещё раз так же.")) goto done;
+        continue;
+      }
+      if (!clip && (pkL > pkR ? pkL : pkR) < -24 && MIC_SHIFT > 12) {
+        MIC_SHIFT--;
+        prefs.putInt("mshift", MIC_SHIFT);
+        if (!ttsSay("Тихо. Скажите, пожалуйста, ещё раз так же.")) goto done;
+        continue;
+      }
+      break;
+    }
+    sum += "MIC_SHIFT " + String(MIC_SHIFT) + "; ";
+    // 4. Громкость в тишине
+    if (!ttsSay("Сейчас я буду говорить всё громче. Коснитесь светильника, как только вам станет хорошо слышно.")) goto done;
+    {
+      int q = volumeRamp();
+      if (q > 0 && !isnan(quiet)) { applyQuietVolume(q, quiet); sum += "тишина " + String(q) + "%; "; }
+      else sum += "тишина: не выбрано; ";
+    }
+    logPump();
+    // 5. Шум зала: фон, всплески музыки, речь поверх шума, громкость в шуме
+    if (!ttsSay("Теперь включите музыку или шум, как в зале вечером, и коснитесь светильника.")) goto done;
+    float noisy = NAN, burst = NAN;
+    for (int tries = 0; tries < 2 && !gStopReq; tries++) {
+      if (!waitTouch(90000)) break;
+      noisy = measureNoise(3000, &burst);
+      if (!isnan(noisy) && !isnan(quiet) && noisy < quiet + 6) {
+        Log.printf("Автотест: шум %.0f дБ почти как тишина (%.0f)\n", noisy, quiet);
+        if (tries == 0 && !ttsSay("Шум слишком тихий. Сделайте погромче и коснитесь светильника.")) goto done;
+        noisy = NAN;
+        continue;
+      }
+      break;
+    }
+    if (isnan(noisy)) {
+      sum += "шум: не проверен; ";
+    } else {
+      Log.printf("Автотест: фон в шуме %.0f дБ, всплески до +%.0f дБ\n", noisy, burst - noisy);
+      if (!ttsSay("Скажите обычным голосом: позовите официанта.")) goto done;
+      beep(880, 80);
+      float pkL, pkR, loud;
+      bool clip;
+      recordPhrase(4000, pkL, pkR, loud, clip);
+      float over = loud - noisy, need = roundf(burst - noisy + 3);
+      if (need < 8) need = 8;
+      if (need > 20) need = 20;
+      if (over - 2 < need) {
+        Log.printf("Автотест: речь в шуме громче фона лишь на %.0f дБ (музыка до +%.0f)\n", over, burst - noisy);
+        need = over - 2 < 8 ? 8 : roundf(over - 2);
+      }
+      SPEECH_OVER_DB = need;
+      prefs.putFloat("spdb", need);
+      Log.printf("Автотест: речь в шуме +%.0f дБ → проверка речи %.0f дБ\n", over, need);
+      sum += "речь " + String(need, 0) + " дБ; ";
+      if (!ttsSay("Теперь снова коснитесь, как только станет хорошо слышно.")) goto done;
+      int v = volumeRamp();
+      if (v > 0) { applyNoisyVolume(v, noisy); sum += "шум " + String(v) + "% при " + String(noisy, 0) + " дБ; "; }
+      noiseDb = noisy;
+    }
+    sum += "пороги " + String(noiseQuietDb, 0) + " " + String(noiseLoudDb, 0) + ", громкость " + String(volQuiet) +
+           "–" + String(playVolume) + "%";
+    ttsSay("Автотест окончен, настройки сохранены. Музыку можно выключить.");
+  }
+done:
+  if (gStopReq) sum += " (прервано)";
+  Log.println("АВТОТЕСТ ИТОГ: " + sum);
+  Log.println("===== АВТОТЕСТ: конец =====");
+  gStopReq = false;
+  rxLen = 0;
+  gPlayReady = false;
+  fxSet(FX_END);
+  btnFreeAt = millis() + BTN_COOLDOWN_MS;
+  touchCalibrate();
 }
 
 // ---------- События WebSocket ----------
@@ -944,6 +1476,8 @@ void startDialog() {
                (unsigned)touchBase, (unsigned)(touchBase * TOUCH_SENS));
   else Log.println("Начинаю разговор");
   touchHitV = 0;
+  dropAudioSince = 0;
+  fxSet(FX_START);
   noiseIdleStop();
   micStop();
   resetFlags();
@@ -952,10 +1486,6 @@ void startDialog() {
   setState(WAIT_READY);
 }
 
-// Прошивка 9: после «выключить» касанием сенсор 2 с не слушаем. Раньше палец, убранный не сразу, или дрожание
-// показания сразу начинали новый разговор, и Катя снова говорила «Чем вам помочь?» (журнал 22.11.2026)
-const uint32_t BTN_COOLDOWN_MS = 2000;
-uint32_t btnFreeAt = 0;                   // раньше этого времени касание не начинает разговор
 
 void waitRelease() {
   while (btnDown()) { ws.loop(); delay(10); }
@@ -973,9 +1503,12 @@ void endConversationByButton() {
   micStop();
   ws.sendTXT("{\"type\":\"cancel\",\"end\":true}");
   convoActive = false;
-  beep(440, 60);
+  if (!fxOn) beep(440, 60);
+  fxSet(FX_END);
   waitRelease();
   btnFreeAt = millis() + BTN_COOLDOWN_MS;
+  dropAudioSince = millis();
+  if (!dropAudioSince) dropAudioSince = 1;
   resetFlags();
   setState(IDLE);
 }
@@ -983,10 +1516,11 @@ void endConversationByButton() {
 // Слушает гостя: на сервер уходит только речь. Возвращает true, если гость нажал кнопку (закончить разговор).
 bool listenTurn(bool skipBeep) {
   if (!skipBeep) {
-    beep(880, 80);                          // сигнал «говорите»
+    if (!fxOn) beep(880, 80);               // сигнал «говорите» (с эффектами вместо него «дышит» свет)
   }
   bool wasRunning = gMicRun;
   micStart();
+  fxSet(FX_LISTEN);
   if (!skipBeep || !wasRunning) {
     delay(150);                             // прошивка 8: было 60 мс, и хвост сигнала «говорите» попадал в запись
     afeFlush();                             // наш сигнал «говорите» в запись не попадает
@@ -1024,6 +1558,7 @@ bool listenTurn(bool skipBeep) {
     ws.loop();
     logPump();
     if (convoActive && btnDown()) { userEnd = true; break; }
+    fxTick();
     noiseTick(!speaking);
     if (millis() - lvAt >= 100) {
       lvAt = millis();
@@ -1080,6 +1615,7 @@ bool listenTurn(bool skipBeep) {
   if (n > 0 && !userEnd) { ws.sendBIN((uint8_t *)out, n * 2); sent += n; }
   if (userEnd) return true;
   ws.sendTXT("{\"type\":\"end\"}");
+  fxSet(FX_THINK);
   Log.printf("Отправлено звука: %.1f с, жду ответ...\n", (float)sent / SAMPLE_RATE);
   return false;
 }
@@ -1094,6 +1630,7 @@ void sendTextQuestion(String q) {
   q.replace("\\", " ");
   resetFlags();
   convoActive = false;
+  dropAudioSince = 0;
   String m = String("{\"type\":\"text\",\"table\":") + TABLE_NUMBER + ",\"text\":\"" + q + "\"}";
   ws.sendTXT(m);
   setState(WAIT_REPLY);
@@ -1210,13 +1747,17 @@ void micMeter(int seconds) {
 // Команды в Serial Monitor:
 //   /vol 90   — громкость ответа в шумном зале 90% (не выше 100: больше — перезагрузка от просадки питания)
 //   /volmin 55 — громкость в тихом зале;  /autovol on|off — громкость по шуму зала
-//   /noise    — шум зала сейчас и громкость;  /noiseq -58 -38 — какой фон считать тихим и шумным, дБ
+//   /noise    — шум зала сейчас и громкость;  /noiseq -75 -55 — какой фон считать тихим и шумным, дБ
 //   /selftest — тон 1 кГц: слышат ли его микрофоны (то же делается при включении)
 //   /tone     — тестовый сигнал (проверить громкость и хрип динамика)
 //   /mic      — минуту показывать уровни обоих микрофонов рядом (/mic 120 — две минуты)
 //   /touch    — показания сенсорной кнопки (подобрать TOUCH_SENS);  /touchcal — заново замерить «без касания»
 //   /led 50   — яркость светодиодов GPIO10 и GPIO11, %;  /led 30 70 — каждой линии отдельно
 //   /micsd 18 — ножка данных микрофонов (6 или 18), запоминается, плата перезагружается
+//   /calib    — калибровка громкости вместе с человеком (касание, когда хорошо слышно) при нынешнем фоне
+//   /autotest — полный автотест: Катя говорит, что делать, светильник сам подбирает настройки («АВТОТЕСТ ИТОГ»)
+//   /light up|down|on|off|N — свет гостя 10–100% (голосом: «сделай свет ярче»); долгое касание — то же
+//   /fx on|off — световые эффекты вместо сигналов «говорите» / «конец»
 //   /say      — сервер озвучит длинную фразу (приветствие гостей) — проверка громкости речи
 //   /fw       — версия прошивки и состояние обновления
 //   /status   — состояние платы (связь, память, сенсор, настройки)
@@ -1227,13 +1768,14 @@ void micMeter(int seconds) {
 //   любой другой текст — вопрос помощнику текстом
 bool handleCommand(String line) {
   line.trim();
+  dropAudioSince = 0;                     // команда с панели (/say и др.): её звук играем
   if (!line.startsWith("/")) return false;
   // эти можно и во время разговора
   if (line.startsWith("/status")) { printStatus(); return true; }
   if (line.startsWith("/noiseq")) {
     float q = NAN, l = NAN;
     if (sscanf(line.c_str() + 7, "%f %f", &q, &l) != 2 || q >= l || q < -100 || l > 0) {
-      Log.println("Пороги шума: /noiseq ТИХО ШУМНО, например /noiseq -58 -38 (дБ, как в /noise)");
+      Log.println("Пороги шума: /noiseq ТИХО ШУМНО, например /noiseq -75 -55 (дБ, как в /noise)");
       return true;
     }
     noiseQuietDb = q;
@@ -1285,6 +1827,21 @@ bool handleCommand(String line) {
     uint32_t t = millis();
     while (millis() - t < 800) { ws.loop(); logPump(); delay(10); }   // успеть отправить журнал
     ESP.restart();
+  }
+  if (line.startsWith("/light")) { lightCmd(line.substring(6)); return true; }
+  if (line.startsWith("/fx")) {
+    String a = line.substring(3);
+    a.trim();
+    if (a == "on" || a == "off") { fxOn = (a == "on"); prefs.putBool("fx", fxOn); }
+    Log.printf("Световые эффекты: %s (/fx on|off)\n", fxOn ? "включены, сигналы «говорите» и «конец» — светом" : "выключены, сигналы звуком");
+    return true;
+  }
+  if (line.startsWith("/autotest")) {
+    if (state != IDLE || convoActive) {
+      autotestPending = true;
+      Log.println("Автотест начнётся после окончания разговора");
+    } else autoTest();
+    return true;
   }
   if (state != IDLE) { Log.println("Подождите окончания разговора"); return true; }
   if (line.startsWith("/sens")) {
@@ -1342,6 +1899,8 @@ bool handleCommand(String line) {
     touchCalibrate();
   } else if (line.startsWith("/touch")) {
     touchMeter();
+  } else if (line.startsWith("/calib")) {
+    calibStart();
   } else if (line.startsWith("/say")) {
     sendTextQuestion("Расскажи историю про борщ");
   } else if (line.startsWith("/fw")) {
@@ -1367,7 +1926,7 @@ bool handleCommand(String line) {
     }
   } else {
     Log.println("Команды: /status, /vol N, /volmin N, /autovol on|off, /noise, /noiseq Т Ш, /selftest, /tone, /mic [с], "
-                "/touch, /touchcal, /sens X, /micshift N, /led N [N2], /micsd 6|18, /say, /fw, /ota, /lamp, /unpair, /stop, /reboot");
+                "/touch, /touchcal, /sens X, /micshift N, /led N [N2], /light up|down|on|off|N, /fx on|off, /autotest, /calib, /micsd 6|18, /say, /fw, /ota, /lamp, /unpair, /stop, /reboot");
   }
   return true;
 }
@@ -1953,6 +2512,8 @@ void setup() {
   TOUCH_SENS = prefs.getFloat("sens", TOUCH_SENS);     // меняются с панели: /sens, /micshift
   MIC_SHIFT = prefs.getInt("mshift", MIC_SHIFT);
   SPEECH_OVER_DB = prefs.getFloat("spdb", SPEECH_OVER_DB);
+  fxOn = prefs.getBool("fx", true);
+  lightPrev = prefs.getInt("lprev", 25);
   if (playVolume > 100) playVolume = 100;   // выше 100% звук обрезается и усилитель берёт лишний ток (была перезагрузка)
   autoVol = prefs.getBool("avon", autoVol);
   volQuiet = prefs.getInt("vmin", volQuiet);
@@ -1984,11 +2545,22 @@ void setup() {
 
 void loop() {
   if (wsOn) ws.loop();
+  fxTick();
+  if (state == IDLE && !convoActive && fxMode != FX_IDLE && fxMode != FX_END) fxSet(FX_END);
+  if (state == WAIT_REPLY && fxMode == FX_SPEAK && !gPlayReady) fxSet(FX_THINK);
   handleSerial();
   panelLoop();
   otaLoop();
   lampLoop();
 
+  if (autotestPending && state == IDLE && !convoActive && !gPlayReady) { autotestPending = false; autoTest(); }
+  if (touchCalPending && state == IDLE && !convoActive && fxMode == FX_IDLE) { touchCalPending = false; touchCalibrate(); }
+  if (gPlayReady && dropAudioSince && (state != IDLE || convoActive || millis() - dropAudioSince > DROP_AFTER_END_MS))
+    dropAudioSince = 0;
+  if (gPlayReady && dropAudioSince) {
+    gPlayReady = false;
+    Log.println("Ответ пришёл после выключения касанием: не проигрываю");
+  }
   if (gPlayReady) {
     gPlayReady = false;
     bool inReply = (state == WAIT_REPLY && convoActive);
@@ -2019,11 +2591,15 @@ void loop() {
       if ((int32_t)(millis() - btnFreeAt) < 0) {
         if (btnDown()) btnFreeAt = millis() + 500;   // палец ещё на сенсоре: ждём, пока уберут
       } else if (btnDown()) {
-        delay(20);
-        if (btnDown()) {
-          startDialog();
-          while (btnDown()) { ws.loop(); delay(10); }
+        // короткое касание — разговор (начинаем, как только убрали палец); дольше 1 с — меняем яркость
+        uint32_t t0 = millis();
+        bool ramp = false;
+        while (btnDown()) {
+          ws.loop();
+          delay(10);
+          if (millis() - t0 > 1000) { lightRamp(); ramp = true; break; }
         }
+        if (!ramp) startDialog();
       } else {
         idleWakeword();
         noiseIdleLoop();
@@ -2060,7 +2636,7 @@ void loop() {
         convoActive = false;
         setState(IDLE);
       } else if (convoActive && gTurnEnd) {
-        if (gNextListen) sendFollowup();
+        if (gNextListen && !autotestPending) sendFollowup();
         else {
           Log.println("Разговор завершён, жду нажатия кнопки");
           convoActive = false;

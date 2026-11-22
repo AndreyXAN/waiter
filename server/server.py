@@ -1106,6 +1106,56 @@ sessions = None
 venue = _CurrentVenue()
 devices = {}         # ключ стола -> {"ws": соединение устройства, "convo": состояние разговора}
 fw_by_ws = {}        # соединение устройства -> версия его прошивки
+lamp_by_ws = {}      # соединение устройства -> номер светильника (4 цифры, из hello)
+
+# Свет светильника голосом и автотест (22.11.2026). Команды плате: /light up|down|on|off|N (проценты),
+# /autotest. Гостю яркость меняется в пределах 10-100%: совсем выключить свет может только панель (/led 0).
+LIGHT_NOUN_RE = re.compile(r"(?<![а-яё])(свет|света|свету|светом|подсветк\w*|освещени\w*|ламп\w*|светильник\w*)(?![а-яё])")
+LIGHT_ALONE_RE = re.compile(r"(?<![а-яё])(ярче|поярче|темнее|потемнее|тусклее)(?![а-яё])")
+LIGHT_OFF_RE = re.compile(r"(выключ|отключ|погас|потуш)\w*")
+LIGHT_ON_RE = re.compile(r"(?<![а-яё])(включ|зажг|зажечь)\w*")
+LIGHT_UP_RE = re.compile(r"(ярче|поярче|прибав\w*|посильнее|сильнее|побольше|больше|максимал\w*|на полную)")
+LIGHT_DOWN_RE = re.compile(r"(темнее|потемнее|тусклее|приглуш\w*|убав\w*|поменьше|меньше|слабее|послабее|минимал\w*|притуш\w*)")
+LIGHT_PCT_RE = re.compile(r"(\d{1,3})\s*(%|процент)")
+AUTOTEST_RE = re.compile(r"авто\s*-?\s*тест")
+
+
+def light_command(heard):
+    """Фраза гостя про свет светильника -> (команда плате, ответ Кати) или None."""
+    t = " ".join(words(heard)) if heard else ""
+    t = t.replace("ё", "е")
+    if not t or AUTOTEST_RE.search(t):
+        return None
+    if not (LIGHT_NOUN_RE.search(t) or LIGHT_ALONE_RE.search(t)):
+        return None
+    m = LIGHT_PCT_RE.search(heard.lower())
+    if m:
+        v = max(10, min(100, int(m.group(1))))
+        return f"/light {v}", f"Хорошо, свет на {v} процентов."
+    if "половин" in t:
+        return "/light 50", "Хорошо, свет на половину."
+    if LIGHT_OFF_RE.search(t) or LIGHT_DOWN_RE.search(t) and "минимал" in t:
+        return "/light off", "Хорошо, сделала свет совсем мягким."
+    if LIGHT_DOWN_RE.search(t):
+        return "/light down", "Хорошо, сделала свет потише."
+    if LIGHT_UP_RE.search(t):
+        return "/light up", "Хорошо, сделала свет ярче."
+    if LIGHT_ON_RE.search(t):
+        return "/light on", "Хорошо, включила свет."
+    return None
+
+
+def autotest_command(heard, lamp):
+    """«Автотест светильника 2145»: номер должен совпасть с номером этого светильника."""
+    t = (heard or "").lower()
+    if not AUTOTEST_RE.search(t.replace("ё", "е")):
+        return None
+    digits = "".join(ch for ch in t if ch.isdigit())
+    if lamp and digits.endswith(str(lamp)):
+        return "/autotest", "Запускаю автотест светильника. Слушайте подсказки."
+    return "", "Чтобы запустить автотест, скажите: автотест светильника и его номер из четырёх цифр."
+
+
 waiters = set()      # соединения приложений официанта
 waiter_rid = {}      # соединение официанта -> ресторан
 open_requests = []   # заявки, которые официант ещё не отметил выполненными (table — ключ стола)
@@ -2847,6 +2897,17 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if text:
             reply = type("R", (), {})()
             reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, [], False
+    if reply is None and not dry and src in ("voice", "text") and ws in fw_by_ws:
+        # свет светильника и автотест: правила, без нейросети, плате сразу команда
+        lamp_cmd = autotest_command(heard, lamp_by_ws.get(ws)) or light_command(heard)
+        if lamp_cmd:
+            cmd, text = lamp_cmd
+            intent = "autotest" if cmd == "/autotest" or (not cmd and "автотест" in text) else "light"
+            if cmd:
+                await send_json(ws, {"type": "cmd", "cmd": cmd})
+                await dev_log_add(table, [f"— голос: {cmd}"])
+            reply = type("R", (), {})()
+            reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, [], False
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
     if reply is None:
@@ -2855,7 +2916,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 
     usage = None
     chat_info = None
-    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time"):
+    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest"):
         step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
         think = {"said": ""}
         filler = None
@@ -2871,12 +2932,14 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 filler.cancel()       # модель успела раньше: фраза не нужна
         if filler and think["said"]:
             await asyncio.gather(filler, return_exceptions=True)   # дослать звук фразы, потом ответ
-            via = (via + "+" if via else "") + "think"
         if done and done[0] is None:
             via, chat_info = done[1], done[2]   # модель не ответила: дальше обычная схема
         elif done:
             reply, via, usage = done
             chat_info = usage
+        if filler and think["said"]:
+            # пометка после ступени: раньше via ступени её затирал, и в журнале фраза-пауза не была видна
+            via = (via + "+" if via else "") + "think"
     if usage is not None:
         pass    # разговорная схема уже ответила: старые шаги с моделью не нужны
     # языковая модель 1: непонятную фразу переписываем в простой вопрос, дальше отвечают обычные правила
@@ -2987,7 +3050,8 @@ DEVLOG_DIR = os.path.join(DATA_DIR, "device_logs")     # журнал плат: 
 DEV_LOG_KEEP = 500                                     # столько последних строк каждой платы держим в памяти
 DEV_CMD_RE = re.compile(r"^/(status|tone|touch|say|fw|ota|stop|reboot|mic( \d{1,3})?|vol \d{1,3}"
                         r"|sens \d(\.\d{1,3})?|micshift \d{1,2}|speechdb( \d{1,2}(\.\d)?)?|selftest|noise|autovol (on|off)|volmin \d{1,3}"
-                        r"|touchcal|led( \d{1,3}( \d{1,3})?)?|micsd \d{1,2}"
+                        r"|touchcal|led( \d{1,3}( \d{1,3})?)?|micsd \d{1,2}|calib|autotest|fx (on|off)"
+                        r"|light( (up|down|on|off|\d{1,3}))?"
                         r"|noiseq -?\d{1,3}(\.\d)? -?\d{1,3}(\.\d)?)$")
 dev_info = {}        # номер стола -> {"online", "seen", "status", "status_at", "log": deque[(n, время, строка)], "n"}
 admins = set()       # открытые страницы «Платы»
@@ -3386,6 +3450,7 @@ async def handle(ws, path=None):
                         await dev_set_online(table, True)
                         await offer_firmware(ws, table)
                     if msg.get("lamp"):
+                        lamp_by_ws[ws] = "".join(ch for ch in str(msg["lamp"])[:8] if ch.isdigit())
                         log(f"Стол {table}: светильник {str(msg['lamp'])[:8]}")
                     if msg.get("paired") and fixed_table is not None:
                         # светильник только что привязали к столу с телефона: подтверждает голосом
@@ -3400,6 +3465,15 @@ async def handle(ws, path=None):
                 # плата: новые строки своего журнала (то, что она пишет в Serial)
                 if ws in fw_by_ws and isinstance(msg.get("lines"), list):
                     await dev_log_add(table, [str(x) for x in msg["lines"][:50]])
+
+            elif kind == "tts":
+                # плата: озвучить готовую фразу (подсказки автотеста), без нейросети и без логики разговора
+                if ws in fw_by_ws:
+                    text = " ".join(str(msg.get("text", "")).split())[:300]
+                    if text:
+                        ok, _ = await speak(ws, text)
+                        if not ok:
+                            await send_json(ws, {"type": "error", "where": "tts", "message": "озвучка недоступна"})
 
             elif kind == "ota_check":
                 # плата спрашивает о новой прошивке (команда /ota)
@@ -3697,6 +3771,7 @@ async def handle(ws, path=None):
         keyed_devices.pop(ws, None)
         lamp_key_misses.pop(ws, None)
         board = fw_by_ws.pop(ws, None) is not None
+        lamp_by_ws.pop(ws, None)
         gone = [k for k, v in devices.items() if v["ws"] is ws]
         for k in gone:
             devices.pop(k, None)
