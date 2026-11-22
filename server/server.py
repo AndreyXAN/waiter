@@ -1116,6 +1116,8 @@ LIGHT_OFF_RE = re.compile(r"(выключ|отключ|погас|потуш)\w*
 LIGHT_ON_RE = re.compile(r"(?<![а-яё])(включ|зажг|зажечь)\w*")
 LIGHT_UP_RE = re.compile(r"(ярче|поярче|прибав\w*|посильнее|сильнее|побольше|больше|максимал\w*|на полную)")
 LIGHT_DOWN_RE = re.compile(r"(темнее|потемнее|тусклее|приглуш\w*|убав\w*|поменьше|меньше|слабее|послабее|минимал\w*|притуш\w*)")
+LIGHT_MAX_RE = re.compile(r"(максимум|максимал\w*|на полную|на всю|самый яркий|ярче некуда)")
+LIGHT_MIN_RE = re.compile(r"(минимум|минимал\w*|самый тусклый|самый слабый)")
 LIGHT_PCT_RE = re.compile(r"(\d{1,3})\s*(%|процент)")
 AUTOTEST_RE = re.compile(r"авто\s*-?\s*тест")
 
@@ -1134,10 +1136,13 @@ def light_command(heard):
         return f"/light {v}", f"Хорошо, свет на {v} процентов."
     if "половин" in t:
         return "/light 50", "Хорошо, свет на половину."
-    if LIGHT_OFF_RE.search(t) or LIGHT_DOWN_RE.search(t) and "минимал" in t:
-        return "/light off", "Хорошо, сделала свет совсем мягким."
+    if LIGHT_MAX_RE.search(t):
+        return "/light 100", "Хорошо, свет на полную."
+    # гостю свет не выключаем совсем (10%): в темноте светильник не найти, а сенсор у тёмных светодиодов врёт
+    if LIGHT_OFF_RE.search(t) or LIGHT_MIN_RE.search(t):
+        return "/light 10", "Хорошо, сделала свет совсем мягким."
     if LIGHT_DOWN_RE.search(t):
-        return "/light down", "Хорошо, сделала свет потише."
+        return "/light down", "Хорошо, сделала свет потемнее."
     if LIGHT_UP_RE.search(t):
         return "/light up", "Хорошо, сделала свет ярче."
     if LIGHT_ON_RE.search(t):
