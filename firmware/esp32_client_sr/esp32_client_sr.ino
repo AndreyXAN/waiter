@@ -149,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 8
+#define FW_VERSION 9
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -952,6 +952,11 @@ void startDialog() {
   setState(WAIT_READY);
 }
 
+// Прошивка 9: после «выключить» касанием сенсор 2 с не слушаем. Раньше палец, убранный не сразу, или дрожание
+// показания сразу начинали новый разговор, и Катя снова говорила «Чем вам помочь?» (журнал 22.11.2026)
+const uint32_t BTN_COOLDOWN_MS = 2000;
+uint32_t btnFreeAt = 0;                   // раньше этого времени касание не начинает разговор
+
 void waitRelease() {
   while (btnDown()) { ws.loop(); delay(10); }
   delay(30);
@@ -970,6 +975,7 @@ void endConversationByButton() {
   convoActive = false;
   beep(440, 60);
   waitRelease();
+  btnFreeAt = millis() + BTN_COOLDOWN_MS;
   resetFlags();
   setState(IDLE);
 }
@@ -1570,8 +1576,10 @@ void otaOffer(const char *p, size_t len) {
   if (m + 32 > p + len) return;
   memcpy(otaOfferMd5, m, 32);
   otaOfferMd5[32] = 0;
+  // прошивка 9: таймер повтора сбрасываем только для новой версии. Раньше сервер предлагал ту же версию после
+  // каждого переподключения, и неудачная загрузка повторялась каждые 1,5 мин вместо 30
+  if (v != otaOfferVer) otaRetryAt = 0;
   otaOfferVer = v;
-  otaRetryAt = 0;
   Log.printf("На сервере новая прошивка версии %d (у меня %d): ставлю, как только не идёт разговор\n", v, FW_VERSION);
 }
 
@@ -2008,7 +2016,9 @@ void loop() {
   if (state != IDLE) noiseIdleStop();
   switch (state) {
     case IDLE:
-      if (btnDown()) {
+      if ((int32_t)(millis() - btnFreeAt) < 0) {
+        if (btnDown()) btnFreeAt = millis() + 500;   // палец ещё на сенсоре: ждём, пока уберут
+      } else if (btnDown()) {
         delay(20);
         if (btnDown()) {
           startDialog();
