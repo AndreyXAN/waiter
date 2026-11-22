@@ -309,6 +309,11 @@ inline int16_t clamp16(int32_t v) {
 
 // ---------- Кнопка: механическая, TTP223 или встроенный сенсор ----------
 uint32_t touchBase = 0;
+// Прошивка 10: гость выключил Катю касанием, а сервер уже готовил ответ — через 16 с он всё равно звучал
+// (журнал 22.11.2026, 17:57). Теперь звук, пришедший после выключения касанием, не играем, пока не начнётся
+// новый разговор или не придёт команда с панели (не дольше DROP_AFTER_END_MS)
+const uint32_t DROP_AFTER_END_MS = 60000;
+uint32_t dropAudioSince = 0;          // 0 = не выбрасываем
 uint32_t touchHitV = 0;               // показание, на котором засчитали последнее касание (пишем в журнал)
 const uint8_t TOUCH_HOLD = 10;        // столько замеров подряд (по 10 мс) выше порога = касание
 volatile bool spkOn = false;          // динамик играет: показания сенсора искажаются, не подстраиваемся
@@ -946,6 +951,7 @@ void startDialog() {
                (unsigned)touchBase, (unsigned)(touchBase * TOUCH_SENS));
   else Log.println("Начинаю разговор");
   touchHitV = 0;
+  dropAudioSince = 0;
   noiseIdleStop();
   micStop();
   resetFlags();
@@ -978,6 +984,8 @@ void endConversationByButton() {
   beep(440, 60);
   waitRelease();
   btnFreeAt = millis() + BTN_COOLDOWN_MS;
+  dropAudioSince = millis();
+  if (!dropAudioSince) dropAudioSince = 1;
   resetFlags();
   setState(IDLE);
 }
@@ -1096,6 +1104,7 @@ void sendTextQuestion(String q) {
   q.replace("\\", " ");
   resetFlags();
   convoActive = false;
+  dropAudioSince = 0;
   String m = String("{\"type\":\"text\",\"table\":") + TABLE_NUMBER + ",\"text\":\"" + q + "\"}";
   ws.sendTXT(m);
   setState(WAIT_REPLY);
@@ -1229,6 +1238,7 @@ void micMeter(int seconds) {
 //   любой другой текст — вопрос помощнику текстом
 bool handleCommand(String line) {
   line.trim();
+  dropAudioSince = 0;                     // команда с панели (/say и др.): её звук играем
   if (!line.startsWith("/")) return false;
   // эти можно и во время разговора
   if (line.startsWith("/status")) { printStatus(); return true; }
@@ -1991,6 +2001,12 @@ void loop() {
   otaLoop();
   lampLoop();
 
+  if (gPlayReady && dropAudioSince && (state != IDLE || convoActive || millis() - dropAudioSince > DROP_AFTER_END_MS))
+    dropAudioSince = 0;
+  if (gPlayReady && dropAudioSince) {
+    gPlayReady = false;
+    Log.println("Ответ пришёл после выключения касанием: не проигрываю");
+  }
   if (gPlayReady) {
     gPlayReady = false;
     bool inReply = (state == WAIT_REPLY && convoActive);
