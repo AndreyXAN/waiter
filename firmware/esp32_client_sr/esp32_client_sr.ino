@@ -149,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 10
+#define FW_VERSION 11
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -966,6 +966,24 @@ void lightRamp() {
   Log.printf("Яркость: %d%%\n", lightNow());
   btnFreeAt = millis() + 500;
 }
+
+// Прошивка 11: касание во время разговора. Короткое (палец убрали за 1 с) — true, разговор закончить;
+// долгое — меняем яркость, разговор продолжается (false). Раньше долгое касание обрывало разговор,
+// а палец на сенсоре плата принимала за залипание (журнал 22.11.2026)
+bool tapOrRamp() {
+  uint32_t t0 = millis();
+  while (btnDown()) {
+    ws.loop();
+    delay(10);
+    if (millis() - t0 > 1000) {
+      int m = fxMode;
+      lightRamp();
+      fxSet(m);
+      return false;
+    }
+  }
+  return true;
+}
 float calibNoise = NAN;
 
 // Фон зала за ms: тихие 20% окон по 0,1 с (как у замера шума); в burst — самое громкое окно (всплески музыки)
@@ -1297,7 +1315,7 @@ void autoTest() {
     }
     sum += "MIC_SHIFT " + String(MIC_SHIFT) + "; ";
     // 4. Громкость в тишине
-    if (!ttsSay("Сейчас я буду говорить всё громче. Коснитесь светильника, как только вам станет хорошо слышно.")) goto done;
+    if (!ttsSay("Сейчас я буду говорить всё громче. Коснитесь светильника сразу, как только вам станет слышно без напряжения. Самую большую громкость ждать не нужно.")) goto done;
     {
       int q = volumeRamp();
       if (q > 0 && !isnan(quiet)) { applyQuietVolume(q, quiet); sum += "тишина " + String(q) + "%; "; }
@@ -1329,16 +1347,16 @@ void autoTest() {
       recordPhrase(4000, pkL, pkR, loud, clip);
       float over = loud - noisy, need = roundf(burst - noisy + 3);
       if (need < 8) need = 8;
-      if (need > 20) need = 20;
-      if (over - 2 < need) {
+      if (need > 15) need = 15;               // прошивка 11: выше 15 дБ тихого гостя уже не слышно (автотест 22.11: 19 дБ)
+      if (over - 6 < need) {
         Log.printf("Автотест: речь в шуме громче фона лишь на %.0f дБ (музыка до +%.0f)\n", over, burst - noisy);
-        need = over - 2 < 8 ? 8 : roundf(over - 2);
+        need = over - 6 < 8 ? 8 : roundf(over - 6);   // запас 6 дБ на гостя, который говорит тише
       }
       SPEECH_OVER_DB = need;
       prefs.putFloat("spdb", need);
       Log.printf("Автотест: речь в шуме +%.0f дБ → проверка речи %.0f дБ\n", over, need);
       sum += "речь " + String(need, 0) + " дБ; ";
-      if (!ttsSay("Теперь снова коснитесь, как только станет хорошо слышно.")) goto done;
+      if (!ttsSay("Теперь снова коснитесь сразу, как только станет слышно без напряжения, громче ждать не нужно.")) goto done;
       int v = volumeRamp();
       if (v > 0) { applyNoisyVolume(v, noisy); sum += "шум " + String(v) + "% при " + String(noisy, 0) + " дБ; "; }
       noiseDb = noisy;
@@ -1495,7 +1513,8 @@ void waitRelease() {
 bool buttonPressed() {
   if (!btnDown()) return false;
   delay(20);
-  return btnDown();
+  if (!btnDown()) return false;
+  return tapOrRamp();
 }
 
 void endConversationByButton() {
@@ -1557,7 +1576,7 @@ bool listenTurn(bool skipBeep) {
   while (!gFinal && !gDone) {
     ws.loop();
     logPump();
-    if (convoActive && btnDown()) { userEnd = true; break; }
+    if (convoActive && btnDown() && tapOrRamp()) { userEnd = true; break; }
     fxTick();
     noiseTick(!speaking);
     if (millis() - lvAt >= 100) {
