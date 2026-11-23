@@ -192,6 +192,7 @@ sync_domains() {
            print "    @portal {"
            print "        host " d
            print "        path / /index.html"
+           print "        not header Connection *Upgrade*"
            print "    }"
            print "    handle @portal {"
            print "        root * " r
@@ -202,6 +203,21 @@ sync_domains() {
          {print}' "$CF" > "$tmp"
     if grep -q "@portal" "$tmp" && caddy_apply "$tmp"; then note="$note; главная с кабинетами включена"
     else note="$note; главную с кабинетами Caddy не принял, вернул прежнюю настройку"; fi
+  fi
+
+  # 1б. у главной embiant.ru корень «/» отдаётся порталом, но живая связь Кати (приложение официанта, столы,
+  # вход по QR) идёт WebSocket-ом тоже на «/». Без этой строки запрос-апгрейд попадает на портал и возвращает
+  # обычную страницу (HTTP 200) — связь не поднимается. Добавляем в уже стоящий @portal исключение для апгрейда.
+  if grep -q "@portal" "$CF" && ! awk '/@portal[[:space:]]*\{/{p=1} p&&/not header Connection \*Upgrade\*/{f=1} /^[[:space:]]*\}/&&p{p=0} END{exit !f}' "$CF"; then
+    awk 'BEGIN{inp=0;have=0}
+         /^[[:space:]]*@portal[[:space:]]*\{[[:space:]]*$/ {inp=1;have=0;print;next}
+         inp && /not header Connection \*Upgrade\*/ {have=1}
+         inp && /^([[:space:]]*)\}[[:space:]]*$/ {
+             if(!have){match($0,/^[[:space:]]*/); print substr($0,1,RLENGTH) "    not header Connection *Upgrade*"}
+             inp=0;print;next}
+         {print}' "$CF" > "$tmp"
+    if caddy_apply "$tmp"; then note="$note; связь Кати на embiant.ru починена"
+    else note="$note; правку связи Кати Caddy не принял, вернул прежнюю настройку"; fi
   fi
 
   # 2. эмбиант.рф и www-адреса — отдельные блоки в конце Caddyfile, каждый когда его DNS готов
