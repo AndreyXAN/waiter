@@ -1157,6 +1157,63 @@ def kitchen_of(raw, d_from, d_to):
             "revenue": money(total_rev), "qty": round(total_qty)}
 
 
+# ---------------------------------------------------------------- нормы цехов для Кати: среднее время готовки из iiko
+COOK_FIELDS = ("Cooking.CookingDuration.Avg", "Cooking.KitchenTime.Avg", "Cooking.Cook1Duration.Avg")
+COOK_DAYS = 60               # за сколько последних дней берём среднее
+COOK_MIN_QTY = 30            # меньше стольких порций со временем — по цеху мало данных, норму не трогаем
+
+
+def minutes_of(v, seconds):
+    """Время из OLAP: число (секунды или минуты) или строка «Ч:ММ:СС». None — времени нет."""
+    if isinstance(v, str) and ":" in v:
+        try:
+            parts = [float(x) for x in v.split(":")]
+        except ValueError:
+            return None
+        while len(parts) < 3:
+            parts.insert(0, 0.0)
+        m = parts[0] * 60 + parts[1] + parts[2] / 60
+    else:
+        m = num(v) / 60 if seconds else num(v)
+    return m if 0 < m <= 180 else None
+
+
+def fetch_cook_times(server, key, d_from, d_to):
+    """Среднее время готовки по каждому блюду (с группой меню) и сколько порций продано. Только чтение."""
+    try:
+        cols = server.json("/v2/reports/olap/columns", {"key": key, "reportType": "SALES"})
+    except FinanceError:
+        cols = {}
+    have = set(cols) if isinstance(cols, dict) else set()
+    field = next((f for f in COOK_FIELDS if f in have), None) if have else COOK_FIELDS[0]
+    if not field:
+        return {"field": None, "rows": []}
+    group = next((f for f in MENU_GROUP_FIELDS if f in have), MENU_GROUP_FIELDS[0]) if have else MENU_GROUP_FIELDS[0]
+    rows = sales_olap(server, key, d_from, d_to, [group, "DishName"], ["DishAmountInt", field])
+    return {"field": field, "group": group, "rows": rows}
+
+
+def cook_norms_of(raw, shop_of, min_qty=COOK_MIN_QTY):
+    """Средние минуты по цехам Кати: {цех: {"min": минут, "qty": порций}}. Цех блюда решает shop_of(группа, название)
+    (те же слова, что у Кати). Среднее взвешено по порциям; блюда без времени (нет кухонного экрана) не считаются."""
+    if not raw.get("field"):
+        return {}
+    vals = [num(r.get(raw["field"])) for r in raw["rows"] if not isinstance(r.get(raw["field"]), str)]
+    vals = sorted(v for v in vals if v > 0)
+    seconds = bool(vals) and vals[len(vals) // 2] > 60          # медиана больше часа в минутах не бывает: это секунды
+    acc = {}
+    for r in raw["rows"]:
+        q = num(r.get("DishAmountInt"))
+        m = minutes_of(r.get(raw["field"]), seconds)
+        if q <= 0 or m is None:
+            continue
+        shop = shop_of(label(r.get(raw["group"])) or "", label(r.get("DishName")) or "")
+        a = acc.setdefault(shop, [0.0, 0.0])
+        a[0] += m * q
+        a[1] += q
+    return {k: {"min": max(1, min(180, int(round(s / q)))), "qty": int(round(q))} for k, (s, q) in acc.items() if q >= min_qty}
+
+
 def hours_text(hours):
     """[10, 11, 12, 15, 16] -> «10–13 ч и 15–17 ч»."""
     spans, start = [], None
@@ -1918,6 +1975,13 @@ class Finance:
             raw, x = self.server.session(lambda k: fetch_analysis(self.server, k, d_from, d_to))
             return analysis_of(build(raw, d_from, d_to, today, self.server.personal), raw, x, d_from, d_to, today)
         return self.cached(("analysis", d_from, d_to), refresh, make)
+
+    def cook_norms(self, shop_of, days=COOK_DAYS):
+        """Нормы цехов для Кати: среднее время готовки за последние days дней (один вход в iiko)."""
+        d_to = self.today()
+        d_from = d_to - datetime.timedelta(days=days - 1)
+        raw = self.server.session(lambda k: fetch_cook_times(self.server, k, d_from, d_to))
+        return {"norms": cook_norms_of(raw, shop_of), "field": raw.get("field"), "days": days}
 
     def cached(self, key, refresh, make):
         with self.lock:

@@ -278,6 +278,17 @@ def join_names(names):
     return ", ".join(names[:-1]) + " и " + names[-1]
 
 
+def quoted(name):
+    """«Карбонара»; «Вега-ролл» со свежим авокадо — без вторых кавычек"""
+    return name if name.startswith("«") else f"«{name}»"
+
+
+def join_or(names):
+    """«с мясом, с рыбой или без мяса»"""
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " или " + names[-1]
+
+
 def few_names(names, limit=8):
     """Длинный список вслух не читаем: первые limit и «и другие» (число «и ещё 78» на слух ничего не даёт)."""
     names = list(names)
@@ -505,7 +516,7 @@ PAY_HOW = ("Разблокируйте телефон и поднесите ег
            "и подержите пару секунд. На экране откроется счёт: проверьте сумму и оплатите удобным способом. "
            "Если ничего не появилось, проверьте, что в настройках телефона включён NFC. "
            "Если не получится, скажите «позовите официанта», и он принесёт счёт.")
-PAY_WAITER = "Хорошо, зову официанта и передала, что вы просите счёт. Спасибо, что выбрали нас!"
+PAY_WAITER = "Хорошо, зову официанта и передала, что вы просите счёт. Спасибо, что были у нас, будем рады видеть вас снова!"
 PAY_WORDS = ("оплат", "заплат", "расплат", "nfc", "энэфси", "метк", "бесконтакт", "телефоном")
 # «картой» по общему началу похоже на «картофель»: при поиске блюд банковскую карту пропускаем
 CARD_WORDS = {"карта", "карты", "карту", "картой", "карте", "картами", "картам", "карточкой", "карточку"}
@@ -560,6 +571,51 @@ DRINK_EXACT = {"кола", "колу", "колы", "ром", "рома", "кок
 # раздел меню — напитки, если в его названии есть такое слово («Авторские коктейли», «Кофе», «Ром»)
 DRINK_CATEGORY_STEMS = ("напит", "кофе", "чай", "чаи", "лимонад", "фреш", "сок", "коктейл", "настойк", "коньяк",
                         "водк", "виски", "ром", "текил", "джин", "биттер", "вермут", "ликер", "пиво", "газиров", "бар")
+# Выбор «деревом» (просьба Андрея 23.11.2026): длинный раздел не перечисляем, а спрашиваем, с чем гость хочет.
+# Главное в блюде: (ключ, «с чем» для вопроса, начала слов, крупная группа)
+FACETS = (("говядина", "с говядиной", ("говя", "говяж", "мраморн", "рибай", "пастрам", "телят"), "мясо"),
+          ("свинина", "со свининой", ("свин", "бекон", "ветчин", "колбас", "пепперон"), "мясо"),
+          ("курица", "с курицей", ("куриц", "курин", "кура", "цыпл"), "мясо"),
+          ("индейка", "с индейкой", ("индейк",), "мясо"),
+          ("баранина", "с бараниной", ("баран", "ягнят"), "мясо"),
+          ("лосось", "с лососем", ("лосос", "семг", "форел"), "рыба"),
+          ("тунец", "с тунцом", ("тунец", "тунц"), "рыба"),
+          ("угорь", "с угрём", ("угор", "угрем", "угря", "угре"), "рыба"),
+          ("рыба", "с рыбой", ("рыб", "дорадо", "сибас", "треск", "судак", "скумбри", "сельд"), "рыба"),
+          ("креветки", "с креветками", ("кревет",), "морепродукты"),
+          ("краб", "с крабом", ("краб",), "морепродукты"),
+          ("кальмар", "с кальмаром", ("кальмар",), "морепродукты"),
+          ("мидии", "с мидиями", ("мидии", "мидий", "мидиям", "мидия"), "морепродукты"),
+          ("морепродукты", "с морепродуктами", ("морепродукт", "осьминог", "гребеш", "устриц"), "морепродукты"),
+          ("грибы", "с грибами", ("гриб", "шампиньон", "портобел"), "без мяса"),
+          ("сыр", "с сыром", ("сыр", "моцарел", "камамбер", "формадж", "горгонзол"), "без мяса"))
+COARSE = (("мясо", "с мясом", ("мяс",)), ("рыба", "с рыбой", ("рыб",)),
+          ("морепродукты", "с морепродуктами", ("морепродукт", "морск")),
+          ("без мяса", "без мяса", ("овощ", "вегетар", "постн")))
+FACET_GROUP = {k: g for k, _, _, g in FACETS}
+FACET_LABEL = {k: lab for k, lab, _, _ in FACETS}
+COARSE_LABEL = {g: lab for g, lab, _ in COARSE}
+FACET_GENITIVE = {"мясо": "мяса", "рыба": "рыбы", "морепродукты": "морепродуктов", "говядина": "говядины",
+                  "свинина": "свинины", "курица": "курицы", "индейка": "индейки", "баранина": "баранины",
+                  "лосось": "лосося", "тунец": "тунца", "угорь": "угря", "креветки": "креветок", "краб": "краба",
+                  "кальмар": "кальмара", "мидии": "мидий", "грибы": "грибов", "сыр": "сыра"}
+PICK_ANY = ("любо", "равно", "неважн", "важно", "вкус", "посовет", "посоветуй", "выбер", "сама", "популяр", "хит")
+PICK_ALL = ("все", "всё", "перечисл", "назов", "назови", "список", "полност", "подряд")
+# «что у вас есть?», «расскажи меню», «что можно поесть?» — сначала крупные разделы
+OVERVIEW_OK = {"а", "ну", "и", "что", "чего", "у", "вас", "тебя", "есть", "можно", "поесть", "покушать", "перекусить",
+               "заказать", "взять", "меню", "в", "по", "расскажи", "расскажите", "покажи", "подскажи", "подскажите",
+               "какое", "вообще", "тут", "здесь", "сегодня", "из", "еды", "еда", "кухня", "кухни", "ваше", "ваша",
+               "мне", "нам", "пожалуйста", "вкусного", "интересного", "хорошего", "с", "начать", "бы", "вот", "такое",
+               "там", "у", "ли", "имеется", "сейчас"}
+OVERVIEW_KEY = ("меню", "поесть", "покушать", "перекусить", "еды", "еда", "кухня", "кухни")
+# крупные разделы для обзора: (как назвать, начала слов в названии раздела меню); первый подходящий
+MENU_GROUPS = (("закуски и салаты", ("закуск", "салат", "антипаст", "тапас")),
+               ("горячее", ("суп", "огн", "гриль", "горяч", "основн", "стейк", "паст", "ризотт", "лапш", "вок",
+                                   "мяс", "рыб", "плов", "шашлык")),
+               ("пицца", ("пицц", "кальцоне", "пинс")),
+               ("роллы", ("ролл", "суш", "сет", "сашим", "поке")),
+               ("десерты", ("десерт", "сладк", "выпеч")))
+HIDDEN_GROUP_STEMS = ("соус", "гарнир", "хлеб", "добав", "допол")
 STRONG_WORDS = ("покрепч", "крепк", "крепч", "крепл")
 SOFT_WORDS = ("безалког", "безалкаг")
 
@@ -642,6 +698,12 @@ class Assistant:
         sc = self.match_dishes(toks)
         if not sc:
             return []
+        # название целиком (от двух слов): «лимонад цитрус-малина» — именно он, а не «Лимонный фреш» по похожим словам
+        full = [d for d, _ in sc if len(self.name_tokens[d.id]) >= 2 and
+                all(any(same(q, nt) for q in toks) for nt in self.name_tokens[d.id])]
+        if full:
+            most = max(len(self.name_tokens[d.id]) for d in full)
+            return [d for d in full if len(self.name_tokens[d.id]) == most]
         top = sc[0][1]
         best = [d for d, s in sc if s >= top - 1e-9]
         if len(best) > 1:
@@ -737,6 +799,13 @@ class Assistant:
         toks = tokens(text)
         raw_toks = list(toks)
 
+        # «нас трое»: дальше по каждому блюду спросим, одну на стол или каждому
+        m = re.search(r"\bнас (\w+)|\bмы (вдвоем|втроем|вчетвером|впятером)", " ".join(toks))
+        if m:
+            g = {"двое": 2, "трое": 3, "четверо": 4, "пятеро": 5, "шестеро": 6, "вдвоем": 2, "втроем": 3,
+                 "вчетвером": 4, "впятером": 5}.get(m.group(1) or m.group(2)) or NUM_WORDS.get(m.group(1) or "")
+            if g and g > 1:
+                state["guests"] = g
         # гость отвечает на уточнение к заказу («Прожарка: с кровью, средняя...?»)
         if state.get("pending_order") and toks:
             return self.continue_order(text, toks, state)
@@ -762,6 +831,116 @@ class Assistant:
             # «Назвать остальные?» — «да», «давайте», «а какие ещё?»
             return self.say_list(more["lead"], [self.by_id[i] for i in more["ids"] if i in self.by_id], state,
                                  start=more["start"], tail=more.get("tail", ""), all_ids=more.get("all"))
+        if pending not in ("relay", "bill_upsell", "bill_pay", "offer", "serve_first") and toks:
+            r = self.drink_guide(text, toks, state, pending)
+            if r:
+                return r
+            if pending == "call_extra" and not state.get("pending"):
+                state["pending"] = "call_extra"       # не напиток: дальше разберёт ответ на «пока он идёт…»
+        sugg = [self.by_id[i] for i in state.get("suggested", []) if i in self.by_id]
+        if pending in ("take_order", "more_list") and (pending == "take_order" or state.get("order_list")) and \
+                sugg and toks and len(toks) <= 5 and not asks(toks):
+            # «Лимонады у нас цитрус-малина, цитрус-огурец…» — «цитрус-малина»: гость выбрал из названных
+            key = [t for t in toks if t not in STOP and t not in YES_WORDS and not has_word([t], *REQUEST_VERBS)]
+            hit = [d for d in sugg if key and all(any(same(t, u) for u in tokens(d.name)) for t in key)]
+            if len(hit) == 1:
+                state.pop("order_list", None)
+                r = self.request_reply("хочу " + hit[0].name, tokens("хочу " + hit[0].name), state)
+                if r and r.intent in ("order", "order_clarify"):
+                    return r
+        if toks and state.get("orders") and "?" not in text and len(toks) <= 5 and not asks(toks) and \
+                not self.is_cancel(toks) and not has_word(toks, "расскаж", "что", "какой", "какая", "какое", "сколько"):
+            # гость уже заказывает и просто называет блюдо («Картофель фри») — это заказ; «Всё верно?» его страхует
+            key = [t for t in toks if t not in STOP and t not in YES_WORDS and len(t) >= 3]
+            hit = self.best_dishes(key) if key else []
+            if len(hit) == 1 and hit[0].available and \
+                    all(any(same(t, u) for u in self.name_tokens[hit[0].id]) for t in key):
+                r = self.request_reply("хочу " + hit[0].name, tokens("хочу " + hit[0].name), state)
+                if r and r.intent in ("order", "order_clarify"):
+                    return r
+        if pending == "take_order" and toks and not asks(toks) and not self.is_cancel(toks) and \
+                self.best_dishes([t for t in toks if len(t) >= 3]):
+            # «Слушаю вас» — «цезарь с курицей и капучино»: это заказ, даже без «хочу»
+            r = self.request_reply("хочу " + text, tokens("хочу " + text), state)
+            if r and r.intent in ("order", "order_clarify", "order_dup", "order_unavailable"):
+                return r
+        # «что есть к пиву?», «орешки к пиву есть?»: закуски из меню (заход 3), а не список пива
+        nuts = ("орех", "орешк", "фисташ", "чипс", "сухар", "джерк", "арахис", "миндал")
+        if re.search(r"\bк пив", " ".join(toks)) and not self.best_dishes(
+                [t for t in toks if len(t) >= 4 and not t.startswith("пив") and t != "есть" and not starts(t, *nuts)]):
+            snack = [d for d in self.dishes if d.available and d.category in ("Горячие закуски", "Антипасти") and
+                     not self.allergy_hits(d, state)]
+            pick = [d for w in ("вялен", "колбаск", "стрипс") for d in snack if w in d.name.lower()][:3]
+            if pick:
+                state["suggested"] = [d.id for d in pick]
+                state["pending"] = "take_order"
+                state["order_list"] = True
+                miss = "Такого у нас нет, но " if has_word(toks, *nuts) else ""
+                t = (miss + ("к" if miss else "К") + " пиву хорошо подойдут " +
+                     join_names([d.name[:1].lower() + d.name[1:] for d in pick]) +
+                     ". Можно собрать и ассорти из антипасти. Что предложить?")
+                return Reply("recommend", t, [], [d.id for d in pick])
+        # касание светильника (решение Андрея 23.11.2026): «Позвать официанта?» — «да»: вызов сразу и «пока он идёт,
+        # могу чем-то помочь?»; «нет, подскажи…» — наводящие вопросы, вызов не уходит
+        if pending == "call_ask" and toks:
+            r = self.call_ask_reply(text, toks, state)
+            if r:
+                return r
+        if pending == "call_extra" and toks:
+            r = self.call_extra_reply(text, toks, state)
+            if r:
+                return r
+        # «не знаю, посоветуй что-нибудь»: как официант — сначала один вопрос, потом одно-два блюда (заход 1)
+        adv = state.pop("advise", None)
+        if pending == "advise" and adv is not None and toks:
+            r = self.advise_reply(toks, adv, state)
+            if r:
+                return r
+        prev = [self.by_id[i] for i in state.get("suggested", []) if i in self.by_id]
+        if prev and has_word(toks, "еще") and has_word(toks, "посовет", "предлож", "есть", "вариант") and \
+                len(toks) <= 6 and not self.match_categories(toks) and not self.is_drink(prev[0]):
+            # «а что ещё посоветуете?» после двух салатов — другие салаты, а не случайные хиты (заход 2)
+            cats = {d.category for d in prev}
+            rest = [d for d in self.dishes if d.category in cats and d.available and d.id not in {x.id for x in prev}
+                    and not self.allergy_hits(d, state)]
+            if rest:
+                r = self.suggest(rest, state, "Ещё советую", 3, rotate=False)
+                if r:
+                    r.text = r.text.replace(" Про любое расскажу подробнее.", " Что выберете?")
+                    state["pending"] = "take_order"
+                    state["order_list"] = True
+                    return r
+        if self.wants_advice(toks, pending):
+            return self.advise_start(toks, state)
+        # шаги официанта: «бывали у нас?», «что подать первым?», «к стейку бокал вина?», «десерт перед счётом?»
+        offer_id = state.pop("offer", None)
+        bill_text = state.pop("bill_text", None)
+        if toks and pending in ("welcome", "serve_first", "offer", "bill_upsell", "bill_pay"):
+            r = None
+            if pending == "welcome":
+                r = self.welcome_reply(toks, state)
+            elif pending == "serve_first":
+                r = self.serve_reply(toks, state)
+            elif pending == "offer" and offer_id:
+                r = self.offer_reply(toks, offer_id, state)
+            elif pending == "bill_upsell":
+                r = self.bill_upsell_reply(text, toks, bill_text or "", state)
+            elif pending == "bill_pay":
+                r = self.bill_pay_reply(toks, state)
+            if r:
+                return r
+        pick = state.pop("pick", None)
+        if pending in ("pick", "more_list") and pick:
+            # «Вам с мясом или с рыбой?» — «с мясом», «давайте говядину», «без мяса», «любой»
+            r = self.pick_reply(toks, pick, state)
+            if r:
+                return r
+        groups = state.pop("groups", None)
+        if pending == "menu_group" and groups:
+            # «У нас есть закуски и салаты, супы и горячее… С чего начнём?» — «горячее»
+            r = self.group_reply(toks, groups, state)
+            if r:
+                return r
         if pending == "review":
             r = self.review_reply(text, toks, state)
             if r:
@@ -811,7 +990,13 @@ class Assistant:
         counting = {"раз", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "проверка",
                     "тест", "микрофон", "алло"}
         sound_check = toks and (all(t.isdigit() or t in counting for t in toks) and len(toks) >= 2 or
-                                has_word(toks, "слышно", "слышишь", "слышите") and len(toks) <= 5)
+                                has_word(toks, "слышно", "слышишь", "слышите") and len(toks) <= 5 or
+                                # журнал 22.11: «тест связи», «проверка связи», «как ты меня слышишь, хорошо или плохо?»,
+                                # «ты слышала речь?» — нейросеть отвечала «я программа-помощник»
+                                has_word(toks, "тест", "провер") and has_word(toks, "связ", "слыш", "кричиш") or
+                                toks in (["тест"], ["тест", "проверки"], ["проверка", "связи"]) or
+                                has_word(toks, "слыш") and has_word(toks, "меня", "речь", "хорошо", "плохо") and
+                                len(toks) <= 16 and not self.best_dishes(toks))
         tech = has_word(toks, "динамик", "микрофон", "звук", "сломал", "глюч", "зависл") or \
             ("не" in toks and has_word(toks, "работа", "слыш", "отвеча", "говори"))
         if tech and has_word(toks, "микрофон", "слыш") and \
@@ -857,6 +1042,13 @@ class Assistant:
             return Reply("venue", "Это лучше спросить у официанта, он подскажет. Позвать его?",
                          [action("suggest_waiter", "")])
 
+        # «что у вас есть?», «расскажи меню»: сначала крупные разделы, дальше гость выбирает сам
+        if toks and all(t in OVERVIEW_OK for t in toks) and \
+                (has_word(toks, *OVERVIEW_KEY) or ("что" in toks and "есть" in toks)):
+            r = self.menu_overview(state)
+            if r:
+                return r
+
         # пустой звук / шум; «а из чего она?» после блюда — не шум, а вопрос про него
         meaningful = [t for t in toks if t not in STOP and len(t) >= 3 and t not in FILLERS]
         about_last = state.get("last_dish") and any(t in PRONOUNS for t in toks) and "из чего" in " ".join(toks)
@@ -880,6 +1072,15 @@ class Assistant:
             return self.with_review(Reply("call_waiter", "Сейчас позову официанта. Он скоро подойдёт.",
                                           [action("call_waiter", "вызов официанта")]), state, after_order=True)
 
+        # «когда будет готово моё блюдо?», «сколько ещё ждать?»: по заказу в iiko отвечает сервер (время с отправки
+        # на кухню); сюда доходит, если данных iiko нет — честно передаём вопрос официанту
+        if re.search(r"сколько (еще |нам |мне )*(ждать|ожидать)|когда (же )?(принесут|подадут|будет готов|будут готов|"
+                     r"приготов|будет (наш|мой|моя|мое|наша|наше)|принесете)|(долго|скоро) (еще|ли)|"
+                     r"(наш|мой|моя|мое|наша|наше|наши) \w+ (готов|скоро)", " ".join(toks)) and \
+                (has_word(toks, "наш", "мой", "моя", "мое", "наша", "наше", "наши", "ждать") or not self.best_dishes([t for t in toks if len(t) >= 4 and t not in STOP and
+                                      not starts(t, "готов", "приготов", "принес", "подад", "ждать", "скоро", "долго")])):
+            return Reply("wait_ask", "Точно скажет официант: я передала ему ваш вопрос, он подойдёт.",
+                         [action("call_waiter", "гость спрашивает, когда будет готов заказ")])
         if self.complaint(text, toks):
             # отзыв в отчёт отсюда не пишем: «ты забыла…» и шутки уже давали ложные жалобы; решает официант
             return Reply("complaint", "Извините, пожалуйста. Сейчас позову официанта, он во всём разберётся.",
@@ -904,11 +1105,17 @@ class Assistant:
                 # «разделить счёт на двоих», «уберите это из счёта»: это решает официант
                 return Reply("bill", "Хорошо, позову официанта, он всё сделает со счётом.",
                              [action("bill", f"запрос счёта: {joined_all}")])
-            if has_word(toks, "официант", "налич", "карт") or bill_q:
+            if bill_q:
                 return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True),
                                         state)
-            state["pending"] = "pay_help"
-            return Reply("bill_offer", "Хорошо. " + PAY_OFFER)
+            # как официант: перед счётом — десерт или кофе (один раз), потом общий/раздельный и способ оплаты
+            r = self.bill_upsell(text, toks, state)
+            if r:
+                return r
+            if has_word(toks, "официант"):
+                return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True),
+                                        state)
+            return self.bill_pay_ask(state, text)
 
         # «как оплатить телефоном?», «где метка?»
         if has_word(toks, *PAY_WORDS) and not self.best_dishes(toks):
@@ -1108,6 +1315,12 @@ class Assistant:
             if r:
                 return self.remember(r, state, dish)
 
+        # «прими у меня заказ», «мы готовы сделать заказ»: слушаем, ничего не перечисляем (журнал светильника 23.11)
+        if has_word(toks, "заказ") and has_word(toks, "прим", "оприм", "запиш", "сдела", "оформ", "готов", "хоч", "хот") and \
+                not found and not asks(toks) and not self.is_cancel(toks) and \
+                not has_word(toks, "заказал", "заказано", "передал", "официант"):
+            return self.take_order(toks, state)
+
         # --- 4. заказ / бытовые просьбы ---
         # «заменили чувствительность» — рассказ о прошлом, а не просьба «замените»
         req_toks = [t for t in toks if not (starts(t, "замен", "поменя") and t.endswith(("ли", "ла", "л", "ло")))]
@@ -1134,6 +1347,18 @@ class Assistant:
             r = self.request_reply(f"хочу {dish.name}", tokens(f"хочу {dish.name}"), state)
             if r:
                 return self.remember(r, state, dish)
+        if request_mode or (has_word(toks, "бокал", "бутыл") and not asks(toks)):
+            # «хочу лимонад» (их семь), «бокал красного»: гость ещё не выбрал — называем два-три, а не первый попавшийся
+            r = self.family_reply(toks, state)
+            if r:
+                return r
+        if request_mode and cats and not found and not dish and \
+                not any(c in self.drink_cats or c == WINE_CATEGORY for c in cats) and \
+                len([d for d in self.dishes if d.category in cats]) > 1:
+            # «хочу суп»: какой именно — называем два-три, а не заказываем первый попавшийся «крем-суп»
+            rec = self.recommend_reply(toks, dtoks, dish_toks, cats, found, anchor, dish, state)
+            if rec:
+                return rec
         if request_mode or (has_word(toks, "заказ") and has_word(toks, "хотим", "хочу", "готовы", "сделать")):
             r = self.request_reply(text, toks, state)
             if r:
@@ -1754,7 +1979,9 @@ class Assistant:
                         break
                 break
         if not hint:
-            hint = f" В меню есть разделы: {few_names([c.lower() for c in self.categories], 7)}."
+            labels = [lab for lab, _ in self.menu_groups()] + (["бар"] if self.drink_cats else [])
+            hint = f" У нас есть {join_names(labels)}." if labels else \
+                f" В меню есть разделы: {few_names([c.lower() for c in self.categories], 7)}."
         state["pending"] = "suggest_waiter"
         return Reply("not_in_menu", f"Такого блюда в нашем меню я не нашла.{hint.rstrip()} "
                                     "Если хотите, позову официанта.", [action("suggest_waiter", "")])
@@ -1810,6 +2037,10 @@ class Assistant:
         """Фраза официанта о блюде (колонка «История» = лист «Подача»). Цену и вес не называем:
         гость спросит сам, если блюдо заинтересует (так решил Андрей 2026-10-24)."""
         s = dish.story.strip()
+        # «Наше фирменное: …», «Фирменный: …» — это слово Катя почти не говорит (заход 1, Андрей 23.11.2026)
+        s = re.sub(r"^(наш[аеи]?\s+)?фирменн\w*(\s+блюдо)?\s*[:—–-]\s*", "", s, flags=re.I)
+        s = re.sub(r"\b(наш[аеи]?\s+)?фирменн\w*\s+", "", s, flags=re.I)
+        s = s[:1].upper() + s[1:]
         if s and s[-1] not in ".!?":
             s += "."
         return s
@@ -2024,12 +2255,12 @@ class Assistant:
         actions = []
         phrases = []
         ask = None
-        held = [(d, q) for d, q in items if d.options]
+        held = list(items)
         if held:
-            # такие блюда передадим официанту, когда гость ответит на уточнение (прожарка, молоко...)
-            items = [(d, q) for d, q in items if not d.options]
+            # заказ как у официанта (заходы Андрея 23.11.2026): уточнить прожарку и т. п., повторить «Всё верно?»,
+            # и только после «да» передать официанту. Молчание или кнопка — заказ всё равно уходит (flush_order).
             po = {"items": [{"dish_id": d.id, "name": d.name, "qty": q, "notes": []} for d, q in held],
-                  "queue": []}
+                  "queue": [], "confirm": True}
             for i, (d, _) in enumerate(held):
                 for k, (label, choices) in enumerate(d.options):
                     # «хочу мачете средней прожарки»: вариант назван сразу, переспрашивать не нужно
@@ -2038,31 +2269,17 @@ class Assistant:
                         po["items"][i]["notes"].append(f"{label.lower()}: {choices[n][0]}")
                     else:
                         po["queue"].append([i, k])
+            if (state.get("guests") or 0) > 1 and all(q == 1 for _, q in held) and \
+                    not any(t in NUM_WORDS for t in toks):
+                po["ask_qty"] = True     # компания (заход 3): по каждому блюду — одну на стол или каждому
             state["pending_order"] = po
-            if po["queue"]:
-                ask = self.option_question(po, first=True, also=bool(items))
-            else:
-                act, phrase = self.finish_order(state)
-                actions.append(act)
-                phrases.append(phrase + " Он скоро подойдёт.")
-        if items:
-            orders = state.setdefault("orders", [])
-            for d, q in items:
-                orders.append({"dish_id": d.id, "name": d.name, "qty": q})
-            acts_items = [{"dish_id": d.id, "name": d.name, "qty": q} for d, q in items]
-            spoken = join_names([f"{d.name}, {portions(q)}" if q > 1 else d.name for d, q in items])
-            actions.append(action("order", "заказ: " + ", ".join(
-                f"{d.name} × {q}" for d, q in items), acts_items))
-            phrases.append(f"Записала и передала официанту: {spoken}." + ("" if held else " Он подойдёт и уточнит детали."))
-            risky = [(d, self.allergy_hits(d, state)) for d, _ in items]
-            risky = [(d, h) for d, h in risky if h]
+            ask = self.option_question(po, first=True) if po["queue"] else self.confirm_question(po)
+            risky = [(d, self.allergy_hits(d, state)) for d, _ in held]
             for d, h in risky:
-                phrases.append(f"Обратите внимание: в блюде «{d.name}» есть "
-                               f"{join_names([f'«{a}»' for a in h])}, а вы говорили об аллергии. "
-                               "Я предупредила официанта.")
-            if risky:
-                actions[-1]["text"] += " | ВНИМАНИЕ, аллергия гостя: " + ", ".join(
-                    sorted({a for _, h in risky for a in h}))
+                if h:
+                    phrases.append(f"Обратите внимание: в блюде «{d.name}» есть "
+                                   f"{join_names([f'«{a}»' for a in h])}, а вы говорили об аллергии.")
+            items = []
         for key, label in services:
             actions.append(action("service", label))
             state["asked"] = (state.get("asked", []) + [label])[-10:]
@@ -2082,8 +2299,7 @@ class Assistant:
             return Reply("order_dup", " ".join(phrases), [], [d.id for d in dup])
         if not actions and not missing:
             if has_word(toks, "заказ"):
-                return Reply("call_waiter", "Хорошо, позову официанта, чтобы он принял заказ.",
-                             [action("call_waiter", "стол готов сделать заказ")])
+                return self.take_order(toks, state)     # «хочу заказать»: Катя принимает заказ сама
             return None
         intent = "order" if items or held else ("service" if services else "order_unavailable")
         return Reply(intent, " ".join(phrases), actions, [d.id for d, _ in items] + [d.id for d, _ in held])
@@ -2098,6 +2314,11 @@ class Assistant:
         name = d.name[:1].lower() + d.name[1:]
         lead = (f"Теперь {name}." if also else f"Хорошо, {name}.") if first or k == 0 else ""
         q = f"{label}: {', '.join(names[:-1])} или {names[-1]}?"
+        if first and not also and len(po["items"]) > 1:
+            # «два борща и цезарь»: сначала повторяем всё, потом спрашиваем про одно блюдо
+            spoken = [(f"{it['name']}, {portions(it['qty'])}" if it["qty"] > 1 else it["name"]) for it in po["items"]]
+            lead = "Хорошо: " + join_names([x[:1].lower() + x[1:] for x in spoken]) + "."
+            q = f"{d.name}, {label.lower()}: {', '.join(names[:-1])} или {names[-1]}?"
         return (lead + " " + q).strip()
 
     @staticmethod
@@ -2134,18 +2355,670 @@ class Assistant:
         act = action("order", "заказ: " + ", ".join(parts),
                      [{"dish_id": it["dish_id"], "name": it["name"], "qty": it["qty"], "notes": it["notes"]}
                       for it in po["items"]])
-        d0 = self.by_id.get(po["items"][0]["dish_id"])
-        warn = self.allergy_warning(d0, state) if d0 else ""
+        risky = [self.by_id[it["dish_id"]] for it in po["items"]
+                 if it["dish_id"] in self.by_id and self.allergy_hits(self.by_id[it["dish_id"]], state)]
+        warn = "Я предупредила официанта об аллергии." if risky else ""
         if warn:
-            act["text"] += " | ВНИМАНИЕ, аллергия гостя"
+            act["text"] += " | ВНИМАНИЕ, аллергия гостя: " + ", ".join(sorted({a for d in risky
+                                                                             for a in self.allergy_hits(d, state)}))
         return act, f"Записала и передала официанту: {join_names(spoken)}." + (" " + warn if warn else "")
+
+    def confirm_question(self, po):
+        """«Цезарь с курицей и два капучино. Всё верно?»"""
+        spoken = []
+        for it in po["items"]:
+            notes = [n.replace(": ", " ") for n in it["notes"] if not n.endswith(NOTE_SPECIAL)]
+            spoken.append((f"{it['name']}, {portions(it['qty'])}" if it["qty"] > 1 else it["name"]) +
+                          (", " + ", ".join(notes) if notes else ""))
+        t = join_names([x[:1].lower() + x[1:] if n else x for n, x in enumerate(spoken)])
+        if po.get("ask_qty"):
+            return t[:1].upper() + t[1:] + (". Каждому или одну на стол?" if len(po["items"]) == 1 else
+                                             ". Это каждому или по одной на стол?")
+        return t[:1].upper() + t[1:] + ". Всё верно?"
+
+    def confirm_order(self, state):
+        """Гость сказал «да, верно»: заказ уходит официанту, дальше — как официант: что подать первым, вино, гарнир."""
+        po = state.get("pending_order") or {}
+        ids = [it["dish_id"] for it in po.get("items", [])]
+        act, phrase = self.finish_order(state)
+        warn = " Я предупредила официанта об аллергии." if "Я предупредила" in phrase else ""
+        if state.pop("bill_after", False):
+            # десерт заказали вместо счёта: дальше — сам счёт
+            b = self.bill_pay_ask(state)
+            return Reply("order", "Передала официанту." + warn + " " + b.text.replace("Хорошо. ", "", 1),
+                         [act] + b.actions, ids)
+        return Reply("order", "Передала официанту." + warn + self.after_order(ids, state), [act], ids)
+
+    def course(self, d):
+        """Блюдо: "drink", "start" (салаты, закуски, супы), "main" (горячее, паста, пицца, роллы), "dessert"."""
+        c = d.category.lower()
+        if self.is_drink(d) or d.category == WINE_CATEGORY:
+            return "drink"
+        if "десерт" in c:
+            return "dessert"
+        if any(w in c for w in ("салат", "закуск", "антипаст", "суп")):
+            return "start"
+        if any(w in c for w in ("соус", "гарнир")):
+            return "side"
+        return "main"
+
+    def after_order(self, ids, state):
+        """Следующий шаг официанта после заказа: что подать первым → вино к горячему → гарнир → напиток."""
+        dishes = [self.by_id[i] for i in ids if i in self.by_id]
+        ordered = [self.by_id[o["dish_id"]] for o in state.get("orders", []) if o["dish_id"] in self.by_id]
+        state["last_order"] = list(ids)
+        courses = {self.course(d) for d in dishes} - {"drink", "side"}
+        if len(courses) >= 2 or (len([d for d in dishes if self.course(d) in ("start", "main")]) >= 2 and
+                                 len({d.category for d in dishes if self.course(d) in ("start", "main")}) >= 2):
+            state["pending"] = "serve_first"
+            state["serve"] = [d.id for d in dishes if self.course(d) not in ("drink", "side")]
+            return " Что подать первым?"
+        return self.next_offer(dishes, ordered, state)
+
+    def next_offer(self, dishes, ordered, state):
+        offered = state.setdefault("offered", [])
+        hot = [d for d in dishes if self.course(d) == "main"]
+        has_wine = any(d.category == WINE_CATEGORY for d in ordered)
+        for d in hot:
+            w = self.by_name.get((d.wine or "").lower())
+            if w and w.available and not has_wine and "wine" not in offered:
+                offered.append("wine")
+                state["pending"] = "offer"
+                state["offer"] = w.id
+                state["last_dish"] = w.id
+                why = f" {d.wine_why.rstrip('.')}." if d.wine_why else ""
+                return f" К блюду «{d.name}» советую бокал вина {w.name}.{why} Принести?"
+        sides = [x for x in self.dishes if self.course(x) == "side" and x.available and "гарнир" in x.category.lower()]
+        if sides and any(d.category == "Блюдо на огне" or "огн" in d.category.lower() for d in hot) and \
+                not any(self.course(o) == "side" for o in ordered) and "side" not in offered:
+            offered.append("side")
+            pick = [x for x in sides if x.hit][:1] + [x for x in sides if not x.hit][:2]
+            pick = pick[:2]
+            state["suggested"] = [x.id for x in pick]
+            state["pending"] = "take_order"
+            return f" К нему гарнир? Например, {join_names([x.name[:1].lower() + x.name[1:] for x in pick])}."
+        if dishes and not any(self.course(o) == "drink" for o in ordered) and "drink" not in offered and \
+                all(self.course(d) != "drink" for d in dishes):
+            offered.append("drink")
+            state["pending"] = "take_order"
+            return " Что будете пить?"
+        return " Что-нибудь ещё?"
+
+    # ---------- шаги официанта ----------
+
+    def welcome_reply(self, toks, state):
+        """«Вы у нас раньше бывали?» — «да» / «нет, впервые». Дальше, как официант, — напиток."""
+        if len(toks) > 6 or asks(toks) or self.best_dishes([t for t in toks if len(t) >= 4]):
+            return None
+        offered = state.setdefault("offered", [])
+        if "drink" not in offered:
+            offered.append("drink")
+        state["pending"] = "take_order"
+        if has_word(toks, "впервые", "первый", "перв") or toks[0] in ("нет", "неа") or \
+                ("не" in toks and has_word(toks, "был", "бывал")):
+            return Reply("welcome", "Тогда тем более рада вам! Пока официант идёт, что будете пить? "
+                                    "Могу посоветовать вино к ужину, лимонад или чай.")
+        if any(t in YES_WORDS for t in toks) or has_word(toks, "был", "бывал", "заход", "приход", "конечно", "раз"):
+            return Reply("welcome", "Рада видеть вас снова! Пока официант идёт, что будете пить?")
+        return None
+
+    def serve_reply(self, toks, state):
+        """«Что подать первым?» — «салат», «сначала суп», «всё вместе», «как будет готово»."""
+        ids = state.pop("serve", [])
+        dishes = [self.by_id[i] for i in ids if i in self.by_id]
+        last = [self.by_id[i] for i in state.get("last_order", []) if i in self.by_id]
+        ordered = [self.by_id[o["dish_id"]] for o in state.get("orders", []) if o["dish_id"] in self.by_id]
+        joined = " ".join(toks)
+        if has_word(toks, "вместе", "сразу", "одновременн") or joined in ("все", "всё"):
+            note, said = "подать всё вместе", "Хорошо, подадим всё вместе."
+        elif has_word(toks, "готов", "неважн", "равно", "разниц"):
+            note, said = "подавать по готовности", "Хорошо, подадим по готовности."
+        else:
+            first = [d for d in self.best_dishes([t for t in toks if len(t) >= 3]) if d.id in ids]
+            if not first:
+                cats = set(self.match_categories(toks) or [])
+                first = [d for d in dishes if d.category in cats]
+            if not first:
+                words = {"start": ("салат", "суп", "закуск", "холодн", "антипаст", "перв"),
+                         "main": ("горяч", "основн", "мяс", "стейк", "пицц", "паст", "ролл", "рыб", "втор")}
+                for c, stems in words.items():
+                    if has_word(toks, *stems):
+                        first = [d for d in dishes if self.course(d) == c]
+                        break
+            if not first:
+                state["serve"] = ids
+                return None
+            names = join_names([d.name for d in first])
+            note, said = f"подать первым: {names}", f"Хорошо, сначала подадим {names}, остальное следом."
+        return Reply("service", said + self.next_offer(last or dishes, ordered, state),
+                     [action("service", note)], [d.id for d in dishes])
+
+    def offer_reply(self, toks, offer_id, state):
+        """«К стейку советую бокал Мальбека. Принести?» — «да» / «давай бутылку» / «нет, спасибо»."""
+        d = self.by_id.get(offer_id)
+        if not d:
+            return None
+        last = [self.by_id[i] for i in state.get("last_order", []) if i in self.by_id]
+        ordered = [self.by_id[o["dish_id"]] for o in state.get("orders", []) if o["dish_id"] in self.by_id]
+        others = [x for x in self.best_dishes([t for t in toks if len(t) >= 4 and t not in BOTTLE_WORDS])
+                  if x.id != d.id]
+        if others or asks(toks) or self.is_cancel(toks) or has_word(toks, "передума", "отмен"):
+            state["offer"] = offer_id if not self.is_cancel(toks) else None
+            return None
+        bottle = any(t in BOTTLE_WORDS for t in toks)
+        yes_set = YES_WORDS | {"неси", "несите", "принеси", "принесите", "бокал", "бокальчик", "можно", "буду",
+                               "будем", "хочу", "закажи", "закажите", "его", "это", "такое", "два", "две", "оба",
+                               "обоим", "нам", "мне", "одну", "один", "попробую", "попробуем"}
+        content = [t for t in toks if t not in yes_set and t not in STOP and t not in NO_WORDS and
+                   t not in BOTTLE_WORDS and t not in THANKS_WORDS | THANKS_FILLER]
+        if content:
+            # «счёт, пожалуйста», «позовите официанта» — не ответ на «Принести?»
+            return None
+        yes = any(t in yes_set for t in toks) or bottle
+        if toks[0] in ("нет", "неа", "не") or (not yes and any(t in NO_WORDS for t in toks)):
+            return Reply("decline", "Хорошо." + self.next_offer(last, ordered, state))
+        if not yes:
+            state["offer"] = offer_id
+            return None
+        n = 2 if has_word(toks, "два", "две", "оба", "обоим") else 1
+        state["pending_order"] = {"items": [{"dish_id": d.id, "name": d.name, "qty": n,
+                                             "notes": ["бутылка" if bottle else "бокал"]}], "queue": []}
+        act, _ = self.finish_order(state)
+        what = f"бутылку {d.name}" if bottle else (f"два бокала {d.name}" if n == 2 else f"бокал {d.name}")
+        ordered.append(d)
+        return Reply("order", f"Хорошо, передала официанту: {what}." + self.next_offer(last, ordered, state),
+                     [act], [d.id])
+
+    CALL_ASK = "Позвать официанта?"
+    CALL_EXTRA = "Зову официанта. Пока он идёт, могу чем-то помочь?"
+
+    def call_ask_reply(self, text, toks, state):
+        """Ответ на «Позвать официанта?» после касания. None — гость сразу сказал своё (заказ, счёт, вопрос)."""
+        yes = YES_WORDS | {"зови", "позови", "позовите", "зовите", "да", "давай", "надо", "нужно", "можно", "конечно",
+                           "пожалуйста", "официанта", "официант", "его", "ага", "угу", "будь", "добра", "любезна"}
+        rest = [t for t in toks if t not in NO_WORDS | {"нет", "не", "неа", "надо", "нужно", "пока", "спасибо"}]
+        if toks[0] in ("нет", "неа", "не") or (not rest and any(t in NO_WORDS for t in toks)):
+            if rest and (self.wants_advice(rest, "take_order") or has_word(rest, "посовет", "подскаж", "помог",
+                                                                            "совет", "выбр", "знаю")):
+                return self.advise_start(rest, state)
+            if rest:
+                return self.call_with_request(" ".join(rest), state)    # «нет, хочу пиво»
+            state["pending"] = "take_order"
+            return Reply("decline", "Хорошо. Чем могу помочь?")
+        if all(t in yes for t in toks) and not self.best_dishes([t for t in toks if len(t) >= 4 and t not in yes]):
+            state["pending"] = "call_extra"
+            act = action("call_waiter", "вызов официанта (гость коснулся светильника)")
+            act["touch"] = True
+            return Reply("call_waiter", self.CALL_EXTRA, [act])
+        if has_word(toks, "посовет", "подскаж", "помоги", "помогите", "совет") and \
+                not self.match_categories(toks) and self.wants_advice(toks, "take_order"):
+            return self.advise_start(toks, state)
+        return self.call_with_request(text, state)
+
+    def call_with_request(self, text, state):
+        """После «Позвать официанта?» гость сразу просит («счёт», «два пива»): это и есть «да» — вызов уходит сразу,
+        а заказ или счёт после «Всё верно?» прицепится к нему. Вопрос о меню вызова не делает."""
+        r = self._answer(text, state)
+        if not r or r.intent in ("out_of_scope", "unclear", "advise", "clarify", "not_in_menu", "decline", "hello",
+                                 "thanks", "goodbye", "bye", "sound_check", "tech") or \
+                any(a["type"] in ("call_waiter", "order", "bill", "service") for a in r.actions):
+            return r
+        if r.intent not in ("order_clarify", "bill_upsell", "bill_ask", "pay_help", "order_dup", "relay_ask") and \
+                not (r.intent == "recommend" and state.get("order_list")):
+            return r
+        act = action("call_waiter", "вызов официанта (гость коснулся светильника)")
+        act["touch"] = True
+        r.actions = [act] + r.actions
+        r.text = "Зову официанта. " + r.text
+        return r
+
+    def call_extra_reply(self, text, toks, state):
+        """Ответ на «Официант уже идёт. Могу что-то ему передать?». None — разбираем как обычно (заказ, счёт…)."""
+        joined = " ".join(toks)
+        quiet = {"нет", "не", "неа", "ничего", "надо", "нужно", "просто", "спасибо", "пусть", "подойдет", "подойти",
+                 "сам", "сами", "скажу", "скажем", "пока", "все", "сейчас", "хорошо", "ладно", "ок", "жду", "ждем",
+                 "ему", "лично", "позови", "позовите", "официанта", "официант", "а", "я", "мы", "да", "его"}
+        if all(t in quiet for t in toks) and not has_word(toks, "повтор", "счет"):
+            return Reply("decline", "Хорошо, официант скоро подойдёт.")
+        if has_word(toks, "повтор") or re.search(r"\b(еще|ещё) (раз|того же|по одной|по одному)|то же самое", joined):
+            # «повторить напитки»: что пили через Катю — тем же заказом; иначе передаём просьбой
+            drinks = {}
+            for o in state.get("orders", []):
+                d = self.by_id.get(o["dish_id"])
+                if d and (self.is_drink(d) or d.category == WINE_CATEGORY) and d.available:
+                    drinks[d.id] = drinks.get(d.id, 0) + o["qty"]
+            if drinks and not self.best_dishes([t for t in toks if len(t) >= 4 and not starts(t, "повтор", "напит")]):
+                po = {"items": [{"dish_id": i, "name": self.by_id[i].name, "qty": q, "notes": []}
+                                for i, q in drinks.items()], "queue": [], "confirm": True}
+                state["pending_order"] = po
+                return Reply("order_clarify", "Повторить: " + self.confirm_question(po)[:1].lower() +
+                             self.confirm_question(po)[1:], [], list(drinks))
+            if not self.best_dishes([t for t in toks if len(t) >= 4 and not starts(t, "повтор", "напит")]):
+                return Reply("service", "Хорошо, передала официанту: повторить напитки. Он уже идёт.",
+                             [action("service", "повторить напитки")])
+        if self.is_call_waiter(toks) and not has_word(toks, "счет", "передай", "скажи", "чтобы", "принес"):
+            return Reply("call_waiter", "Официант уже идёт к вам.")
+        bill = has_word(toks, "счет", "счета", "рассчит", "расчет")
+        food = [t for t in toks if not starts(t, "счет", "рассчит", "расчет", "принес", "дайт")]
+        if bill and self.best_dishes([t for t in food if len(t) >= 4 and t not in STOP]):
+            # «два капучино и счёт»: сначала заказ (с «Всё верно?»), после «да» — сам счёт
+            r = self.request_reply("хочу " + " ".join(food), tokens("хочу " + " ".join(food)), state)
+            if r and r.intent in ("order", "order_clarify") and state.get("pending_order"):
+                state["bill_after"] = True
+                state.setdefault("offered", []).append("bill")
+                return r
+        key = [t for t in toks if t not in STOP and t not in YES_WORDS and len(t) >= 3 and t not in ("еще", "и")]
+        if key and not asks(toks) and "?" not in text and not self.is_cancel(toks) and \
+                not has_word(toks, "счет", "посовет", "что", "какой", "какая", "какие", "сколько") and \
+                self.best_dishes(key):
+            # «и чизкейк», «два капучино»: дозаказ — по правилам заказа, с «Всё верно?»
+            r = self.request_reply("хочу " + text, tokens("хочу " + text), state)
+            if r and r.intent in ("order", "order_clarify"):
+                return r
+        return None
+
+    ADVISE_MAIN = ("плотн", "сыт", "голод", "поесть", "горяч", "основн", "обед", "ужин", "наесть", "сытн")
+    ADVISE_LIGHT = ("перекус", "легк", "легон", "немного", "небольш", "закус", "салат", "чуть")
+    ADVISE_KIND = (("мясо", ("мяс", "говяд", "свин", "стейк", "барани")), ("птица", ("птиц", "куриц", "курочк", "индейк")),
+                   ("рыба", ("рыб", "лосос")), ("морепродукты", ("морепрод", "кревет", "кальмар", "мидии")),
+                   ("без мяса", ("овощ", "вегет", "без мяса", "постн")))
+
+    def wants_advice(self, toks, pending):
+        """«Посоветуй что-нибудь», «не знаю, что взять» — без раздела, блюда и признака."""
+        if not toks or len(toks) > 12:
+            return False
+        joined = " ".join(toks)
+        ask = has_word(toks, "посовет", "порекоменд", "предлож", "подскаж") or \
+            (("не знаю" in joined or "не могу выбрать" in joined) and (pending == "take_order" or
+                                                                       has_word(toks, "заказ", "взять", "выбрать")))
+        if not ask or has_word(toks, "еще", "ребен", "дет", "вин", "пить", "напит", "пиво", "пива", "коктейл", "бар", "десерт", "сладк",
+                                    "кофе", "чай", "аллерг", *self.ADVISE_MAIN, *self.ADVISE_LIGHT,
+                                    *[w for _, ws in self.ADVISE_KIND for w in ws]):
+            return False
+        return not self.match_categories(toks) and \
+            not self.best_dishes([t for t in toks if len(t) >= 4 and t not in STOP and
+                                  not starts(t, "посовет", "порекоменд", "предлож", "подскаж", "знаю", "нибудь")])
+
+    def advise_start(self, toks, state):
+        state["pending"] = "advise"
+        state["advise"] = {}
+        return Reply("advise", "С удовольствием. Хотите поесть плотно или скорее перекусить?")
+
+    # тип блюда для «плотно» (23.11.2026, Андрей: на «птица» сразу пицца — сначала спросить, что за блюдо)
+    ADVISE_TYPES = (("горячее", "горячее блюдо", ("горяч", "огн", "огне", "стейк", "основн", "второе")),
+                    ("паста", "пасту", ("паст", "макарон", "спагет", "ризони")),
+                    ("пицца", "пиццу", ("пицц", "кальцон")), ("роллы", "роллы", ("ролл", "суши", "сет")),
+                    ("суп", "суп", ("суп",)), ("салат", "салат", ("салат",)),
+                    ("закуска", "закуску", ("закуск", "антипаст")))
+    ADVISE_KIND_LABEL = {"мясо": "с мясом", "птица": "с птицей", "рыба": "с рыбой", "морепродукты": "с морепродуктами",
+                         "без мяса": "без мяса"}
+
+    def advise_type(self, d):
+        c = d.category.lower()
+        if self.course(d) == "start":
+            return "суп" if "суп" in c else "салат" if "салат" in c else "закуска"
+        if self.course(d) != "main":
+            return None
+        for t, _, ws in self.ADVISE_TYPES[1:4]:
+            if any(w in c for w in ws):
+                return t
+        return "горячее"
+
+    def advise_kind(self, d):
+        if {"курица", "индейка"} & set(self.facets(d)):
+            return "птица"
+        return self.coarse(d)[0]
+
+    def advise_reply(self, toks, adv, state):
+        """Наводящие вопросы как у официанта: «плотно или перекусить?» → «горячее, пасту, пиццу или роллы?»
+        (или «салат или закуску?») → «с мясом, с птицей или с рыбой?» → два блюда. None — гость сказал другое."""
+        was = dict(adv)
+        if has_word(toks, *self.ADVISE_MAIN) and not has_word(toks, "закуск"):
+            adv["size"] = "main"
+        elif has_word(toks, *self.ADVISE_LIGHT):
+            adv["size"] = "light"
+        typ = next((t for t, _, ws in self.ADVISE_TYPES if has_word(toks, *ws)), None)
+        if typ == "горячее" and has_word(toks, "закуск"):
+            typ = "закуска"
+        if typ:
+            adv["type"] = typ
+            adv.setdefault("size", "light" if typ in ("салат", "закуска") else "main")
+        kind = "без мяса" if re.search(r"\bбез мяс|\bвегет|\bпостн", " ".join(toks)) else \
+            next((k for k, ws in self.ADVISE_KIND if has_word(toks, *ws)), None)
+        if kind:
+            adv["kind"] = kind
+            adv.setdefault("size", "main")
+        if has_word(toks, "любо", "равно", "неважн", "всё", "все", "сама", "удивит", "без разниц"):
+            adv.setdefault("size", "main")
+            if not adv.get("type"):
+                adv["type"] = "any"
+            elif not adv.get("kind"):
+                adv["kind"] = "any"
+        if not adv.get("size") or adv == was:
+            return None
+        food = [d for d in self.dishes if d.available and not self.is_drink(d) and d.category != WINE_CATEGORY and
+                not self.allergy_hits(d, state)]
+        k = adv.get("kind")
+        with_kind = lambda ds: [d for d in ds if self.advise_kind(d) == k] if k and k != "any" else ds    # noqa: E731
+        if not adv.get("type"):
+            if adv["size"] == "light":
+                state["pending"], state["advise"] = "advise", adv
+                return Reply("advise", "Хорошо. Вам салат или закуску?")
+            types = [t for t, _, _ in self.ADVISE_TYPES[:4] if with_kind([d for d in food if self.advise_type(d) == t])]
+            if len(types) > 1 and not adv.get("asked_type"):
+                adv["asked_type"] = True
+                state["pending"], state["advise"] = "advise", adv
+                labels = [lab for t, lab, _ in self.ADVISE_TYPES if t in types]
+                return Reply("advise", "Что вам ближе: " + ", ".join(labels[:-1]) + " или " + labels[-1] + "?")
+            adv["type"] = types[0] if types else "any"
+        t = adv["type"]
+        if t == "any":
+            sel = [d for d in food if self.course(d) == ("main" if adv["size"] == "main" else "start")]
+        else:
+            sel = [d for d in food if self.advise_type(d) == t]
+        if t in ("горячее", "any"):
+            order = ("Блюдо на огне", "Пасты")
+            sel.sort(key=lambda d: order.index(d.category) if d.category in order else len(order))
+        if not k and len(sel) > 3:
+            kinds = [x for x in self.ADVISE_KIND_LABEL if any(self.advise_kind(d) == x for d in sel)]
+            if len(kinds) >= 2:
+                adv["kind_asked"] = True
+                state["pending"], state["advise"] = "advise", adv
+                labels = [self.ADVISE_KIND_LABEL[x] for x in kinds[:4]]
+                return Reply("advise", "Вам " + ", ".join(labels[:-1]) + " или " + labels[-1] + "?")
+        sel = with_kind(sel) or sel
+        r = self.suggest(sel[:6], state, "Тогда советую", 2, rotate=False)
+        if not r:
+            return None
+        r.text = r.text.replace(" Про любое расскажу подробнее.", " Что выберете?")
+        state["pending"] = "take_order"
+        state["order_list"] = True
+        return r
+
+    # напитки как у официанта (просьба Андрея 23.11.2026, «давай напиток» → «передала: напиток» — ерунда):
+    # общее слово — один наводящий вопрос, раздел из многих позиций — три названия и «какой вам?», без длинных списков
+    DRINK_FILL = ("хочу", "хотим", "хотел", "хотела", "давай", "давайте", "принес", "принест", "дайт", "дай", "налей",
+                  "можно", "нибудь", "может", "будем", "буду", "закаж", "бокал", "стакан", "чашк", "чашеч", "порц", "чтоб")
+    DRINK_ROOT = ("напит", "выпить", "выпьем", "попить", "пить", "попьем", "выпивк")
+    DRINK_SOFT = ("безалког", "безалк")
+    DRINK_STRONG = ("покрепч", "крепк", "алкогол", "градус", "выпивк")
+
+    def drink_words(self, toks):
+        """Слова гостя без «хочу, давай, бокал…»: что осталось — то и просит."""
+        return [t for t in toks if t not in STOP and t not in YES_WORDS and t not in NUM_WORDS and
+                not starts(t, *self.DRINK_FILL) and t not in ("и", "или", "мне", "нам", "чем", "то")]
+
+    def drink_sections(self, words):
+        """Разделы бара, которые гость назвал целиком («виски», «кофе», «коктейли»): [] — назвал не раздел."""
+        cats = {}
+        for d in self.dishes:
+            if d.available and (self.is_drink(d) or d.category == WINE_CATEGORY):
+                cats.setdefault(d.category, []).append(d)
+        hit = [c for c in cats if words and all(any(same(t, u) or (len(t) >= 3 and u.startswith(t[:3]) and len(t) <= 4)
+                                                    for u in tokens(c)) for t in words)]
+        return [(c, cats[c]) for c in hit]
+
+    def drink_names(self, cat, items, state, tail=""):
+        """«Виски у нас «А», «Б» и «В», есть и другие. Какой вам?» — гость выбирает из названных."""
+        usual = ("капучин", "латте", "американо", "эрл", "апельсин")      # то, что гости берут чаще всего
+        items = sorted(items, key=lambda d: (not d.hit, not has_word(tokens(d.name), *usual)))
+        pick = [d for d in items if not self.allergy_hits(d, state)][:3]
+        if not pick:
+            return None
+        state["suggested"] = [d.id for d in pick]
+        state["pending"] = "take_order"
+        state["order_list"] = True
+        more = ", есть и другие" if len(items) > len(pick) else ""
+        lead = cat[:1].upper() + cat[1:].lower()
+        return Reply("recommend", f"{lead} у нас " + join_names([f"«{d.name}»" for d in pick]) + more + "." +
+                     tail + (" Что выберете?" if len(pick) > 1 else " Принести?"), [], [d.id for d in pick])
+
+    def drink_guide(self, text, toks, state, pending):
+        """Напиток без названия: «давай напиток», «что-нибудь безалкогольное», «хочу виски», «бокал вина».
+        None — гость назвал конкретную позицию или говорит не о напитках."""
+        if not toks or len(toks) > 8 or asks(toks) or "?" in text:
+            return None                 # вопрос «что выпить?», «есть безалкогольные?» — обзор бара, как раньше
+        stage = state.pop("drink", None) if pending == "advise_drink" else None
+        if stage is None and (self.is_cancel(toks) or has_word(toks, "нет", "не")):
+            return None                 # «нет, кофе не надо»
+        w = self.drink_words(toks)
+        if not w:
+            return None
+        joined = " ".join(toks)
+        soft = has_word(w, *self.DRINK_SOFT) or "без алкогол" in joined or (stage == "root" and w[0] in ("нет", "не"))
+        strong = not soft and (has_word(w, *self.DRINK_STRONG) or (stage == "root" and w[0] in ("да", "алкогольное")))
+        rest = [t for t in w if not starts(t, *self.DRINK_ROOT, *self.DRINK_SOFT, *self.DRINK_STRONG, "алкогол",
+                                         "без", "что", "нет", "не", "лучше", "что-то", "какой", "како", "напиток")]
+        if stage == "wine" or (has_word(w, "вин") and all(starts(t, "вин", *self.WINE_COLORS, "сух", "полу", "сладк")
+                                                         for t in w)):
+            color = next((v for k, v in self.WINE_COLORS.items() if has_word(w, k)), None)
+            if color:
+                r = self.answer(f"Посоветуйте {color} вино", state)
+                if r and r.intent == "recommend":
+                    r.text = r.text.replace(" Скажите, к какому блюду, и я подберу вино к нему.", " Что выберете?")
+                    state["pending"] = "take_order"
+                    state["order_list"] = True
+                    return r
+            if stage != "wine" and has_word(w, "вин"):
+                state["pending"], state["drink"] = "advise_drink", "wine"
+                return Reply("advise", "Вам красное, белое, розовое или игристое?")
+            if stage == "wine" and not rest:
+                return None
+        cocktail = has_word(w, "коктейл") or stage == "cocktail"
+        if cocktail and (stage == "cocktail" or all(starts(t, "коктейл", "легк", "освеж", "сладк", "крепк", "покрепч",
+                                                              "безалког", "авторск", "классич") for t in w)):
+            groups = (("безалког", "Безалкогольные коктейли"), ("авторск", "Авторские коктейли"),
+                      ("классич", "Классические коктейли"), ("крепк", "Классические коктейли"),
+                      ("покрепч", "Классические коктейли"), ("легк", "шприц"), ("освеж", "шприц"), ("сладк", "сладк"))
+            g = "Безалкогольные коктейли" if soft else next((v for k, v in groups if has_word(w, k)), None)
+            if not g:
+                if stage == "cocktail":
+                    return None
+                state["pending"], state["drink"] = "advise_drink", "cocktail"
+                return Reply("advise", "Вам покрепче или лёгкий, освежающий? Есть и безалкогольные.")
+            all_c = [d for d in self.dishes if d.available and "коктейл" in d.category.lower()]
+            if g == "шприц":
+                sel = [d for d in all_c if has_word(tokens(d.name), "шприц", "просекк") and "безалког" not in d.name.lower()]
+            elif g == "сладк":
+                sel = [d for d in all_c if has_word(tokens(d.name + " " + d.composition), "сладк", "колад", "десерт", "сироп",
+                                                     "ананас", "карамел") and "безалког" not in d.category.lower()]
+            else:
+                sel = [d for d in all_c if d.category == g]
+            r = self.suggest(sel or all_c, state, "Тогда советую", 2, rotate=False)
+            if r:
+                r.text = r.text.replace(" Про любое расскажу подробнее.", " Что выберете?")
+                state["pending"] = "take_order"
+                state["order_list"] = True
+                return r
+            return None
+        if soft and not rest:
+            state["pending"], state["drink"] = "advise_drink", "soft"
+            return Reply("advise", "Лимонад, свежевыжатый сок, чай или кофе? Есть и безалкогольные коктейли.")
+        if strong and not rest:
+            state["pending"], state["drink"] = "advise_drink", "strong"
+            return Reply("advise", "Пиво, вино или коктейль? Из крепкого есть виски, коньяк и настойки.")
+        if not rest and has_word(w, *self.DRINK_ROOT, "напиток"):
+            state["pending"], state["drink"] = "advise_drink", "root"
+            return Reply("advise", "С удовольствием. Вам что-нибудь безалкогольное или покрепче?")
+        full = [d for d in self.dishes if d.available and (self.is_drink(d) or d.category == WINE_CATEGORY) and rest and
+                all(any(same(t, u) for t in rest) for u in tokens(d.name)) and
+                all(any(same(t, u) for u in self.name_tokens[d.id]) for t in rest)]
+        if len(full) == 1:
+            # «Виски сауэр»: это название напитка, а не раздел «Виски»; без вопроса — заказ (с «Всё верно?»)
+            if asks(toks) or "?" in text:
+                return None
+            if pending not in ("take_order", "call_extra", "advise_drink", "more_list") and \
+                    not has_word(toks, *REQUEST_VERBS):
+                return None
+            r = self.request_reply("хочу " + text, tokens("хочу " + text), state)       # «два апероль шприца»: с числом
+            if r and r.intent in ("order", "order_clarify") and full[0].id in (r.dish_ids or []):
+                return r
+            state.pop("pending_order", None)
+            r = self.request_reply("хочу " + full[0].name, tokens("хочу " + full[0].name), state)
+            return r if r and r.intent in ("order", "order_clarify") else None
+        cats = self.drink_sections(rest)
+        if not cats:
+            return None if stage is None else None
+        if len(cats) > 1:
+            # «авторские» — и коктейли, и чаи: неясно, решает обычный разбор; «чай» — «Чай» и «Авторские чаи»
+            cats = [(c, ds) for c, ds in cats if any(same(t, tokens(c)[-1]) or tokens(c)[-1].startswith(t[:3]) for t in rest)]
+            if not cats:
+                return None
+        if len(cats) > 1 and all("коктейл" in c.lower() for c, _ in cats):
+            state["pending"], state["drink"] = "advise_drink", "cocktail"
+            return Reply("advise", "Вам покрепче или лёгкий, освежающий? Есть и безалкогольные.")
+        if len(cats) > 1:
+            cats.sort(key=lambda x: -len(x[1]))
+            items = [d for _, ds in cats for d in ds]
+            tail = " Есть и " + join_names([c[:1].lower() + c[1:] for c, _ in cats[1:]]) + "." if len(cats) > 1 else ""
+            return self.drink_names(cats[0][0], cats[0][1], state, tail) if len(cats[0][1]) >= 3 else \
+                self.drink_names(cats[0][0], items, state)
+        cat, items = cats[0]
+        if cat == WINE_CATEGORY:
+            state["pending"], state["drink"] = "advise_drink", "wine"
+            return Reply("advise", "Вам красное, белое, розовое или игристое?")
+        if len(items) <= 3 and stage is None:
+            return None                 # «пиво»: короткий раздел — как раньше, все три названия
+        return self.drink_names(cat, items, state)
+
+    WINE_COLORS = {"красн": "красное", "бел": "белое", "розов": "розовое", "игрист": "игристое"}
+
+    def family_reply(self, toks, state):
+        """Общее слово для нескольких позиций: «лимонад», «бокал красного». None — гость назвал конкретное."""
+        key = [t for t in toks if len(t) >= 4 and t not in STOP and t not in NUM_WORDS and t not in YES_WORDS and
+               not has_word([t], *REQUEST_VERBS) and t not in BOTTLE_WORDS and
+               not starts(t, "бокал", "порци", "пожалуйст", "можно", "еще", "налей", "стакан") and
+               t not in ("двое", "трое", "четверо", "пятеро", "вдвоем", "втроем", "вчетвером", "нас", "что",
+                         "нибудь", "него", "нему", "закуск", "всем", "каждому")]
+        if len(key) == 1 or (len(key) == 2 and has_word(key, "вин")):
+            color = next((v for k, v in self.WINE_COLORS.items() if any(t.startswith(k) for t in key)), None)
+            if color and (len(key) == 1 or has_word(key, "вин")) and has_word(toks, "бокал", "бутыл", "вин"):
+                r = self.answer(f"Посоветуйте {color} вино", state)
+                if r and r.intent == "recommend":
+                    state["pending"] = "take_order"
+                    state["order_list"] = True
+                    return r
+            if len(key) != 1:
+                return None
+            k = key[0]
+            fam = [d for d in self.dishes if d.available and
+                   any(abs(len(u) - len(k)) <= 1 and u[:len(k) - 1] == k[:len(k) - 1] for u in tokens(d.name))]
+            if len(fam) >= 3:
+                r = self.offer(fam[0].category if len({d.category for d in fam}) == 1 else "Из этого",
+                               fam, state)
+                r.text = r.text.replace(" Про любое расскажу подробнее.", " Что выберете?")
+                if "Назвать?" not in r.text:
+                    state["pending"] = "take_order"
+                state["order_list"] = True
+                return r
+        return None
+
+    COFFEE_STEMS = ("кофе", "капучин", "латте", "эспрессо", "американо", "раф", "флэт", "флет", "какао")
+
+    def bill_upsell(self, text, toks, state):
+        """Перед счётом — десерт или кофе (один раз за посадку, если их ещё не заказывали)."""
+        offered = state.setdefault("offered", [])
+        ordered = [self.by_id[o["dish_id"]] for o in state.get("orders", []) if o["dish_id"] in self.by_id]
+        if "bill" in offered or any(self.course(d) == "dessert" or has_word(tokens(d.name), *self.COFFEE_STEMS)
+                                    for d in ordered):
+            return None
+        offered.append("bill")
+        state["pending"] = "bill_upsell"
+        state["bill_text"] = text
+        sweets = [d for d in self.dishes if d.available and self.course(d) == "dessert" and not self.is_drink(d)]
+        pick = ([d for d in sweets if d.hit] + [d for d in sweets if not d.hit])[:2]
+        state["suggested"] = [d.id for d in pick]
+        tip = f" Например, {join_names([d.name[:1].lower() + d.name[1:] for d in pick])}." if pick else ""
+        return Reply("bill_upsell", "Конечно. А перед счётом, может быть, десерт или кофе?" + tip, [], [d.id for d in pick])
+
+    def bill_upsell_reply(self, text, toks, bill_text, state):
+        """«Может, десерт или кофе?» — «нет, спасибо» / «давай чизкейк» / «а какие десерты?»."""
+        named = [d for d in self.best_dishes([t for t in toks if len(t) >= 3 and t not in YES_WORDS]) if d.available]
+        if named and not asks(toks):
+            state["bill_after"] = True
+            r = self.request_reply("хочу " + text, tokens("хочу " + text), state)
+            if r and r.intent in ("order", "order_clarify"):
+                return r
+            state.pop("bill_after", None)
+        if has_word(toks, "официант", "позов", "зови") and not named:
+            # «позовите официанта со счётом»: гость настаивает на счёте
+            return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True),
+                                    state)
+        if toks[0] in ("нет", "неа", "не") or all(t in NO_WORDS | {"надо", "нужно", "ничего", "пожалуй", "только",
+                                                                   "счет", "все", "сыты", "наелись"} for t in toks):
+            if has_word(toks, "официант", "позов", "зови"):
+                return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True),
+                                        state)
+            return self.bill_pay_ask(state, bill_text)
+        if any(t in YES_WORDS for t in toks) or has_word(toks, "десерт", "сладк", "кофе", "какие", "что"):
+            state["bill_after"] = True
+            q = "Какой у вас кофе?" if has_word(toks, "кофе") and not has_word(toks, "десерт") else \
+                "Посоветуйте десерт"
+            return self.answer(q, state)
+        state["bill_text"] = bill_text
+        return None
+
+    def bill_pay_ask(self, state, bill_text=""):
+        """Счёт: общий или раздельный, как оплатить. Если гость уже сказал — сразу зовём официанта."""
+        r = self.bill_pay_reply(tokens(bill_text), state, fallback=False) if bill_text else None
+        if r:
+            return r
+        state["pending"] = "bill_pay"
+        return Reply("bill_ask", "Хорошо. Счёт общий или раздельный? И как удобнее оплатить: картой, наличными "
+                                 "или телефоном у метки на светильнике?")
+
+    def bill_pay_reply(self, toks, state, fallback=True):
+        """«Общий, картой», «раздельно», «телефоном»."""
+        notes = []
+        if has_word(toks, "раздел", "отдельн", "пополам", "кажд", "двоих", "троих"):
+            notes.append("счёт раздельный")
+        elif has_word(toks, "общ", "вместе", "один", "одним"):
+            notes.append("счёт общий")
+        if any(t in CARD_WORDS for t in toks) or has_word(toks, "терминал"):
+            notes.append("оплата картой")
+        elif has_word(toks, "налич", "кеш", "кэш"):
+            notes.append("оплата наличными")
+        elif has_word(toks, "телефон", "метк", "nfc", "qr"):
+            state["pending"] = "pay_help"
+            return Reply("pay_help", PAY_HOW)
+        if not notes:
+            if fallback and has_word(toks, "официант", "принес", "неси", "подойд", "любой", "равно", "неважн"):
+                return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True),
+                                        state)
+            return None
+        act = action("bill", "запрос счёта: " + ", ".join(notes))
+        text = (f"Хорошо, передала официанту: {', '.join(notes)}. Он скоро подойдёт. "
+                "Спасибо, что были у нас, будем рады видеть вас снова!")
+        return self.with_review(Reply("bill", text, [act], ask_review=True), state)
 
     def continue_order(self, text, toks, state):
         po = state["pending_order"]
+        if not po["queue"]:
+            return self.continue_confirm(text, toks, state)
         i, k = po["queue"][0]
         d = self.by_id[po["items"][i]["dish_id"]]
         label, choices = d.options[k]
         joined = " ".join(toks)
+        if toks[0] in ("нет", "не", "неа") and self.match_choice(toks, choices) is None:
+            # «Стейк Мачете — прожарка?» — «нет, рибай»: меняем блюдо и спрашиваем заново
+            swap = [x for x in self.best_dishes([t for t in toks[1:] if len(t) >= 3]) if x.id != d.id and x.available]
+            if swap:
+                po["items"].pop(i)
+                po["queue"] = [[j - (j > i), kk] for j, kk in po["queue"] if j != i]
+                rest = po if po["items"] else None
+                state.pop("pending_order", None)
+                r = self.request_reply("хочу " + " ".join(toks[1:]), ["хочу"] + toks[1:], state)
+                new = state.get("pending_order")
+                if rest and new:
+                    base = len(rest["items"])
+                    rest["items"] += new["items"]
+                    rest["queue"] += [[j + base, kk] for j, kk in new["queue"]]
+                    rest["confirm"] = True
+                    state["pending_order"] = rest
+                    ask = self.option_question(rest, first=True) if rest["queue"] else self.confirm_question(rest)
+                    return Reply("order_clarify", ask, [], [it["dish_id"] for it in rest["items"]])
+                if r:
+                    return r
         if self.is_cancel(toks) or joined in ("не надо", "нет не надо", "не нужно", "нет", "нет спасибо", "не буду"):
             state.pop("pending_order", None)
             return Reply("order_cancel", f"Хорошо, {d.name} не заказываю.")
@@ -2155,8 +3028,20 @@ class Assistant:
             po["queue"].pop(0)
             if po["queue"]:
                 return Reply("order_clarify", self.option_question(po), [], [d.id])
+            if po.get("confirm"):
+                return Reply("order_clarify", self.confirm_question(po), [], [x["dish_id"] for x in po["items"]])
             act, phrase = self.finish_order(state)
             return Reply("order", phrase + " Он скоро подойдёт.", [act], [d.id])
+        if n is None and len(toks) <= 4 and d in self.best_dishes([t for t in toks if len(t) >= 3]) and \
+                not [x for x in self.best_dishes([t for t in toks if len(t) >= 3]) if x.id != d.id]:
+            # «Бокал: маленький или большой?» — «разливное»: гость повторил блюдо, спрашиваем вариант ещё раз
+            return Reply("order_clarify", f"{label}: {', '.join(c[0] for c in choices[:-1])} или {choices[-1][0]}?",
+                         [], [d.id])
+        if all(t in YES_WORDS or t in ("да", "ну", "можно", "ладно") for t in toks) and not po.get("reasked"):
+            # «Стаканом или кувшином?» — «да»: это не ответ, спрашиваем ещё раз (один раз)
+            po["reasked"] = True
+            return Reply("order_clarify", f"{label}: {', '.join(c[0] for c in choices[:-1])} или {choices[-1][0]}?",
+                         [], [d.id])
         other_topic = self.match_categories(toks) or [x for x in self.best_dishes(toks) if x.id != d.id]
         if not other_topic and has_word(toks, "посовет", "порекоменд", "знаю", "вкус", "люб", "обычн", "усмотрен",
                                         "все равно", "неважно", "какая", "какую", "какой"):
@@ -2170,6 +3055,84 @@ class Assistant:
             return Reply("order", phrase + " Детали уточнит официант.", [act], [d.id])
         return Reply("order", phrase + " Детали уточнит официант. " + other.text,
                      [act] + other.actions, [d.id] + other.dish_ids)
+
+    def continue_confirm(self, text, toks, state):
+        """«Цезарь и капучино. Всё верно?» — «да» / «нет, латте» / «и ещё воды» / другой вопрос."""
+        po = state["pending_order"]
+        ids = [it["dish_id"] for it in po["items"]]
+        if po.pop("ask_qty", False):
+            n = next((NUM_WORDS[t] for t in toks if t in NUM_WORDS and NUM_WORDS[t] > 1), None)
+            one = has_word(toks, "одн", "один", "стол", "общ", "попроб")
+            if n or (not one and has_word(toks, "кажд", "всем", "всех", "троих", "двоих", "четверых")):
+                for it in po["items"]:
+                    if it["qty"] == 1:
+                        it["qty"] = n or state.get("guests") or 1
+                return Reply("order_clarify", self.confirm_question(po), [], ids)
+            if has_word(toks, "одн", "один", "стол", "общ", "попроб"):
+                return Reply("order_clarify", self.confirm_question(po), [], ids)
+        yes = {"да", "верно", "правильно", "так", "все", "точно", "конечно", "отлично", "хорошо", "ага", "угу", "ок",
+               "давай", "давайте", "пожалуйста", "спасибо", "именно", "оформляй", "передавай", "отправляй", "заказывай",
+               "ну", "вроде", "абсолютно", "всё", "окей", "супер", "передай", "передавайте", "закажи", "закажите",
+               "официанту", "можно", "оформите", "отправьте", "оформи", "отправь"}
+        named = [d for d in self.best_dishes([t for t in toks if len(t) >= 3 and t not in yes]) if d.available] \
+            if any(t not in yes for t in toks) else []
+        if toks and all(t in yes for t in toks):
+            return self.confirm_order(state)
+        if self.is_cancel(toks) and not named:
+            state.pop("pending_order", None)
+            return Reply("order_cancel", "Хорошо, не передаю. Что поправить?")
+        if toks and toks[0] in ("нет", "не", "неа") and not named:
+            saved = state.pop("pending_order", None)
+            rest = [t for t in toks[1:] if t not in STOP and t not in NO_WORDS]
+            if rest:
+                # «нет, я кофе хочу»: отвечаем на поправку, заказ ждёт — следующее «капучино» добавится к нему
+                r = self.answer(" ".join(toks[1:]), state)
+                if r and r.intent not in ("out_of_scope", "unclear"):
+                    if not state.get("pending_order"):
+                        state["pending_order"] = saved
+                    return r
+            state["pending"] = "take_order"
+            return Reply("order_fix", "Хорошо, что поправить? Скажите заказ ещё раз.")
+        if toks and toks[0] in ("нет", "не", "неа") and named:
+            # «нет, цезарь с креветками и латте»: заказ заново
+            state.pop("pending_order", None)
+            r = self.request_reply("хочу " + " ".join(toks[1:]), ["хочу"] + toks[1:], state)
+            if r:
+                return r
+        if named or (has_word(toks, *REQUEST_VERBS, "еще") and not asks(toks)):
+            # «и ещё два лимонада»: добавляем в тот же заказ и снова повторяем
+            saved = state.pop("pending_order")
+            body = text if has_word(toks, *REQUEST_VERBS) else "хочу " + text
+            r = self.request_reply(body, tokens(body), state)
+            new = state.get("pending_order")
+            if r and new and new is not saved:
+                base = len(saved["items"])
+                saved["items"] += new["items"]
+                saved["queue"] = [[i + base, k] for i, k in new["queue"]]
+                state["pending_order"] = saved
+                ask = self.option_question(saved, first=True) if saved["queue"] else self.confirm_question(saved)
+                acts = [a for a in r.actions if a["type"] != "order"]
+                return Reply("order_clarify", ask, acts, [it["dish_id"] for it in saved["items"]])
+            state["pending_order"] = saved
+            if r and r.intent == "service":
+                r.text += " " + self.confirm_question(saved)
+                return r
+        if len(toks) <= 4 and self.match_service(toks, toks) and not asks(toks):
+            # «и салфетки»: просьбу передаём сразу, заказ ещё ждёт «да»
+            saved = state.pop("pending_order")
+            r = self.answer(text, state)
+            state["pending_order"] = saved
+            if r and r.intent == "service":
+                r.text += " " + self.confirm_question(saved)
+                return r
+        # другой вопрос: заказ уходит официанту, отвечаем на вопрос
+        act, phrase = self.finish_order(state)
+        other = self.answer(text, state)
+        lead = "Передала официанту."
+        if other.intent in ("out_of_scope", "unclear") or not other.text:
+            state.pop("pending", None)
+            return Reply("order", lead + self.after_order(ids, state), [act], ids)
+        return Reply("order", lead + " " + other.text, [act] + other.actions, ids + other.dish_ids)
 
     @staticmethod
     def match_service(ptoks, all_toks):
@@ -2268,11 +3231,218 @@ class Assistant:
         hit = next((d for d in sel if d.hit and d.story), None)
         ids = []
         state["sections"] = cats
-        if hit:
+        if hit and all(c in self.drink_cats for c in cats):
             t += f" Фирменный — «{hit.name}». {self.pitch(hit)}"
             ids = [hit.id]
             state["last_dish"] = hit.id
-        return Reply("recommend", t + " Какие назвать?", [], ids)
+            return Reply("recommend", t + " Какие назвать?", [], ids)
+        # «Закуски у нас холодные, горячие и антипасти. Какие вам?» — правила ведут выбор, модель не пересказывает
+        return Reply("choose", t + " Какие вам?", [], ids, numbered=True)
+
+    # ---------- выбор «деревом»: от крупного к частному ----------
+
+    @staticmethod
+    def _facet_keys(text):
+        toks = tokens(text)
+        return [k for k, _, stems, _ in FACETS if has_word(toks, *stems)]
+
+    def facets(self, d, main=True):
+        """Главное в блюде: «Цезарь с курицей» — курица; «Карбонара» — по составу: свинина (бекон).
+        main=False: всё из названия и состава («с креветками» находит и «Неро с морепродуктами»)."""
+        name = self._facet_keys(d.name + " " + d.aliases)
+        comp = self._facet_keys(d.composition)
+        meat_fish = [k for k in name if FACET_GROUP[k] != "без мяса"]
+        if not main:
+            return list(dict.fromkeys(name + comp))
+        if meat_fish:
+            return name
+        comp_mf = [k for k in comp if FACET_GROUP[k] != "без мяса"]
+        return comp_mf or name or comp[:1]
+
+    def coarse(self, d):
+        groups = [FACET_GROUP[k] for k in self.facets(d) if FACET_GROUP[k] != "без мяса"]
+        return list(dict.fromkeys(groups)) or ["без мяса"]
+
+    def choose_options(self, sel, within=None):
+        """Какой уточняющий вопрос задать о списке блюд: ("coarse"|"fine", [ключи]) или None.
+        within: только частные варианты этих крупных групп («с рыбой» — лосось, угорь, тунец)."""
+        if len(sel) < 2 or any(self.is_drink(d) or d.category == WINE_CATEGORY for d in sel):
+            return None
+        n = len(sel)
+        coarse = {g: sum(1 for d in sel if g in self.coarse(d)) for g, _, _ in COARSE}
+        coarse = [g for g, _, _ in COARSE if coarse[g]]
+        biggest = max(sum(1 for d in sel if g in self.coarse(d)) for g in coarse)
+        if len(coarse) >= 2 and biggest <= 0.7 * n and not within:
+            return "coarse", coarse
+        count = {k: sum(1 for d in sel if k in self.facets(d)) for k in FACET_GROUP}
+        fine = [k for k, _, _, _ in FACETS if 0 < count[k] < n and (not within or FACET_GROUP[k] in within)]
+        fine.sort(key=lambda k: (FACET_GROUP[k] == "без мяса", -count[k]))   # грибы и сыр — после мяса и рыбы
+        fine = fine[:4]
+        if len(fine) >= 2 and sum(1 for d in sel if set(self.facets(d)) & set(fine)) >= 0.6 * n:
+            return "fine", fine
+        return None
+
+    @staticmethod
+    def option_label(level, key, keys=()):
+        if level == "coarse" and key == "без мяса" and "мясо" not in keys:
+            return "без рыбы"       # роллы: «с рыбой, с морепродуктами или без рыбы»
+        return COARSE_LABEL[key] if level == "coarse" else FACET_LABEL[key]
+
+    def choose(self, lead, sel, state, within=None):
+        """«В разделе «Салаты» у нас семь блюд. Вам с мясом, с рыбой, с морепродуктами или без мяса?»
+        None — вопрос не помогает (десерты, четыре супа): тогда обычный список."""
+        opt = self.choose_options(sel, within)
+        if not opt:
+            return None
+        level, keys = opt
+        labels = [self.option_label(level, k, keys) for k in keys]
+        state["pending"] = "pick"
+        state["pick"] = {"ids": [d.id for d in sel], "level": level, "keys": keys}
+        state["suggested"] = []
+        t = f"{lead} {count_words(len(sel), ('блюдо', 'блюда', 'блюд'))}. Вам {join_or(labels)}?"
+        return Reply("choose", t, [], [], numbered=True)
+
+    def offer(self, lead, sel, state):
+        """Конец выбора: до трёх блюд, хиты первыми; остальные — по «Назвать ещё?»."""
+        sel = sorted(sel, key=lambda d: (not d.hit, not d.story))
+        cut = len(sel) if len(sel) <= 4 else 3      # четыре супа назовём все, «ещё одно» на слух странно
+        now, rest = sel[:cut], sel[cut:]
+        if len(sel) > 3 and not any(self.is_drink(d) for d in sel):
+            # «а с мясом?», «а с креветками?» сразу после — выбираем из этих же блюд, а не из всего меню
+            state["pick"] = {"ids": [d.id for d in sel], "level": "coarse",
+                             "keys": [g for g, _, _ in COARSE if any(g in self.coarse(d) for d in sel)]}
+        ids = [d.id for d in sel]
+        state["suggested"] = ids
+        state["last_dish"] = now[0].id
+        if len(now) == 1:
+            t = f"{lead} у нас {quoted(now[0].name)}."
+            if now[0].story:
+                t += " " + (now[0].story if now[0].category == WINE_CATEGORY else self.pitch(now[0]))
+            return Reply("recommend", t, [], [now[0].id])
+        t = f"{lead} у нас " + join_names([quoted(d.name) for d in now]) + "."
+        hits = [d for d in now if d.hit]
+        if len(hits) == 1:
+            t += f" Гости чаще берут {quoted(hits[0].name)}."
+        if rest:
+            state["pending"] = "more_list"
+            state["more_list"] = {"lead": "Дальше", "ids": [d.id for d in rest], "start": len(now), "tail": "",
+                                  "all": ids}
+            return Reply("recommend", t + f" Есть ещё {count_words(len(rest), ('блюдо', 'блюда', 'блюд'))}. "
+                                          "Назвать?", [], [d.id for d in now], numbered=True)
+        return Reply("recommend", t + " Про любое расскажу подробнее.", [], [d.id for d in now])
+
+    def narrow(self, lead, sel, state, within=None):
+        """Гость выбрал «с мясом»: ещё вопрос (говядина, свинина…) или до трёх блюд.
+        within: выбранные крупные группы; уточняем только внутри них и только один раз."""
+        return self.offer(lead, sel, state)
+
+    def pick_reply(self, toks, pick, state):
+        """Ответ на «Вам с мясом или с рыбой?». None — гость сказал другое (название блюда, вопрос)."""
+        sel = [self.by_id[i] for i in pick["ids"] if i in self.by_id and self.by_id[i].available]
+        if not sel or not toks or len(toks) > 8:
+            return None
+        if self.best_dishes([t for t in toks if not any(starts(t, *s) for _, _, s, _ in FACETS)]):
+            return None     # «давайте Цезарь» — уже блюдо
+        if has_word(toks, *PICK_ANY) and not self._facet_keys(" ".join(toks)):
+            return self.suggest(sel, state, "Тогда советую", 2)
+        if has_word(toks, *PICK_ALL) and len(toks) <= 4 and not self._facet_keys(" ".join(toks)):
+            return self.say_list("По порядку у нас", sel, state, tail="Про любое расскажу подробнее.")
+        want, avoid = [], []
+        for i, t in enumerate(toks):
+            neg = any(p in ("без", "не", "кроме", "нет") for p in toks[max(0, i - 2):i])   # «не люблю мясо»
+            hit = [("coarse", g) for g, _, stems in COARSE if starts(t, *stems)] or \
+                [("fine", k) for k, _, stems, _ in FACETS if starts(t, *stems)]
+            (avoid if neg else want).extend(hit)
+        if not want and not avoid:
+            return None
+        veg = "мясо" if "мясо" in pick["keys"] else "рыба"
+        if not want and avoid == [("coarse", veg)] and "без мяса" in pick["keys"] and "без" in toks:
+            want, avoid = [("coarse", "без мяса")], []     # «без мяса» — это и есть предложенный вариант
+
+        def has(d, kind, key):
+            return key in self.coarse(d) if kind == "coarse" else key in self.facets(d, main=False)
+        out = [d for d in sel if (not want or any(has(d, *w) for w in want)) and not any(has(d, *a) for a in avoid)]
+        if want:
+            lead = join_or([self.option_label(*w, pick["keys"]) for w in want]).replace(" или ", " и ")
+        else:
+            lead = "Без " + join_names([FACET_GENITIVE.get(k, k) for _, k in avoid])
+        lead = lead[0].upper() + lead[1:]
+        if not out:
+            state["pending"] = "pick"
+            state["pick"] = pick
+            others = [self.option_label(pick["level"], k, pick["keys"]) for k in pick["keys"]]
+            return Reply("choose", f"{lead} здесь, к сожалению, ничего нет. Вам {join_or(others)}?", [], [],
+                         numbered=True)
+        within = {k for kind, k in want if kind == "coarse"} if want and all(w[0] == "coarse" for w in want) else None
+        return self.narrow(lead, out, state, within)
+
+    def take_order(self, toks, state):
+        """«Прими заказ»: как официант — «Слушаю вас». Не знает, что выбрать, — два хита, без списков."""
+        state["pending"] = "take_order"
+        if has_word(toks, "знаю", "нибудь", "посовет", "подскаж", "выбра"):
+            hits = [d for d in self.dishes if d.available and d.hit and not self.is_drink(d) and
+                    d.category != WINE_CATEGORY and not self.allergy_hits(d, state)][:2]
+            if hits:
+                state["suggested"] = [d.id for d in hits]
+                state["last_dish"] = hits[0].id
+                return Reply("take_order", "С удовольствием приму. Если ещё не выбрали, у нас чаще всего берут " +
+                             join_names([quoted(d.name) for d in hits]) + ". Что будете?", [], [d.id for d in hits])
+        return Reply("take_order", "Слушаю вас. Что будете заказывать?")
+
+    def menu_groups(self):
+        """Крупные разделы меню для обзора: [(«закуски и салаты», [разделы меню])]; соусы и гарниры не называем."""
+        groups = {}
+        for c in self.categories:
+            if c in self.drink_cats or c == WINE_CATEGORY or \
+                    not any(d.available for d in self.dishes if d.category == c):
+                continue
+            low = c.lower().replace("ё", "е")
+            if any(s in low for s in HIDDEN_GROUP_STEMS):
+                continue
+            label = next((lab for lab, stems in MENU_GROUPS if any(s in low for s in stems)), low)
+            groups.setdefault(label, []).append(c)
+        order = [lab for lab, _ in MENU_GROUPS]
+        out = sorted(groups.items(), key=lambda g: order.index(g[0]) if g[0] in order else len(order))
+        return out
+
+    def menu_overview(self, state):
+        groups = self.menu_groups()
+        labels = [lab for lab, _ in groups]
+        if self.drink_cats:
+            labels.append("бар")
+        elif any(d.category == WINE_CATEGORY for d in self.dishes):
+            labels.append("вино")
+        if not labels:
+            return None
+        state["pending"] = "menu_group"
+        state["groups"] = groups
+        return Reply("menu_overview", f"У нас есть {join_names(labels)}. С чего начнём?", [], [], numbered=True)
+
+    def group_reply(self, toks, groups, state):
+        """Ответ на «С чего начнём?»: «горячее» — супы, пасты и блюдо на огне, а не «Горячие закуски»."""
+        if not toks or len(toks) > 6:
+            return None
+        stems = dict(MENU_GROUPS)
+        hit = next((cats for lab, cats in groups
+                    if any(len(w) >= 4 and same(t, w) for w in tokens(lab) for t in toks) or
+                    has_word(toks, *[x for x in stems.get(lab, ()) if len(x) >= 5])), None)   # «основное»
+        direct = self.match_categories(toks)
+        named = bool(hit and direct and set(direct) <= set(hit))    # «пиццу», «закуски»: гость назвал сами разделы
+        if named:
+            hit = direct
+        if not hit:
+            return None
+        sel = [d for d in self.dishes if d.category in hit and d.available and not self.allergy_hits(d, state)]
+        if not sel:
+            return None
+        if len(hit) > 1 and not tail_words_differ(hit):
+            return self.bar_sections(hit, sel, state)      # «Закуски у нас холодные и горячие. Какие вам?»
+        if len(hit) > 1 and not named:
+            state["sections"] = hit
+            names = [c.lower() for c in hit]
+            return Reply("choose", f"Здесь у нас {join_names(names)}. С чего начнём?", [], [], numbered=True)
+        where = f"В разделе «{hit[0]}»" if len(hit) == 1 else "В разделах " + join_names([f"«{c}»" for c in hit])
+        return self.offer(where, sel, state)
 
     # ---------- вино к блюду и напитки ----------
 
@@ -2472,14 +3642,13 @@ class Assistant:
                         " Скажите, к какому блюду, и я подберу вино к нему."
                 return r
             sel.sort(key=lambda d: not d.hit)
-            if len(cats) > 1 and all(c in self.drink_cats for c in cats) and len(sel) > LIST_CHUNK + 1 and \
-                    not found and not tail_words_differ(cats):
-                return self.bar_sections(cats, sel, state)
+            if len(cats) > 1 and len(sel) > LIST_CHUNK + 1 and not found and not tail_words_differ(cats):
+                return self.bar_sections(cats, sel, state)   # «Закуски у нас холодные и горячие. Какие вам?»
             # «пицца маргарита есть?»: названа позиция, которой в разделе нет
             unknown = [t for t in dish_toks if t not in STOP and len(t) >= 4 and t not in FILLERS and
                        not asks([t]) and not has_word([t], "есть", "имеет", "посовет", "мяс", "меню", "хоч",
                                                                          "хотел", "вариант", "легк", "легон", "сытн", "сладк", "вкусн",
-                                                                         "необычн", "свеж", "небольш", "нибудь",
+                                                                         "необычн", "свеж", "небольш", "нибудь", "кажд", "подробн",
                                                                          "расскаж", "покаж", "назов", "перечисл") and
                        not (cats == [WINE_CATEGORY] and has_word([t], *[p for p, _ in WINE_STYLES], "полусух"))]
             if unknown and not found and has_word(toks, "есть", "имеет", "бывает"):
@@ -2487,6 +3656,12 @@ class Assistant:
             tail = ("Сейчас нет в наличии: " + join_names([d.name for d in gone]) + ". ") if gone else ""
             if not sel:
                 return Reply("recommend", f"{where} сейчас ничего нет в наличии.", [], [])
+            if len(sel) > 3 and not found and not (unknown and has_word(toks, "есть", "имеет", "бывает")) and not gone and not wine_later and \
+                    not has_word(toks, *PICK_ALL) and not any(self.is_drink(d) or d.category == WINE_CATEGORY
+                                                              for d in sel):
+                # как официант: два-три блюда, хиты первыми, остальные по «Назвать?» (журнал светильника 23.11.2026;
+                # вопросы «с мясом или с рыбой?» Андрею не понравились)
+                return self.offer(where, sel, state)
             r = self.say_list(f"{where} у нас", sel, state, tail=tail + "Про любое расскажу подробнее.")
             if wine_later:
                 r.text = "Давайте сначала выберем блюдо, а вино подберу к нему. " + r.text

@@ -15,7 +15,7 @@
     HOST, PORT    адрес и порт, по умолчанию 0.0.0.0 и 8765
     VOICE         голос озвучки, по умолчанию alena (выбор Андрея 2026-10-24; ещё: marina, dasha, lera, julia ...)
     VOICE_ROLE    амплуа голоса, по умолчанию neutral (у alena ещё good)
-    TTS_SPEED     скорость речи, 1.0 по умолчанию
+    TTS_SPEED     скорость речи, 1.15 по умолчанию (1.0 — обычная скорость Яндекса)
     USE_TTS       0 = не озвучивать (только текст), по умолчанию 1
     TTS_RATE      частота озвучки, по умолчанию 16000 (как у микрофона и динамика на ESP32)
     SPEECH_GATE_DBFS  порог громкости речи для клиентов без своего детектора голоса, по умолчанию -42
@@ -71,6 +71,7 @@ import math
 import os
 import random
 import re
+import secrets
 import socket
 import sqlite3
 import sys
@@ -118,7 +119,7 @@ if os.path.basename(MENU_FILE) == "menu_test.xlsx" and \
     MENU_FILE = os.path.join(os.path.dirname(MENU_FILE), "menu.xlsx")
 VOICE = os.environ.get("VOICE", "alena")
 VOICE_ROLE = os.environ.get("VOICE_ROLE", "neutral")
-TTS_SPEED = os.environ.get("TTS_SPEED", "")
+TTS_SPEED = os.environ.get("TTS_SPEED", "1.15")    # 1.0 звучало медленно (Андрей 23.11.2026)
 USE_TTS = os.environ.get("USE_TTS", "1") != "0"
 TTS_RATE = int(os.environ.get("TTS_RATE", "16000"))
 SERVER_TOKEN = os.environ.get("SERVER_TOKEN", "")
@@ -129,7 +130,7 @@ AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
 WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe",
-               "watch_login", "watch_logout", "iiko_menu", "iiko_order", "iiko_orders", "app_login", "app_set_pin",
+               "watch_login", "watch_logout", "watch_qr", "watch_claim", "iiko_menu", "iiko_order", "iiko_orders", "app_login", "app_set_pin",
                "voice_start", "voice_end", "staff_text", "staff_route", "staff_audio", "staff_recall", "staff_history"}
 
 
@@ -204,14 +205,21 @@ CHAT_PAUSE_S = 3600      # модель сказала «кончились то
 CHAT_ECO_ALWAYS = {"cart_order", "order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
                    "about", "sound_check", "tech", "venue", "no_drinks", "service",
-                   "complaint", "relay_ask", "tips", "modify"}
+                   "complaint", "relay_ask", "tips", "modify", "menu_overview", "choose",
+                   "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "wait_ask"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
 # свободный разговор (ключи free*): модель ведёт разговор сама, правила оформляют заказ и проверяют аллергены;
 # эти ответы правил остаются как есть, модель не зовём
 FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
-             "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat"}
+             "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat",
+             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "call_extra", "wait_ask"}
+# шаги официанта, которые ведут правила (заходы Андрея 23.11.2026): «Всё верно?», «что подать первым?»,
+# «к стейку бокал вина?», «десерт перед счётом?» — ответ гостя на них разбирают правила, а не модель
+WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise", "call_extra", "call_ask", "advise_drink"}
+# о блюде Катя рассказывает своими словами на основе «Подачи» и состава, а не дословно (просьба Андрея 23.11.2026)
+FREE_OWN_WORDS = {"story", "dish_info"}
 FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
 # Катя ничего не делает сама и не знает того, чего нет в меню
 FREE_BANNED = ("уточню", "сообщу", "добавим", "добавлю", "сделаем", "передам", "скажу официант", "предупрежу", "организуем", "будут готов", "будет готов",
@@ -407,7 +415,7 @@ GOODBYE_WORDS = {"нет", "неа", "спасибо", "ничего", "все",
                  "стоп", "отбой", "свидания"}
 GOODBYE_FILLER = {"не", "надо", "нужно", "больше", "пожалуйста", "а", "ну", "вот", "уже", "так", "большое", "вам", "нам",
                   "хорошо", "ладно", "отлично", "понятно", "ясно", "окей", "ок", "супер", "все", "понял", "поняла",
-                  "да", "вроде", "наверное", "пожалуй", "думаю", "пока", "что", "сейчас", "ничего", "до"}
+                  "да", "вроде", "наверное", "пожалуй", "думаю", "пока", "что", "сейчас", "ничего", "до", "всем"}
 YES_ONLY = {"да", "ага", "угу", "можете", "можешь", "можно", "давайте", "давай", "конечно", "есть", "хочу", "хотим"}
 NOT_HEARD = "Простите, не расслышала. Повторите, пожалуйста."
 STOP_REPLY = "Хорошо, замолкаю. Если понадоблюсь, коснитесь светильника."
@@ -442,7 +450,10 @@ def is_repeat(text):
     """«Повтори», «что ты сказала?», «не расслышал» — просьба повторить прошлый ответ."""
     t = " ".join(words(text))
     w = t.split()
+    # «с мясом, с каким ты сказала?», «какие ты назвала?» (журнал светильника 23.11)
+    said = re.search(r"\b(как\w*|что|чего) (ты|вы) (сказал|назвал|говорил|предлагал|советовал)", t)
     return any(x.startswith("повтор") for x in w) or "что ты сказал" in t or "что вы сказал" in t or \
+        (said and len(w) <= 8) or \
         ("расслыш" in t and len(w) <= 5) or (t in ("что", "а что", "чего", "не понял", "не поняла", "еще раз"))
 
 
@@ -926,8 +937,14 @@ class Cabinet:
         nums = [r["number"] for r in self.q("SELECT number FROM tables WHERE restaurant_id = ?", rid)]
         return sorted(nums, key=lambda x: (len(x), x))
 
+    def waiter_by_id(self, rid, wid):
+        """Работающий официант ресторана по номеру (вход на часах по QR: билет хранит номер официанта)."""
+        rows = self.q("SELECT id, restaurant_id, name FROM waiters WHERE restaurant_id = ? AND id = ? AND active = 1",
+                      rid, wid)
+        return rows[0] if rows else None
+
     def waiter_by_pin(self, rid, pin):
-        """PIN, который официант вводит на общих часах ресторана (выдаётся в кабинете)."""
+        """ПИН официанта из 4 цифр: на телефоне и на общих часах ресторана."""
         rows = self.q("SELECT id, restaurant_id, name FROM waiters WHERE restaurant_id = ? AND pin_hash = ? AND active = 1",
                       rid, hashlib.sha256(("pin:%s:%s" % (rid, pin)).encode()).hexdigest())
         return rows[0] if rows else None
@@ -1200,6 +1217,77 @@ def pin_failed(key):
     rec[0] += 1
     rec[1] = time.time()
     return rec[0]
+
+
+# --------------------------------------------------------------------------
+# ПИН ровно из 4 цифр (решение Андрея 23.11.2026) и вход на общих часах по QR.
+# Часы без официанта показывают QR со ссылкой /waiter?watch=КОД (код живёт WATCH_QR_S и годится один раз).
+# Официант наводит камеру своего телефона: приложение официанта (уже вошедшее по ПИН) шлёт watch_claim, сервер
+# отдаёт часам билет (watch_ticket), часы входят им (watch_login с ticket) и помнят его, чтобы после обрыва связи
+# и перезапуска сервера войти снова самим. Билет живёт смену (WATCH_TICKET_S), стирается при «Сдать часы»;
+# на диске только его sha256.
+# --------------------------------------------------------------------------
+PIN_LEN = 4
+WATCH_QR_S = 180
+WATCH_TICKET_S = 18 * 3600
+WATCH_TICKETS_FILE = os.environ.get("WATCH_TICKETS_FILE", os.path.join(DATA_DIR, "watch_tickets.json"))
+watch_qr = {}        # код из QR на часах -> {"ws": соединение часов, "rid", "exp"}
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _load_tickets():
+    try:
+        with open(WATCH_TICKETS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return {k: v for k, v in data.items() if isinstance(v, dict) and v.get("exp", 0) > time.time()}
+    except (OSError, ValueError):
+        return {}
+
+
+watch_tickets = _load_tickets()     # sha256(билет) -> {"rid", "wid", "exp"}
+
+
+def _save_tickets():
+    now = time.time()
+    for k in [k for k, v in watch_tickets.items() if v["exp"] <= now]:
+        watch_tickets.pop(k, None)
+    try:
+        tmp = WATCH_TICKETS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(watch_tickets, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, WATCH_TICKETS_FILE)
+    except OSError as err:
+        log("Часы: не сохранились билеты входа:", err)
+
+
+def ticket_new(rid, wid):
+    t = secrets.token_urlsafe(18)
+    watch_tickets[_sha(t)] = {"rid": rid, "wid": wid, "exp": time.time() + WATCH_TICKET_S}
+    _save_tickets()
+    return t
+
+
+def ticket_get(t):
+    rec = watch_tickets.get(_sha(t)) if t else None
+    return rec if rec and rec["exp"] > time.time() else None
+
+
+def ticket_drop(t):
+    if t and watch_tickets.pop(_sha(t), None) is not None:
+        _save_tickets()
+
+
+def watch_qr_new(ws, rid):
+    now = time.time()
+    for k in [k for k, v in watch_qr.items() if v["exp"] <= now or v["ws"] is ws]:
+        watch_qr.pop(k, None)            # у часов один живой код: старый QR больше не годится
+    code = secrets.token_urlsafe(9)
+    watch_qr[code] = {"ws": ws, "rid": rid, "exp": now + WATCH_QR_S}
+    return code
 
 
 def watches_of(rid):
@@ -1516,6 +1604,7 @@ async def new_request(table, kind, text, guest="", items=None):
     await broadcast_waiters(dict(req, type="request"), key_rid(table))
     if webpush:
         asyncio.create_task(webpush.notify_request(req))
+    return req
 
 
 # --------------------------------------------------------------------------
@@ -1778,6 +1867,43 @@ def cook_minutes(group, name):
     return next((m for w, m in COOK_MIN if w in t), COOK_DEFAULT_MIN)
 
 
+# цеха кухни (решение Андрея 23.11.2026): у цеха своя норма (стандартные средние, правятся в кабинете → Настройки),
+# плюс поправка на загрузку цеха: позиции всех столов, ушедшие на кухню раньше и ещё не готовые. Гостю — только время.
+# (ключ, слова в группе/названии блюда iiko, норма минут, сколько позиций цех ведёт параллельно)
+KITCHEN_SHOPS = (("bar", ("напит", "чай", "кофе", "коктейл", "бар", "лимонад", "сок", "вино", "пиво", "фреш", "настойк",
+                          "виски", "водк", "коньяк", "ром", "джин", "текил", "вермут", "ликер", "биттер", "газиров"), 5, 6),
+                 ("pastry", ("десерт", "морожен", "джелато", "торт", "чизкейк", "тирамису"), 10, 4),
+                 ("sushi", ("ролл", "суши", "сашими", "сет", "гункан"), 15, 3),
+                 ("pizza", ("пицц", "кальцоне"), 15, 4),
+                 ("cold", ("салат", "холодн", "антипаст", "тар-тар", "тартар", "карпаччо"), 12, 4),
+                 ("hot", (), 20, 6))
+KITCHEN_DEFAULT = {k: m for k, _, m, _ in KITCHEN_SHOPS}
+
+
+def kitchen_shop(group, name):
+    t = f"{group} {name}".lower().replace("ё", "е")
+    return next((k for k, words, _, _ in KITCHEN_SHOPS if any(w in t for w in words)), "hot")
+
+
+def kitchen_norms(rid):
+    """Нормы цехов ресторана: из кабинета (Настройки → Время кухни), иначе стандартные."""
+    norms = dict(KITCHEN_DEFAULT)
+    try:
+        saved = json.loads((cabinet.restaurant(rid) or {}).get("kitchen_norms") or "{}") if rid is not None else {}
+    except (ValueError, TypeError, AttributeError):
+        saved = {}
+    for k, v in (saved or {}).items():
+        if k in norms and isinstance(v, (int, float)) and 1 <= v <= 180:
+            norms[k] = int(v)
+    return norms
+
+
+def kitchen_extra(shop, norm, ahead):
+    """Сколько минут добавить, если в цехе до нас больше позиций, чем он готовит одновременно."""
+    cap = next((c for k, _, _, c in KITCHEN_SHOPS if k == shop), 4)
+    return min(2 * norm, int(round(max(0, ahead - cap) * norm / cap)))
+
+
 def minutes_word(n):
     return "минут" if 11 <= n % 100 <= 14 else {1: "минуту", 2: "минуты", 3: "минуты", 4: "минуты"}.get(n % 10, "минут")
 
@@ -1798,6 +1924,24 @@ def iiko_wait_text(rid, number, now=None):
         return None
     group = {d["id"]: d.get("group") or "" for d in dishes}
     now = now or datetime.datetime.now()
+    norms = kitchen_norms(rid)
+
+    def sent_at(it):
+        try:
+            return datetime.datetime.strptime(it["printed"][:19], "%Y-%m-%d %H:%M:%S") if it["printed"] else None
+        except ValueError:
+            return None
+
+    # загрузка цехов: позиции всех открытых столов ресторана, ушедшие на кухню и ещё не готовые
+    try:
+        everyone = IIKO.table_orders(org, list(cabinet.iiko_tables(rid).values())) or orders
+    except iiko.IikoError:
+        everyone = orders
+    queue = []
+    for it in [it for o in everyone for it in o["items"]]:
+        at = sent_at(it)
+        if at and it["status"] not in ("CookingCompleted", "Served") and 0 <= (now - at).total_seconds() < 3 * 3600:
+            queue.append((kitchen_shop(group.get(it["product_id"], ""), it["name"]), at, it["amount"] or 1))
     parts, served = [], 0
     for it in [it for o in orders for it in o["items"]]:
         name = f"«{it['name']}»"
@@ -1814,7 +1958,9 @@ def iiko_wait_text(rid, number, now=None):
         if not sent:
             parts.append(f"{name} официант ещё не отправил на кухню")
             continue
-        norm = cook_minutes(group.get(it["product_id"], ""), it["name"]) + SERVE_MIN
+        shop = kitchen_shop(group.get(it["product_id"], ""), it["name"])
+        ahead = sum(int(q) for sh, at, q in queue if sh == shop and at < sent)
+        norm = norms[shop] + kitchen_extra(shop, norms[shop], ahead) + SERVE_MIN
         passed = (now - sent).total_seconds() / 60
         if passed < -5 or passed > 600:       # часы кассы и сервера разошлись: говорим только норму
             parts.append(f"{name} обычно готовят около {norm} {minutes_word(norm)}")
@@ -1863,13 +2009,51 @@ def guest_welcome():
     """Приветствие новых гостей, когда официанта ещё нет: Катя уже позвала его и предлагает рассказать о блюдах."""
     v = current_brain().venue
     place = f" в {v['name']}" if v.get("name") else ""
-    t = (f"Здравствуйте! Добро пожаловать{place}. Меня зовут {v.get('assistant') or 'Катя'}. "
-         "Я уже позвала официанта, он скоро подойдёт.")
+    t = (f"Здравствуйте! Добро пожаловать{place}. Меня зовут {v.get('assistant') or 'Катя'}, "
+         "официант уже идёт к вам.")
     sp = v.get("specials") or []
     if sp:
-        t += " А пока расскажу: сегодня у нас " + ("спецпредложение: " if len(sp) == 1 else "спецпредложения: ") + \
+        t += " Сегодня у нас " + ("спецпредложение: " if len(sp) == 1 else "спецпредложения: ") + \
             "; ".join(sp) + "."
-    return t + " Могу рассказать о любом блюде из меню. Что вам подсказать?"
+    # как официант (заход 1): «бывали у нас?», дальше — напиток; ответ гостя разбирают правила (pending welcome)
+    return t + " Вы у нас раньше бывали?"
+
+
+def touch_open_call(table):
+    """Открытый вызов официанта с этого стола по касанию светильника (к нему цепляется дозаказ)."""
+    return next((r for r in open_requests if r.get("touch") and str(r["table"]) == str(table)), None)
+
+
+async def touch_call(table, dry=False):
+    """Гость коснулся светильника (решение Андрея 23.11.2026): «Позвать официанта?». Ответ разбирают правила
+    (pending call_ask): «да» — вызов сразу и «пока он идёт, могу помочь?»; «нет, подскажи» — наводящие вопросы."""
+    sess = sessions.get(table)
+    sess["state"]["pending"] = "call_ask"
+    sess["last_ts"] = time.time()
+    sessions.save()
+    text = bot.CALL_ASK
+    if not dry and IIKO:
+        text = await name_the_waiter(table, text)
+    return text
+
+
+async def touch_silence(table):
+    """После «Позвать официанта?» гость промолчал: вызов НЕ уходит — касание могло быть случайным (решение Андрея
+    23.11.2026: официанта зовём только по явному «да» или просьбе)."""
+    st = sessions.get(table)["state"]
+    if st.get("pending") == "call_ask":
+        st.pop("pending", None)
+        sessions.save()
+    return ""
+
+
+def welcome_table(table):
+    """Поздороваться с новыми гостями и ждать ответа на «Вы у нас раньше бывали?»."""
+    sess = sessions.get(table)
+    sess["state"]["pending"] = "welcome"
+    sess["last_ts"] = time.time()
+    sessions.save()
+    return guest_welcome()
 
 
 async def guests_arrived(table):
@@ -2441,9 +2625,6 @@ async def chat_step(heard, reply, state, before, sess, model_key):
         return reply, via, usage
     if do == "say" and getattr(reply, "numbered", False):
         return reply, via + "_kept", usage   # «Первое — … Второе — …»: модель сливает список в одну строку
-    if do == "say" and getattr(reply, "verbatim", False) and \
-            not named_dishes(heard) - set(getattr(reply, "dish_ids", None) or []):
-        return reply, via + "_kept", usage   # фраза из «Подачи» дословно (кроме «между рибаем и мачете»)
     if do == "say":
         text = trim_spoken(" ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split()))
         why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes] + bot.categories,
@@ -2588,12 +2769,21 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
         not has_word(toks, "кстати", "также", "тоже", "потом", "но") and not (set(toks) & {"и", "а", "или"})
     said = named_dishes(heard)
     if simple and said and not before.get("pending_order") and (
-            (reply.intent in CHAT_ECO_DISH and named_dish(heard, reply)) or
+            (reply.intent in CHAT_ECO_DISH - FREE_OWN_WORDS and named_dish(heard, reply)) or
             (reply.intent in ("order", "order_clarify") and said <= {it.get("dish_id") for a in reply.actions
                                                                     for it in a.get("items") or []} |
              {it["dish_id"] for it in (state.get("pending_order") or {}).get("items", [])})):
         return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     po = before.get("pending_order")
+    if (po and not po.get("queue")) or before.get("pending") in WAITER_STEPS:
+        if reply.intent not in ("out_of_scope", "unclear", "clarify", "not_in_menu"):
+            return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
+    if state.get("pending_order") or state.get("pending") in WAITER_STEPS | {"take_order"} or \
+            (state.get("pending") == "more_list" and state.get("order_list")):
+        # правила только что приняли заказ («…Всё верно?», «Каждому или одну на стол?») или ведут шаг официанта
+        # («Пиво у нас разливное, бутылочное…» — ждём выбора): модель их не переписывает, иначе заказ теряется
+        if reply.intent not in ("out_of_scope", "unclear", "clarify", "not_in_menu"):
+            return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     po_ids = {it["dish_id"] for it in po["items"]} if po else set()
     other_dish = any(d.id not in po_ids for d, _ in bot.match_dishes(toks)[:1])
     # короткий ответ на вопрос правил («средняя», «да», «нет») — правила знают, что спрашивали
@@ -2638,7 +2828,7 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
         if act:
             actions.append(act)
             head.append(phrase + " Детали уточнит официант.")
-    elif po:
+    elif po and po.get("queue"):
         i, k = po["queue"][0]
         if bot.match_choice(toks, bot.by_id[po["items"][i]["dish_id"]].options[k][1]) is not None:
             # «средняя, и вина к нему посоветуйте»: ответ на уточнение уже разобрали правила
@@ -2722,7 +2912,9 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
             tail += warn
             actions += r.actions
         elif r.intent == "order_clarify":
-            tail.append(r.text)   # «Прожарка: ...?» — вопрос в конце
+            # «Прожарка: ...?» или «Цезарь и капучино. Всё верно?» — вопрос в конце; повтор заказа — только последний
+            tail = [x for x in tail if "Всё верно?" not in x]
+            tail.append(r.text)
             actions += r.actions
         else:
             notes.append(f"правила не заказали {d.name}: {r.intent}")
@@ -2867,8 +3059,13 @@ async def flush_order(table, why):
     sessions.save()
     if not act:
         return ""
-    log(f"*** ЗАЯВКА официанту: стол {table}: order {act['text']} ({why})")
-    await new_request(table, "order", act["text"], "", act.get("items"))
+    text = act["text"]
+    call = touch_open_call(table)
+    if call:
+        await close_request(call, "дополнен просьбой гостя")
+        text = "вызов + " + text
+    log(f"*** ЗАЯВКА официанту: стол {table}: order {text} ({why})")
+    await new_request(table, "order", text, "", act.get("items"))
     return phrase + " Детали уточнит официант."
 
 
@@ -2973,8 +3170,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     # языковая модель 2: ответ о блюде рассказываем, как живой официант
     if usage is not None:
         pass    # разговорная схема: один вызов модели на фразу
-    elif getattr(reply, "verbatim", False):
-        pass    # готовая фраза ресторана из меню («Подача»): говорим как написано, без пересказа моделью
+    elif getattr(reply, "numbered", False):
+        pass    # перечисление по номерам и вопрос «с чем вам?»: модель сливает в строку, говорим как есть
     elif llm and LLM_WAITER and reply.intent in WAITER_INTENTS and getattr(reply, "dish_ids", None) and \
             "нет в наличии" not in reply.text and "аллерг" not in reply.text:   # важное говорим дословно
         nice = await waiter_text(heard, reply)
@@ -3011,8 +3208,18 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 continue
         if dry:
             continue
-        log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {a['text']}")
-        await new_request(table, a["type"], a["text"], heard, a.get("items") if a["type"] == "order" else None)
+        call = touch_open_call(table)
+        if call and a["type"] == "call_waiter":
+            continue        # официант уже идёт по касанию светильника
+        text = a["text"]
+        if call and a["type"] in ("order", "bill", "service"):
+            # дозаказ к вызову по касанию: одна заявка на часах вместо двух
+            await close_request(call, "дополнен просьбой гостя")
+            text = "вызов + " + text
+        log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {text}")
+        req = await new_request(table, a["type"], text, heard, a.get("items") if a["type"] == "order" else None)
+        if a.get("touch"):
+            req["touch"] = True     # к этому вызову прицепится дозаказ
     log(f"Гость (стол {table}): {heard!r}")
     log(f"Помощник [{reply.intent}]: {reply.text}")
     dialog_log(table, "reply", guest=heard, intent=reply.intent, via=via, reply=reply.text, src=src,
@@ -3272,7 +3479,7 @@ async def handle(ws, path=None):
         if not heard:
             convo["silences"] += 1
             await send_json(ws, {"type": "silence"})
-            sent = await flush_order(table, "гость промолчал")
+            sent = await flush_order(table, "гость промолчал") or await touch_silence(table)
             if sent:
                 await say_and_end(sent + " " + FAREWELL, "sleep")
                 return
@@ -3287,7 +3494,7 @@ async def handle(ws, path=None):
 
         st_now = sessions.get(table)["state"]
         # «нет» на «подсказать, как оплатить?» и «всё отлично, спасибо» на вопрос об отзыве — не прощание
-        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help") or \
+        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help", "call_ask", "call_extra") or \
             bool(st_now.get("cart"))
         if is_stop(heard) and not has_pending_order:
             # «твою ж мать, стоп» (журнал 09.11): не «Чем могу помочь с меню?», а замолчать до касания
@@ -3373,6 +3580,20 @@ async def handle(ws, path=None):
                     test_tables.add(t_test)
                     if msg.get("new"):
                         sessions.reset(t_test)
+                    if str(msg.get("text", "")).strip() == "/касание":
+                        # проверка касания светильника без светильника: вызов не уходит (тестовый стол)
+                        sessions.reset(t_test)
+                        await send_json(ws, {"type": "reply", "heard": "", "intent": "call_extra",
+                                             "text": await touch_call(t_test, dry=True)})
+                        await send_json(ws, {"type": "test_done", "via": "touch"})
+                        continue
+                    if str(msg.get("text", "")).strip() == "/гости":
+                        # проверка встречи новых гостей без светильника
+                        sessions.reset(t_test)
+                        await send_json(ws, {"type": "reply", "heard": "", "intent": "welcome",
+                                             "text": welcome_table(t_test)})
+                        await send_json(ws, {"type": "test_done", "via": "welcome"})
+                        continue
                     await reply_to(ws, t_test, str(msg.get("text", ""))[:300], 0, src="test",
                                    dry=True, tts=bool(msg.get("tts")), chat=str(msg.get("chat") or "")[:10])
                 elif kind == "voice_sample":
@@ -3396,14 +3617,17 @@ async def handle(ws, path=None):
                     convo.update(on=bool(msg.get("conversation")), turns=0, silences=0, prompted=False, unheard=0)
                 convo["active"] = True
                 new_guests = False
+                greet_text = ""
                 if msg.get("greet") and not msg.get("followup"):
                     new_guests = await guests_arrived(table)
+                    # касание = вызов официанта: заявка уходит сразу, ещё до голоса
+                    greet_text = welcome_table(table) if new_guests else await touch_call(table)
                 if not yandex.enabled:
                     await send_json(ws, {"type": "error", "where": "stt",
                                          "message": "на сервере не задан YC_API_KEY: распознавание речи недоступно"})
                     continue
                 if msg.get("greet") and not msg.get("followup"):
-                    await speak(ws, guest_welcome() if new_guests else GREETING)
+                    await speak(ws, greet_text)
                     await send_json(ws, {"type": "greeting_done"})
                 queue = asyncio.Queue()
                 rx["bytes"] = 0
@@ -3597,12 +3821,28 @@ async def handle(ws, path=None):
             elif kind == "watch_login":
                 # общие часы: официант вводит свой PIN из кабинета, и сервер знает, кто их сейчас носит
                 pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())[:8]
+                ticket = str(msg.get("ticket") or "")[:64]
                 watch = watch_wearer.get(ws, {}).get("watch") or str(msg.get("watch") or "?")[:12]
+                if ticket:
+                    # вход по QR: билет выдан, когда официант отсканировал часы своим телефоном
+                    rec = ticket_get(ticket)
+                    w = cabinet.waiter_by_id(rest, rec["wid"]) if rec and rec["rid"] == rest else None
+                    if not w:
+                        ticket_drop(ticket)
+                        await send_json(ws, {"type": "login_fail", "left": PIN_MAX_FAILS, "wait": 0, "ticket": True})
+                        continue
+                    who, waiter_id = w["name"], w["id"]
+                    watch_wearer[ws] = {"watch": watch, "name": who, "ticket": ticket}
+                    log(f"Часы {watch}: вошёл официант {who} (QR)")
+                    staff_set(ws, waiter_id, who, rest)
+                    await send_json(ws, {"type": "login_ok", "name": who})
+                    await watches_changed(rest)
+                    continue
                 wait = max(pin_lock_left((rest, watch), PIN_MAX_FAILS), pin_lock_left((rest, "*"), PIN_MAX_FAILS_ALL))
                 if wait:
                     await send_json(ws, {"type": "login_fail", "left": 0, "wait": wait})
                     continue
-                w = cabinet.waiter_by_pin(rest, pin) if 4 <= len(pin) <= 6 and rest is not None else None
+                w = cabinet.waiter_by_pin(rest, pin) if len(pin) == PIN_LEN and rest is not None else None
                 if not w:
                     n = pin_failed((rest, watch))
                     pin_failed((rest, "*"))
@@ -3624,7 +3864,7 @@ async def handle(ws, path=None):
                 pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())[:8]
                 lock = (rest, "app-%x" % id(ws))
                 wait = max(pin_lock_left(lock, PIN_MAX_FAILS), pin_lock_left((rest, "*"), PIN_MAX_FAILS_ALL))
-                w = None if wait else (cabinet.waiter_by_pin(rest, pin) if 4 <= len(pin) <= 6 and rest is not None else None)
+                w = None if wait else (cabinet.waiter_by_pin(rest, pin) if len(pin) == PIN_LEN and rest is not None else None)
                 if not w:
                     if not wait:
                         n = pin_failed(lock)
@@ -3643,8 +3883,8 @@ async def handle(ws, path=None):
                 pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())
                 if not waiter_id or rest is None:
                     ok, text = False, "ПИН задаётся после входа по личному коду из кабинета."
-                elif not 4 <= len(pin) <= 6 or len(set(pin)) == 1:
-                    ok, text = False, "ПИН — от 4 до 6 цифр, не одна и та же цифра."
+                elif len(pin) != PIN_LEN or len(set(pin)) == 1:
+                    ok, text = False, "ПИН — 4 цифры, не одна и та же цифра."
                 elif pin_lock_left((rest, "set-%s" % waiter_id), PIN_MAX_FAILS):
                     ok, text = False, "Слишком много попыток, подождите несколько минут."
                 else:
@@ -3663,6 +3903,8 @@ async def handle(ws, path=None):
                 await send_json(ws, {"type": "app_set_pin", "ok": ok, "message": text})
 
             elif kind == "watch_logout":
+                if ws in watch_wearer:
+                    ticket_drop(watch_wearer[ws].pop("ticket", None))
                 if watch_wearer.get(ws, {}).get("name"):
                     log(f"Часы {watch_wearer[ws]['watch']}: {watch_wearer[ws]['name']} сдал(а) часы")
                     watch_wearer[ws]["name"] = ""
@@ -3670,6 +3912,28 @@ async def handle(ws, path=None):
                 who, waiter_id = "", None
                 await send_json(ws, {"type": "logout_ok"})
                 await watches_changed(rest)
+
+            elif kind == "watch_qr":
+                # часы без официанта просят QR для входа: ссылка на приложение официанта с одноразовым кодом
+                if ws in watch_wearer and rest is not None:
+                    code = watch_qr_new(ws, rest)
+                    base = PUBLIC_URL or str(msg.get("server") or "").rstrip("/")[:100]
+                    await send_json(ws, {"type": "watch_qr", "url": f"{base}/waiter?watch={code}", "ttl": WATCH_QR_S})
+
+            elif kind == "watch_claim":
+                # телефон официанта отсканировал QR на общих часах: часы становятся его
+                code = str(msg.get("code") or "")[:40]
+                rec = watch_qr.get(code)
+                if not waiter_id or not who:
+                    ok, text = False, "Сначала войдите по ПИН, потом сканируйте часы."
+                elif (not rec or rec["exp"] <= time.time() or rec["rid"] != rest or rec["ws"] not in watch_wearer):
+                    ok, text = False, "QR на часах устарел. Отсканируйте его ещё раз."
+                else:
+                    watch_qr.pop(code, None)
+                    await send_json(rec["ws"], {"type": "watch_ticket", "ticket": ticket_new(rest, waiter_id)})
+                    ok, text = True, "Часы ваши, " + who
+                    log(f"Часы {watch_wearer[rec['ws']]['watch']}: {who} отсканировал(а) QR телефоном")
+                await send_json(ws, {"type": "watch_claim", "ok": ok, "message": text})
 
             elif kind == "push_subscribe":
                 # телефон официанта включил уведомления (страница /waiter)
@@ -5028,6 +5292,54 @@ def firmware_response(path):
     return HTTPStatus.OK, "application/octet-stream", info["data"], {"x-MD5": info["md5"]}
 
 
+# --------------------------------------------------------------------------
+# Автообновление приложения часов (решение Андрея 23.11.2026). Подписанный APK собирает GitHub Actions
+# (watch-app.yml) и кладёт в watch/release/ вместе с номером версии; waiter-deploy копирует их в
+# /opt/waiter/watch/. Часы спрашивают /watch/latest.json и скачивают /watch/waiter-watch.apk (пароль официанта).
+# --------------------------------------------------------------------------
+WATCH_APK = os.environ.get("WATCH_APK", os.path.join(HERE, "watch", "waiter-watch.apk"))
+WATCH_VERSION_FILE = os.path.join(os.path.dirname(WATCH_APK), "version.txt")
+_watch_apk = {"mtime": None, "info": None}
+
+
+def watch_apk_info():
+    """{"version", "sha256", "size", "data"} или None (файла нет или версия не указана)."""
+    try:
+        mt = (os.stat(WATCH_APK).st_mtime, os.stat(WATCH_VERSION_FILE).st_mtime)
+    except OSError:
+        return None
+    if _watch_apk["mtime"] != mt:
+        try:
+            with open(WATCH_VERSION_FILE, encoding="utf-8") as f:
+                ver = int(f.read().strip())
+            with open(WATCH_APK, "rb") as f:
+                data = f.read()
+        except (OSError, ValueError) as err:
+            log("Часы: не читается обновление приложения:", err)
+            return None
+        ok = data[:2] == b"PK" and ver > 0
+        _watch_apk["info"] = {"version": ver, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                              "data": data} if ok else None
+        _watch_apk["mtime"] = mt
+        if ok:
+            log(f"Часы: раздаю приложение версии {ver} ({len(data) // 1024} КБ)")
+    return _watch_apk["info"]
+
+
+def watch_app_response(path):
+    """GET /watch/latest.json и /watch/waiter-watch.apk (?token=пароль официанта)."""
+    if identify(path)[0] not in ("waiter", "admin"):
+        return HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"forbidden", {}
+    info = watch_apk_info()
+    if not info:
+        return HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"no watch app", {}
+    if path.split("?")[0] == "/watch/latest.json":
+        body = json.dumps({k: info[k] for k in ("version", "sha256", "size")}).encode()
+        return HTTPStatus.OK, "application/json", body, {"Cache-Control": "no-store"}
+    log(f"Часы: скачивают приложение версии {info['version']}")
+    return HTTPStatus.OK, "application/vnd.android.package-archive", info["data"], {}
+
+
 def process_request(*args):
     """Отдаёт тестовую страницу для телефона по обычному http-запросу; WebSocket пропускает дальше.
     Работает и с новой, и со старой версией библиотеки websockets."""
@@ -5043,10 +5355,20 @@ def process_request(*args):
         ctype, body = STATIC[path.split("?")[0]]
         status = HTTPStatus.OK
         extra = {"Cache-Control": "no-cache"}
+    elif path.split("?")[0] == "/waiter-qr.js":
+        # jsQR: сканер QR часов в приложении официанта там, где браузер не читает QR сам (iPhone, Samsung, Яндекс)
+        try:
+            with open(os.path.join(HERE, "jsqr.js"), "rb") as f:
+                status, ctype, body = HTTPStatus.OK, "application/javascript; charset=utf-8", f.read()
+            extra = {"Cache-Control": "max-age=86400"}
+        except OSError:
+            status, ctype, body = HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"not found"
     elif path.startswith("/brand/"):
         status, ctype, body, extra = brand_response(path)
     elif path.split("?")[0] == "/firmware/firmware.bin":
         status, ctype, body, extra = firmware_response(path)
+    elif path.split("?")[0] in ("/watch/latest.json", "/watch/waiter-watch.apk"):
+        status, ctype, body, extra = watch_app_response(path)
     elif path.split("?")[0] in ("/devices", "/devices/"):
         status, ctype, body = HTTPStatus.OK, "text/html; charset=utf-8", DEVICES_PAGE.encode()
         extra = {"Cache-Control": "no-store"}

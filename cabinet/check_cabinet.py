@@ -176,6 +176,13 @@ def run(port):
           and "wifi_pass" not in info["restaurant"], "Wi-Fi сохранён, пароль наружу не отдаётся")
     st, _ = admin.call("PUT", "r/%d" % rid, {"wifi_ssid": "Dynasty", "wifi_pass": ""})
     check(store.restaurant(rid)["wifi_pass"] == "secret-pass-1", "пустое поле пароля его не стирает")
+    # нормы цехов кухни: Катя отвечает «когда будет готово» (пусто — стандартная норма)
+    st, _ = admin.call("PUT", "r/%d" % rid, {"norm_hot": "25", "norm_cold": "", "norm_bar": "500"})
+    check(st == 400, "норма цеха больше 180 минут не принимается")
+    st, _ = admin.call("PUT", "r/%d" % rid, {"norm_hot": "25", "norm_cold": "", "norm_bar": "5"})
+    st, info = admin.call("GET", "r/%d" % rid)
+    check(st == 200 and info["restaurant"]["kitchen_norms"]["hot"] == 25 and info["restaurant"]["kitchen_norms"]["cold"] == 12
+          and json.loads(store.restaurant(rid)["kitchen_norms"]) == {"hot": 25}, "нормы цехов сохранены, пустое — стандарт")
     st, tk = admin.call("POST", "r/%d/tables/%d/lamp" % (rid, t5["id"]))
     check(st == 200 and tk["ssid"] == "Dynasty" and tk["pass"] == "secret-pass-1" and len(tk["ticket"]) == 10
           and tk["url"].startswith("http://192.168.4.1/"), "выдан билет привязки с Wi-Fi ресторана")
@@ -213,7 +220,7 @@ def run(port):
     check(st == 200 and len(w["code"]) == 9, "официант добавлен, выдан код")
     found = store.waiter_by_code(w["code"].lower().replace("-", " "))
     check(found and found["restaurant_id"] == rid and found["name"] == "Мария", "по коду находится официант")
-    check(len(w["pin"]) == 5 and w["pin"].isdigit(), "выдан PIN часов из 5 цифр")
+    check(len(w["pin"]) == 4 and w["pin"].isdigit(), "выдан ПИН из 4 цифр")
     found = store.waiter_by_pin(rid, w["pin"])
     check(found and found["name"] == "Мария", "по PIN находится официант")
     check(store.waiter_by_pin(rid2, w["pin"]) is None, "PIN чужого ресторана не подходит")
@@ -222,10 +229,39 @@ def run(port):
     st, p2 = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w["id"]))
     check(st == 200 and store.waiter_by_pin(rid, w["pin"]) is None and store.waiter_by_pin(rid, p2["pin"]),
           "новый PIN отключает старый")
+    # приложение часов из кабинета: только после входа; нет файла — версия 0
+    wdir = tempfile.mkdtemp(prefix="cabinet-watch-")
+    cabinet.WATCH_APK = os.path.join(wdir, "waiter-watch.apk")
+    st, a = admin.call("GET", "watch-app")
+    check(st == 200 and a == {"version": 0}, "нет приложения часов — кнопки нет")
+    with open(cabinet.WATCH_APK, "wb") as f:
+        f.write(b"PK\x03\x04 test apk")
+    with open(os.path.join(wdir, "version.txt"), "w") as f:
+        f.write("7\n")
+    st, a = admin.call("GET", "watch-app")
+    st2, apk = admin.call("GET", "watch-app/waiter-watch.apk")
+    st3, _ = Client(port).call("GET", "watch-app/waiter-watch.apk")
+    check(st == 200 and a["version"] == 7 and st2 == 200 and apk == b"PK\x03\x04 test apk" and st3 == 401,
+          "приложение часов скачивается из кабинета только после входа")
+    # свой ПИН от администратора (легко запомнить); занятый другим официантом или не 4 цифры — отказ
+    st, p3 = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w["id"]), {"pin": "2580"})
+    check(st == 200 and p3["pin"] == "2580" and store.waiter_by_pin(rid, "2580")["name"] == "Мария"
+          and store.waiter_by_pin(rid, p2["pin"]) is None, "администратор задаёт свой ПИН, старый отключается")
+    st, _ = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w2["id"]), {"pin": "2580"})
+    check(st == 400 and store.waiter_by_pin(rid, "2580")["name"] == "Мария", "чужой ПИН в ресторане не выдаётся")
+    st, _ = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w2["id"]), {"pin": "123"})
+    check(st == 400, "ПИН не из 4 цифр не принимается")
+    p2 = p3
     st, _ = owner.call("POST", "r/%d/waiters/%d/pin" % (rid2, w["id"]))
     check(st in (403, 404), "PIN чужого официанта не выдаётся")
     st, ws = admin.call("GET", "r/%d/waiters" % rid)
     check([x["has_pin"] for x in ws] == [1, 1], "в списке видно, что PIN выдан")
+    # ПИН из 5–6 цифр (выдавались до 23.11.2026) стирается при запуске кабинета, ПИН из 4 цифр остаётся
+    store.run("UPDATE waiters SET pin_hash = ? WHERE id = ?", sys.modules["store"].pin_hash(rid, "73914"), w2["id"])
+    store.drop_long_pins()
+    check(store.waiter_by_pin(rid, p2["pin"]) and not store.one("SELECT pin_hash FROM waiters WHERE id = ?", w2["id"])["pin_hash"],
+          "ПИН не из 4 цифр стёрт, ПИН из 4 цифр остался")
+    store.run("UPDATE waiters SET pin_hash = ? WHERE id = ?", sys.modules["store"].pin_hash(rid, "5820"), w2["id"])
     check(next(x for x in ws if x["name"] == "Мария")["table_ids"] == [t5["id"]],
           "чужие и несуществующие столы официанту не назначаются")
     admin.call("DELETE", "r/%d/waiters/%d" % (rid, w2["id"]))
@@ -714,6 +750,14 @@ class FakeFinanceIiko:
             return ok({"data": special})
         if body["groupByRowFields"] == finance.PAY_FIELDS:
             return ok({"data": self.staff()["pay"]})
+        if body["reportType"] == "SALES" and "Cooking.CookingDuration.Avg" in body["aggregateFields"] and "DishName" in body["groupByRowFields"]:
+            # время готовки по блюдам (секунды): салаты ~9 мин, горячее ~22 мин, десертов мало, у бара времени нет
+            return ok({"data": [
+                {"DishGroup": "Салаты", "DishName": "Тестовый салат", "DishAmountInt": 40, "Cooking.CookingDuration.Avg": 500},
+                {"DishGroup": "Холодные закуски", "DishName": "Тестовая нарезка", "DishAmountInt": 20, "Cooking.CookingDuration.Avg": 600},
+                {"DishGroup": "Горячие блюда", "DishName": "Тестовое рагу", "DishAmountInt": 100, "Cooking.CookingDuration.Avg": 1320},
+                {"DishGroup": "Десерты", "DishName": "Тестовый торт", "DishAmountInt": 5, "Cooking.CookingDuration.Avg": 300},
+                {"DishGroup": "Напитки", "DishName": "Тестовый морс", "DishAmountInt": 80, "Cooking.CookingDuration.Avg": None}]})
         if body["reportType"] == "SALES" and body["groupByRowFields"][0] in finance.MENU_GROUP_FIELDS:
             return ok({"data": self.menu(body["filters"]["OpenDate.Typed"]["from"] >= "2026-10-01")})
         if body["reportType"] == "SALES" and body["groupByRowFields"][0] == "OpenDate.Typed":
@@ -975,6 +1019,37 @@ def check_finance(port, andrey, owner, admin, stranger):
                                   dt.date(2026, 10, 1), dt.date(2026, 10, 1))
         check(bare["places"][0]["name"] == "Без цеха" and bare["places"][0]["food"] is None and bare["advice"] == [],
               "нет себестоимости и цехов на сервере — отчёт без них, без ложных советов")
+
+        print("  Время кухни из iiko")
+        rid_k = owner.call("GET", "me")[1]["restaurants"][0]["id"]
+        store.update_restaurant(rid_k, {"kitchen_norms": json.dumps({"hot": 25, "bar": 7})})
+        n = len(fake.calls)
+        st, kn = andrey.call("POST", "r/%d/kitchen_iiko" % rid_k, {})
+        saved = json.loads(store.restaurant(rid_k)["kitchen_norms"])
+        check(st == 200 and {x["key"]: x["min"] for x in kn["shops"]} == {"cold": 9, "hot": 22} and saved == {"hot": 22, "cold": 9, "bar": 7},
+              "нормы цехов: среднее из iiko (секунды в минуты, по порциям), цех без данных или с малым числом порций — прежняя норма")
+        check("Десерты" in kn["missing"] and "Бар" in kn["missing"], "цеха без данных названы")
+        check(all(finance.ALLOWED.get(p) == m for m, p in fake.calls[n:]) and fake.calls[n:].count(("GET", "/auth")) == 1,
+              "время кухни: один вход и только чтение")
+        st, _ = owner.call("POST", "r/%d/kitchen_iiko" % rid_k, {})
+        check(st == 404, "время кухни из iiko — только владельцу финансов")
+        check(finance.cook_norms_of({"field": "Cooking.CookingDuration.Avg", "group": "DishGroup", "rows": [
+            {"DishGroup": "Салаты", "DishName": "А", "DishAmountInt": 50, "Cooking.CookingDuration.Avg": "0:11:30"}]},
+            cabinet.kitchen_shop) == {"cold": {"min": 12, "qty": 50}}, "время строкой «Ч:ММ:СС» тоже читается")
+        check(finance.cook_norms_of({"field": "Cooking.CookingDuration.Avg", "group": "DishGroup", "rows": [
+            {"DishGroup": "Горячие", "DishName": "Б", "DishAmountInt": 50, "Cooking.CookingDuration.Avg": 18}]},
+            cabinet.kitchen_shop) == {"hot": {"min": 18, "qty": 50}}, "время в минутах остаётся минутами")
+        import ast
+        # автообновление проверяет кабинет в отдельной папке: server.py — та, что работает (WAITER_SERVER_DIR)
+        srv_py = next((f for f in (os.path.join(os.environ.get("WAITER_SERVER_DIR") or "-", "server.py"),
+                                   os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py"))
+                       if os.path.isfile(f)), None)
+        tree = ast.parse(open(srv_py, encoding="utf-8").read()) if srv_py else ast.parse("")
+        srv = next((ast.literal_eval(n_.value) for n_ in tree.body if isinstance(n_, ast.Assign)
+                    and getattr(n_.targets[0], "id", "") == "KITCHEN_SHOPS"), None)
+        check(srv is None or [(k, w) for k, w, _, _ in srv] == [(k, w) for k, w in cabinet.KITCHEN_WORDS]
+              and {k: m for k, _, m, _ in srv} == {k: m for k, _, m in cabinet.KITCHEN_SHOPS},
+              "цеха и слова кабинета совпадают с Катей (server.py)")
 
         print("  Явки и зарплата")
         n = len(fake.calls)

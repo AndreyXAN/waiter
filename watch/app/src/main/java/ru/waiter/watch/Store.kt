@@ -85,6 +85,8 @@ object Store {
     var waiter = ""          // кто вошёл на часах по PIN ("" — никто, часы ждут PIN)
     var loginMsg = ""        // ответ на последний PIN: «неверный PIN …», «подождите …»
     var loginBusy = false    // PIN отправлен, ждём ответа сервера
+    var qrUrl = ""           // ссылка для QR входа (официант сканирует её своим телефоном), "" — ещё не пришла
+    var qrAt = 0L            // когда пришла: код живёт 3 минуты, часы просят новый раньше
 
     private val main = Handler(Looper.getMainLooper())
     private val listeners = mutableSetOf<() -> Unit>()
@@ -115,13 +117,17 @@ class Prefs(ctx: Context) {
     var name: String
         get() = p.getString("name", "") ?: ""
         set(v) = p.edit().putString("name", v.trim()).apply()
-    // PIN хранится, только пока официант не сдал часы: чтобы после обрыва связи войти снова самим
+    // ПИН (или "t:" + билет входа по QR) хранится, только пока официант не сдал часы: чтобы после обрыва связи войти снова самим
     var pin: String
         get() = p.getString("pin", "") ?: ""
         set(v) = p.edit().putString("pin", v).apply()
     val watchId: String
         get() = p.getString("watch_id", null) ?: java.util.UUID.randomUUID().toString().take(6)
             .also { p.edit().putString("watch_id", it).apply() }
+    // скачанное обновление (versionCode); 0 — нет. Сам файл — filesDir/update.apk (Updater)
+    var updateVersion: Long
+        get() = p.getLong("update_version", 0L)
+        set(v) = p.edit().putLong("update_version", v).apply()
     var askedBattery: Boolean
         get() = p.getBoolean("asked_battery", false)
         set(v) = p.edit().putBoolean("asked_battery", v).apply()

@@ -21,8 +21,8 @@ android {
         applicationId = "ru.waiter.watch"
         minSdk = 30          // Wear OS 3 и новее: Pixel Watch 1–4, Galaxy Watch 4 и новее
         targetSdk = 34
-        versionCode = 5
-        versionName = "5"
+        versionCode = 7
+        versionName = "7"
     }
 
     signingConfigs {
@@ -54,4 +54,5 @@ android {
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.zxing:core:3.5.3")       // QR для входа: официант сканирует его телефоном
 }

@@ -9,6 +9,7 @@
 import asyncio
 import base64
 import json
+import re
 import os
 import shutil
 import socket
@@ -263,7 +264,7 @@ async def run(port, keys):
     await wb.wait("waiter_init")
     last = None
     for _ in range(5):
-        await wb.send({"type": "watch_login", "pin": "00000"})      # такой PIN кабинет не выдаёт
+        await wb.send({"type": "watch_login", "pin": "0000"})      # такой ПИН кабинет не выдаёт
         last = await wb.wait("login_fail")
     check(last and last["left"] == 0 and last["wait"] > 0, "после 5 неверных PIN часы ждут")
     await wb.send({"type": "watch_login", "pin": keys[1]["pin"]})
@@ -272,6 +273,48 @@ async def run(port, keys):
     await d0.send({"type": "watch_login", "pin": keys[1]["pin"]})
     e = await d0.wait("error")
     check(e and e.get("where") == "auth", "плата не может входить по PIN")
+
+    # вход на часах по QR: часы показывают ссылку, телефон официанта её открывает, часы получают билет
+    await wt.send({"type": "watch_qr"})
+    qr = await wt.wait("watch_qr")
+    check(qr and "/waiter?watch=" in qr["url"], "часы без официанта получают QR со ссылкой на приложение")
+    code = (qr or {}).get("url", "=").split("=")[-1]
+    ph2 = await connect(port, keys[2]["waiter"])
+    await ph2.send({"type": "hello", "role": "waiter"})
+    await ph2.wait("waiter_init")
+    await ph2.send({"type": "watch_claim", "code": code})
+    c = await ph2.wait("watch_claim")
+    check(c and not c["ok"], "официант другого ресторана часы по QR не берёт")
+    ph = await connect(port, keys[1]["waiter"])
+    await ph.send({"type": "hello", "role": "waiter"})
+    await ph.wait("waiter_init")
+    await ph.send({"type": "watch_claim", "code": "chuzhoy-kod"})
+    c = await ph.wait("watch_claim")
+    check(c and not c["ok"], "выдуманный код QR не подходит")
+    await ph.send({"type": "watch_claim", "code": code})
+    c = await ph.wait("watch_claim")
+    t = await wt.wait("watch_ticket")
+    check(c and c["ok"] and t and t.get("ticket"), "телефон отсканировал QR — часы получили билет входа")
+    await wt.send({"type": "watch_login", "ticket": t["ticket"]})
+    ok = await wt.wait("login_ok")
+    check(ok and ok["name"] == "Офик 1", "часы вошли по QR от имени официанта с телефона")
+    await ph.send({"type": "watch_claim", "code": code})
+    c = await ph.wait("watch_claim")
+    check(c and not c["ok"], "код QR годится один раз")
+    wt2 = await connect(port, "wai-legacy")
+    await wt2.send({"type": "hello", "role": "waiter", "watch": "w1"})
+    await wt2.wait("waiter_init")
+    await wt2.send({"type": "watch_login", "ticket": t["ticket"]})
+    ok = await wt2.wait("login_ok")
+    check(ok and ok["name"] == "Офик 1", "после обрыва связи часы входят снова тем же билетом")
+    await wt2.send({"type": "watch_logout"})
+    await wt2.wait("logout_ok")
+    await wt2.send({"type": "watch_login", "ticket": t["ticket"]})
+    f = await wt2.wait("login_fail")
+    check(f and f.get("ticket"), "после «Сдать часы» билет больше не действует")
+    await wt2.send({"type": "watch_login", "ticket": "vydumanny-bilet"})
+    f = await wt2.wait("login_fail")
+    check(f and f.get("ticket"), "выдуманный билет не подходит")
 
 
 class FakeIiko(BaseHTTPRequestHandler):
@@ -339,6 +382,9 @@ async def run_iiko(port, keys, db):
     await w.send({"type": "app_set_pin", "pin": "1111"})
     r = await w.wait("app_set_pin")
     check(r and not r["ok"], "ПИН из одинаковых цифр не принимается")
+    await w.send({"type": "app_set_pin", "pin": "48261"})
+    r = await w.wait("app_set_pin")
+    check(r and not r["ok"], "ПИН не из 4 цифр не принимается")
     await w.send({"type": "app_set_pin", "pin": "4826"})
     r = await w.wait("app_set_pin")
     check(r and r["ok"], "официант задал себе ПИН: " + (r or {}).get("message", ""))
@@ -445,10 +491,25 @@ async def run_iiko(port, keys, db):
                                                         "waiter": {"id": "e-1", "name": "Офик 1"}, "items": []}}]
     gd = await w.wait("request_done", 10, pred=lambda m: g and m.get("id") == g["id"])
     check(gd and gd.get("by") == "Офик 1", "официант открыл стол в iiko: «гости сели» снято у всех")
-    w.got = [m for m in w.got if m.get("type") != "request"]
+    w.got = [m for m in w.got if m.get("type") not in ("request", "request_done")]
+    # решение Андрея 23.11.2026: касание — «Позвать официанта?»; «да» — вызов сразу, дозаказ прицепляется к нему
     await d.send({"type": "start", "greet": True, "rate": 16000})
     await asyncio.sleep(0.5)
-    check(not [m for m in w.got if m.get("type") == "request"], "стол открыт: касание светильника официанта не зовёт")
+    check(not [m for m in w.got if m.get("type") == "request"], "касание: Катя спрашивает «Позвать официанта?», вызова ещё нет")
+    await d.send({"type": "text", "text": "Да"})
+    a = await d.wait("reply")
+    c = await w.wait("request")
+    check(c and c["kind"] == "call_waiter" and "коснулся" in c["text"] and a and "Пока он идёт" in a["text"],
+          "«да» — вызов сразу уходит официанту: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "И чизкейк"})
+    a = await d.wait("reply")
+    check(a and "Всё верно" in a["text"], "дозаказ после вызова — с «Всё верно?»: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "да"})
+    a = await d.wait("reply")
+    o = await w.wait("request", pred=lambda m: m.get("kind") == "order")
+    cd = await w.wait("request_done", 5, pred=lambda m: c and m.get("id") == c["id"])
+    check(o and o["text"].startswith("вызов + заказ") and "Чизкейк" in o["text"] and cd,
+          "дозаказ прикреплён к вызову: одна заявка на часах: %s" % (o or {}).get("text"))
 
     # гость спрашивает, что уже заказано и на какую сумму (из заказа стола в iiko, только чтение)
     FakeIiko.test_orders[0]["order"].update(sum=1850, items=[
@@ -475,6 +536,16 @@ async def run_iiko(port, keys, db):
     check(a and a["intent"] == "wait_time" and "«Карбонара» примерно через 17 минут" in t
           and "«Салат Цезарь» примерно через 7 минут" in t and "«Морс» официант ещё не отправил" in t
           and "Портобелло" not in t, "сколько ждать: " + t)
+    # загрузка цеха: на другом столе 8 горячих позиций ушли на кухню раньше — карбонару ждать дольше; число заказов не называем
+    FakeIiko.test_orders.append({"id": "o-busy", "order": {"tableIds": ["t-it5"], "status": "New", "items": [
+        {"product": {"name": "Стейк Мачете"}, "amount": 8, "status": "PrintedNotCooking", "whenPrinted": ago(20)}]}})
+    await d.send({"type": "text", "text": "Когда будет готово?"})
+    a = await d.wait("reply")
+    t = (a or {}).get("text", "")
+    m = re.search(r"«Карбонара» примерно через (\d+)", t)
+    check(m and int(m.group(1)) > 17 and "заказ" not in t.split("Карбонара")[1][:40] and "8" not in t,
+          "сколько ждать с поправкой на загрузку горячего цеха: " + t)
+    FakeIiko.test_orders.pop()
     await d.send({"type": "text", "text": "Позовите официанта"})
     a = await d.wait("reply")
     check(a and "вашего официанта Офика" in a["text"], "Катя называет официанта стола по имени: %s" % (a or {}).get("text"))

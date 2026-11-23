@@ -28,7 +28,7 @@ PUB=$STATE/public
 BACKUPS=$STATE/backups
 KEY=/root/.ssh/waiter_deploy_key
 KNOWN=$STATE/known_hosts
-FILES="server.py staff_voice.py menu_logic.py llm.py feedback.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html"
+FILES="server.py staff_voice.py menu_logic.py llm.py feedback.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html jsqr.js"
 FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
 IIKO_CHANGED=0                # обновился cabinet/iiko.py, которым пользуется и Катя
 CAB_NOTE=""                   # итог обновления кабинета ресторанов (строка «cabinet:» в deploy-status.txt)
@@ -192,6 +192,7 @@ sync_domains() {
            print "    @portal {"
            print "        host " d
            print "        path / /index.html"
+           print "        not header Connection *Upgrade*"
            print "    }"
            print "    handle @portal {"
            print "        root * " r
@@ -202,6 +203,21 @@ sync_domains() {
          {print}' "$CF" > "$tmp"
     if grep -q "@portal" "$tmp" && caddy_apply "$tmp"; then note="$note; главная с кабинетами включена"
     else note="$note; главную с кабинетами Caddy не принял, вернул прежнюю настройку"; fi
+  fi
+
+  # 1б. у главной embiant.ru корень «/» отдаётся порталом, но живая связь Кати (приложение официанта, столы,
+  # вход по QR) идёт WebSocket-ом тоже на «/». Без этой строки запрос-апгрейд попадает на портал и возвращает
+  # обычную страницу (HTTP 200) — связь не поднимается. Добавляем в уже стоящий @portal исключение для апгрейда.
+  if grep -q "@portal" "$CF" && ! awk '/@portal[[:space:]]*\{/{p=1} p&&/not header Connection \*Upgrade\*/{f=1} /^[[:space:]]*\}/&&p{p=0} END{exit !f}' "$CF"; then
+    awk 'BEGIN{inp=0;have=0}
+         /^[[:space:]]*@portal[[:space:]]*\{[[:space:]]*$/ {inp=1;have=0;print;next}
+         inp && /not header Connection \*Upgrade\*/ {have=1}
+         inp && /^([[:space:]]*)\}[[:space:]]*$/ {
+             if(!have){match($0,/^[[:space:]]*/); print substr($0,1,RLENGTH) "    not header Connection *Upgrade*"}
+             inp=0;print;next}
+         {print}' "$CF" > "$tmp"
+    if caddy_apply "$tmp"; then note="$note; связь Кати на embiant.ru починена"
+    else note="$note; правку связи Кати Caddy не принял, вернул прежнюю настройку"; fi
   fi
 
   # 2. эмбиант.рф и www-адреса — отдельные блоки в конце Caddyfile, каждый когда его DNS готов
@@ -589,6 +605,9 @@ server_changed() {
   done
   for f in "$SRC"/*.xlsx; do [ -f "$f" ] && { cmp -s "$f" "$APP/$(basename "$f")" || return 0; }; done
   if [ -f "$REPO/firmware/firmware.bin" ]; then cmp -s "$REPO/firmware/firmware.bin" "$APP/firmware/firmware.bin" || return 0; fi
+  for f in waiter-watch.apk version.txt; do
+    if [ -f "$REPO/watch/release/$f" ]; then cmp -s "$REPO/watch/release/$f" "$APP/watch/$f" || return 0; fi
+  done
   return 1
 }
 
@@ -626,6 +645,7 @@ for f in $FILES; do [ -f "$APP/$f" ] && cp -a "$APP/$f" "$BK/"; done
 cp -a "$APP"/*.xlsx "$BK"/ 2>/dev/null || true
 [ -f "$APP/requirements.txt" ] && cp -a "$APP/requirements.txt" "$BK/"
 [ -f "$APP/firmware/firmware.bin" ] && cp -a "$APP/firmware/firmware.bin" "$BK/"
+[ -f "$APP/watch/waiter-watch.apk" ] && cp -a "$APP/watch/waiter-watch.apk" "$APP/watch/version.txt" "$BK/" 2>/dev/null
 echo "${CUR:-unknown}" > "$BK/commit"
 ls -1dt "$BACKUPS"/*/ 2>/dev/null | tail -n +11 | xargs -r rm -rf     # хранить 10 последних
 
@@ -636,6 +656,12 @@ cp -f "$SRC"/*.xlsx "$APP"/ 2>/dev/null || true
 if [ -f "$REPO/firmware/firmware.bin" ]; then
   install -d -m 755 "$APP/firmware"
   install -m 644 "$REPO/firmware/firmware.bin" "$APP/firmware/firmware.bin"
+fi
+# приложение часов для автообновления (собирает GitHub Actions, подписано ключом часов)
+if [ -f "$REPO/watch/release/waiter-watch.apk" ] && [ -f "$REPO/watch/release/version.txt" ]; then
+  install -d -m 755 "$APP/watch"
+  install -m 644 "$REPO/watch/release/waiter-watch.apk" "$APP/watch/waiter-watch.apk"
+  install -m 644 "$REPO/watch/release/version.txt" "$APP/watch/version.txt"
 fi
 if [ -f "$SRC/requirements.txt" ] && ! cmp -s "$SRC/requirements.txt" "$APP/requirements.txt"; then
   "$APP/venv/bin/pip" install -q -r "$SRC/requirements.txt" >"$STATE/pip.log" 2>&1 || {
@@ -678,6 +704,8 @@ journalctl -u waiter --since "$START" --no-pager -o cat 2>/dev/null | awk '/Trac
 for f in $FILES; do [ -f "$BK/$f" ] && install -m 644 "$BK/$f" "$APP/$f"; done
 cp -f "$BK"/*.xlsx "$APP"/ 2>/dev/null || true
 if [ -f "$BK/firmware.bin" ]; then install -m 644 "$BK/firmware.bin" "$APP/firmware/firmware.bin"; else rm -f "$APP/firmware/firmware.bin"; fi
+if [ -f "$BK/waiter-watch.apk" ]; then install -m 644 "$BK/waiter-watch.apk" "$APP/watch/waiter-watch.apk"; install -m 644 "$BK/version.txt" "$APP/watch/version.txt"
+else rm -f "$APP/watch/waiter-watch.apk" "$APP/watch/version.txt"; fi
 systemctl restart waiter
 echo "$NEW" > "$STATE/rejected"
 if healthy; then

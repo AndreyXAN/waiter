@@ -80,6 +80,20 @@ def log(*args):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *args, flush=True)
 
 
+# приложение часов: сюда его кладёт автообновление сервера (waiter-deploy.sh, из watch/release/ репозитория)
+WATCH_APK = os.environ.get("WATCH_APK") or os.path.join(menu_check.SERVER_DIR, "watch", "waiter-watch.apk")
+
+
+def watch_app_info():
+    """(версия, размер) выложенного APK часов или None."""
+    try:
+        with open(os.path.join(os.path.dirname(WATCH_APK), "version.txt"), encoding="utf-8") as f:
+            ver = int(f.read().strip())
+        return (ver, os.path.getsize(WATCH_APK)) if ver > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
 class ApiError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -195,8 +209,33 @@ def norm_name(name):
 
 def public_restaurant(r, role):
     # пароль Wi-Fi наружу не отдаём: только есть он или нет (сам пароль уходит светильнику при привязке)
+    try:
+        norms = json.loads(r.get("kitchen_norms") or "{}")
+    except ValueError:
+        norms = {}
     return {k: r[k] for k in ("id", "name", "address", "hours", "assistant", "greeting", "voice")} | \
-        {"role": role, "wifi_ssid": r.get("wifi_ssid") or "", "wifi_pass_set": bool(r.get("wifi_pass"))}
+        {"role": role, "wifi_ssid": r.get("wifi_ssid") or "", "wifi_pass_set": bool(r.get("wifi_pass")),
+         "kitchen_norms": {k: norms.get(k) or m for k, _, m in KITCHEN_SHOPS}, "kitchen_shops":
+             [{"key": k, "label": lab, "default": m} for k, lab, m in KITCHEN_SHOPS]}
+
+
+# цеха кухни и стандартные нормы, минут (те же ключи, что в server.py KITCHEN_SHOPS): Катя считает «когда будет готово»
+KITCHEN_SHOPS = (("cold", "Холодный цех (салаты, холодные закуски)", 12), ("hot", "Горячий цех", 20),
+                 ("pizza", "Пицца", 15), ("sushi", "Роллы и суши", 15), ("pastry", "Десерты", 10), ("bar", "Бар", 5))
+# слова цехов — те же и в том же порядке, что в server.py KITCHEN_SHOPS (check_cabinet.py сверяет): блюдо из отчёта iiko
+# попадает в тот же цех, что и у Кати; ничего не подошло — горячий
+KITCHEN_WORDS = (("bar", ("напит", "чай", "кофе", "коктейл", "бар", "лимонад", "сок", "вино", "пиво", "фреш", "настойк",
+                          "виски", "водк", "коньяк", "ром", "джин", "текил", "вермут", "ликер", "биттер", "газиров")),
+                 ("pastry", ("десерт", "морожен", "джелато", "торт", "чизкейк", "тирамису")),
+                 ("sushi", ("ролл", "суши", "сашими", "сет", "гункан")),
+                 ("pizza", ("пицц", "кальцоне")),
+                 ("cold", ("салат", "холодн", "антипаст", "тар-тар", "тартар", "карпаччо")),
+                 ("hot", ()))
+
+
+def kitchen_shop(group, name):
+    t = f"{group} {name}".lower().replace("ё", "е")
+    return next((k for k, words in KITCHEN_WORDS if any(w in t for w in words)), "hot")
 
 
 # Кабинет как приложение на телефоне (PWA): значок на экране, без рамки браузера. Значки — те же, что
@@ -368,11 +407,13 @@ class Handler(BaseHTTPRequestHandler):
                              [("Content-Disposition", "attachment; filename=\"menu_template.xlsx\"")])
 
         user = self.current_user()
+        if head == "watch-app" and method == "GET":
+            return self.api_watch_app(parts[1:])
         if head == "me" and method == "GET":
             return self.send(HTTPStatus.OK, {
                 "user": {"id": user["id"], "email": user["email"], "name": user["name"], "is_super": bool(user["is_super"])},
                 "restaurants": [public_restaurant(r, r["role"] or "super") for r in store.restaurants_for(user)],
-                "voices": VOICES, "finance": finance_open(user)})
+                "voices": VOICES, "finance": finance_open(user), "kitchen_iiko": finance_open(user)})
         if head == "finance" and len(parts) == 1 and method == "GET":
             return self.api_finance(user)
         if head == "finance" and parts[1:] in (["kitchen"], ["staff"], ["menu"], ["analysis"]) and method == "GET":
@@ -391,6 +432,19 @@ class Handler(BaseHTTPRequestHandler):
             need(role and store.restaurant(rid), "Нет доступа к этому ресторану.", HTTPStatus.FORBIDDEN)
             return self.api_restaurant(method, user, rid, role, parts[2:])
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def api_watch_app(self, parts):
+        """Последняя подписанная версия приложения часов (просьба Андрея 23.11.2026: ставить часы с телефона).
+        Тот же файл, что часы берут для автообновления; секретов в нём нет (пароль сервера вводится на часах),
+        поэтому хватает входа в кабинет. Нет файла на сервере — версия 0, кнопки нет."""
+        info = watch_app_info()
+        if not parts:
+            return self.send(HTTPStatus.OK, {"version": info[0], "size": info[1]} if info else {"version": 0})
+        need(parts == ["waiter-watch.apk"] and info, "Приложение для часов на сервере ещё не выложено.", HTTPStatus.NOT_FOUND)
+        with open(WATCH_APK, "rb") as f:
+            data = f.read()
+        return self.send(HTTPStatus.OK, data, "application/vnd.android.package-archive",
+                         [("Content-Disposition", "attachment; filename=\"waiter-watch-%d.apk\"" % info[0])])
 
     def api_finance(self, user, mode="report"):
         """Финансы, кухня по цехам и явки сотрудников: только владелец из настроек сервера. Остальным — как будто такого адреса нет."""
@@ -567,8 +621,47 @@ class Handler(BaseHTTPRequestHandler):
                     fields["wifi_pass"] = pw
                 if body.get("wifi_open"):     # сеть без пароля
                     fields["wifi_pass"] = ""
+                if any(("norm_" + k) in body for k, _, _ in KITCHEN_SHOPS):
+                    norms = {}
+                    for k, lab, m in KITCHEN_SHOPS:
+                        v = str(body.get("norm_" + k, "")).strip()
+                        if v:
+                            need(v.isdigit() and 1 <= int(v) <= 180, f"{lab}: минуты от 1 до 180.")
+                            if int(v) != m:
+                                norms[k] = int(v)
+                    fields["kitchen_norms"] = json.dumps(norms)
                 store.update_restaurant(rid, fields)
                 return self.send(HTTPStatus.OK, {"ok": True})
+
+        # ---------- нормы цехов из iiko: среднее время готовки за 60 дней (только владелец финансов: его учётка отчётов)
+        if head == "kitchen_iiko" and method == "POST":
+            need(finance_open(user), "Нет такого действия.", HTTPStatus.NOT_FOUND)
+            reports = finance_reports()
+            need(reports, "Связь с отчётами iiko на сервере не настроена.", HTTPStatus.SERVICE_UNAVAILABLE)
+            try:
+                got = reports.cook_norms(kitchen_shop)
+            except finance.FinanceError as e:
+                log("Время кухни из iiko:", e)
+                raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+            need(got["norms"], "В отчётах iiko нет времени готовки за %d дней: его пишет кухонный экран (KDS) или отметки "
+                               "«готово» на кассе. Нормы остались прежними." % got["days"], HTTPStatus.CONFLICT)
+            try:
+                norms = json.loads(store.restaurant(rid).get("kitchen_norms") or "{}")
+            except ValueError:
+                norms = {}
+            for k, _, m in KITCHEN_SHOPS:
+                if k in got["norms"]:
+                    v = got["norms"][k]["min"]
+                    if v == m:
+                        norms.pop(k, None)
+                    else:
+                        norms[k] = v
+            store.update_restaurant(rid, {"kitchen_norms": json.dumps(norms)})
+            log("Время кухни из iiko:", rid, ", ".join("%s %d мин" % (k, v["min"]) for k, v in got["norms"].items()))
+            return self.send(HTTPStatus.OK, {"ok": True, "days": got["days"], "shops": [
+                {"key": k, "label": lab, "min": got["norms"][k]["min"], "qty": got["norms"][k]["qty"]}
+                for k, lab, _ in KITCHEN_SHOPS if k in got["norms"]],
+                "missing": [lab for k, lab, _ in KITCHEN_SHOPS if k not in got["norms"]]})
 
         # ---------- люди: приглашения и администраторы
         if head == "invites":
@@ -689,7 +782,12 @@ class Handler(BaseHTTPRequestHandler):
             if parts[1:] == ["code"] and method == "POST":
                 return self.send(HTTPStatus.OK, {"code": store.new_waiter_code(rid, wid)})
             if parts[1:] == ["pin"] and method == "POST":
-                return self.send(HTTPStatus.OK, {"pin": store.new_waiter_pin(rid, wid)})
+                pin = self.json_body().get("pin")
+                need(pin is None or isinstance(pin, str), "ПИН — ровно 4 цифры.")
+                try:
+                    return self.send(HTTPStatus.OK, {"pin": store.new_waiter_pin(rid, wid, pin or None)})
+                except ValueError as e:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, str(e))
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_menu(self, method, user, rid, parts):
