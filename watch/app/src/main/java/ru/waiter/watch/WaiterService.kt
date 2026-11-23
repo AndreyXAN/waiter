@@ -101,6 +101,7 @@ class WaiterService : Service() {
             ACTION_RECONNECT -> { authFailed = false; reconnectNow() }
             ACTION_LOGIN -> login(intent.getStringExtra(EXTRA_PIN) ?: "")
             ACTION_LOGOUT -> logout()
+            ACTION_QR -> askQr()
             ACTION_MIC -> goForeground(mic = true)
             ACTION_PTT_DOWN -> radio.start()
             ACTION_PTT_UP -> radio.stop()
@@ -235,7 +236,7 @@ class WaiterService : Service() {
                 if (fresh && Store.waiter.isNotEmpty()) alert()
                 // после обрыва связи сервер не помнит, кто в часах: входим снова тем же PIN
                 val pin = Prefs(this).pin
-                if (pin.isNotEmpty()) login(pin, quiet = true) else Store.waiter = ""
+                if (pin.isNotEmpty()) login(pin, quiet = true) else { Store.waiter = ""; askQr() }
                 Store.changed()
             }
             "login_ok" -> {
@@ -258,10 +259,23 @@ class WaiterService : Service() {
                 cancelRequestNotifications()
                 val wait = m.optInt("wait")
                 Store.loginMsg = when {
+                    m.optBoolean("ticket") -> "Вход сброшен. Отсканируйте QR снова"
                     wait > 0 -> "Много ошибок. Подождите ${(wait + 59) / 60} мин"
-                    else -> "Неверный PIN. Осталось попыток: ${m.optInt("left")}"
+                    else -> "Неверный ПИН. Осталось попыток: ${m.optInt("left")}"
                 }
+                askQr()
                 Store.changed()
+            }
+            // QR для входа: ссылка на приложение официанта с одноразовым кодом
+            "watch_qr" -> {
+                Store.qrUrl = m.optString("url")
+                Store.qrAt = System.currentTimeMillis()
+                Store.changed()
+            }
+            // официант отсканировал QR своим телефоном: входим выданным билетом
+            "watch_ticket" -> {
+                val t = m.optString("ticket")
+                if (t.isNotEmpty()) login("t:$t")
             }
             "request" -> {
                 val r = Req.from(m)
@@ -365,9 +379,12 @@ class WaiterService : Service() {
     private var pendingPin = ""
 
     private fun login(pin: String, quiet: Boolean = false) {
-        if (pin.length != 5) return
+        val ticket = pin.startsWith("t:")
+        if (!ticket && pin.length != PIN_LEN) return
         pendingPin = pin
-        if (!Store.online || ws?.send(JSONObject().put("type", "watch_login").put("pin", pin).toString()) != true) {
+        val msg = JSONObject().put("type", "watch_login")
+        if (ticket) msg.put("ticket", pin.removePrefix("t:")) else msg.put("pin", pin)
+        if (!Store.online || ws?.send(msg.toString()) != true) {
             if (!quiet) {
                 Store.loginMsg = "Нет связи с сервером"
                 Store.changed()
@@ -384,7 +401,14 @@ class WaiterService : Service() {
         Store.loginMsg = ""
         cancelRequestNotifications()
         if (Store.online) ws?.send(JSONObject().put("type", "watch_logout").toString())
+        askQr()
         Store.changed()
+    }
+
+    /** Новый QR для входа (часы без официанта). Старый код на сервере сразу перестаёт действовать. */
+    private fun askQr() {
+        if (Store.waiter.isNotEmpty() || !Store.online) return
+        ws?.send(JSONObject().put("type", "watch_qr").put("server", Prefs(this).server).toString())
     }
 
     private fun cancelRequestNotifications() {
@@ -561,6 +585,8 @@ class WaiterService : Service() {
         const val ACTION_RECONNECT = "ru.waiter.watch.RECONNECT"
         const val ACTION_LOGIN = "ru.waiter.watch.LOGIN"
         const val ACTION_LOGOUT = "ru.waiter.watch.LOGOUT"
+        const val ACTION_QR = "ru.waiter.watch.QR"
+        const val PIN_LEN = 4       // ПИН официанта ровно из 4 цифр, как в приложении на телефоне
         const val ACTION_MIC = "ru.waiter.watch.MIC"
         const val ACTION_PTT_DOWN = "ru.waiter.watch.PTT_DOWN"
         const val ACTION_PTT_UP = "ru.waiter.watch.PTT_UP"

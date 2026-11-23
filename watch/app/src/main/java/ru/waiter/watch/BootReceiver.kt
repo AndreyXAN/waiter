@@ -8,7 +8,7 @@ import android.content.Intent
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
-        Prefs(context).pin = ""         // после включения часов официант входит заново по PIN
+        Prefs(context).pin = ""         // после включения часов официант входит заново (QR или ПИН)
         if (Prefs(context).key.isNotEmpty()) WaiterService.start(context)
     }
 }

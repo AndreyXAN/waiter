@@ -5,17 +5,26 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
 /** Список открытых заявок: новые сверху, у каждой «Принял» и «Выполнено». */
 class MainActivity : Activity() {
@@ -51,6 +60,8 @@ class MainActivity : Activity() {
     override fun onPause() {
         pttUp()                                  // ушли с экрана с зажатой кнопкой — отправляем, что успели
         Store.unlisten(render)
+        list.removeCallbacks(qrTick)
+        pinMode = false
         super.onPause()
     }
 
@@ -73,6 +84,8 @@ class MainActivity : Activity() {
     private fun draw() {
         list.removeAllViews()
         if (Store.waiter.isEmpty()) return drawPin()
+        pinMode = false
+        typed = ""
         list.addView(Ui.text(this, Store.waiter, 15f, bold = true, center = true))
         list.addView(Ui.text(this, (if (Store.online) "● " else "○ ") + Store.status, 13f,
             if (Store.online) Ui.GREEN else Ui.RED, center = true))
@@ -219,23 +232,49 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------- вход по PIN: 5 цифр, отправляется сам после пятой ----------
+    // ---------- вход: QR (сканирует телефон официанта) или ПИН из 4 цифр ----------
 
     private var typed = ""
     private var pinVisible = false
+    private var pinMode = false          // false — на экране QR, true — цифровая клавиатура ПИН
+    private val qrTick = object : Runnable {
+        override fun run() {
+            if (Store.waiter.isEmpty()) {
+                // код QR живёт на сервере 3 минуты: просим новый заранее
+                if (Store.online && System.currentTimeMillis() - Store.qrAt > QR_REFRESH_MS)
+                    WaiterService.start(this@MainActivity, WaiterService.ACTION_QR)
+                list.postDelayed(this, 15_000)
+            }
+        }
+    }
 
     private fun drawPin() {
-        list.addView(Ui.text(this, "Введите PIN", 14f, bold = true, center = true))
-        val dots = (0 until 5).joinToString(" ") {
-            if (it >= typed.length) "○" else if (pinVisible) typed[it].toString() else "●"
-        }
-        list.addView(Ui.text(this, dots, 20f, center = true))
+        list.removeCallbacks(qrTick)
+        list.post(qrTick)
         val (msg, color) = when {
             !Store.online -> Store.status to Ui.RED
             Store.loginBusy -> "Проверяю…" to Ui.MUTED
             Store.loginMsg.isNotEmpty() -> Store.loginMsg to Ui.RED
-            else -> "PIN выдаётся в кабинете ресторана" to Ui.MUTED
+            pinMode -> "ПИН из 4 цифр, как на телефоне" to Ui.MUTED
+            else -> "Наведите камеру своего телефона" to Ui.MUTED
         }
+        if (!pinMode) {
+            list.addView(Ui.text(this, "Войти в часы", 14f, bold = true, center = true))
+            val fresh = Store.online && Store.qrUrl.isNotEmpty() && System.currentTimeMillis() - Store.qrAt < QR_LIFE_MS
+            if (fresh) list.addView(qrView(Store.qrUrl))
+            else list.addView(Ui.text(this, "QR загружается…", 12f, Ui.MUTED, center = true))
+            list.addView(Ui.text(this, msg, 11f, color, center = true))
+            list.addView(Ui.button(this, "Ввести ПИН", Ui.MUTED) { pinMode = true; draw() })
+            list.addView(Ui.button(this, "Настройки", Ui.MUTED) {
+                startActivity(Intent(this, SettingsActivity::class.java))
+            })
+            return
+        }
+        list.addView(Ui.text(this, "Введите ПИН", 14f, bold = true, center = true))
+        val dots = (0 until WaiterService.PIN_LEN).joinToString(" ") {
+            if (it >= typed.length) "○" else if (pinVisible) typed[it].toString() else "●"
+        }
+        list.addView(Ui.text(this, dots, 20f, center = true))
         list.addView(Ui.text(this, msg, 11f, color, center = true))
         val keys = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "")
         for (row in keys.chunked(3)) {
@@ -243,20 +282,35 @@ class MainActivity : Activity() {
             for (k in row) line.addView(Ui.key(this, k) { press(k) })
             list.addView(line)
         }
-        list.addView(Ui.button(this, if (pinVisible) "Скрыть PIN" else "Показать PIN", Ui.MUTED) {
+        list.addView(Ui.button(this, "Вход по QR", Ui.MUTED) { pinMode = false; typed = ""; draw() })
+        list.addView(Ui.button(this, if (pinVisible) "Скрыть ПИН" else "Показать ПИН", Ui.MUTED) {
             pinVisible = !pinVisible
             draw()
         })
-        list.addView(Ui.button(this, "Настройки", Ui.MUTED) {
-            startActivity(Intent(this, SettingsActivity::class.java))
-        })
+    }
+
+    /** QR-код ссылки: чёрное на белом с полями, крупно — его снимает камера телефона. */
+    private fun qrView(url: String): ImageView {
+        val m = QRCodeWriter().encode(url, BarcodeFormat.QR_CODE, 0, 0,
+            mapOf(EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M, EncodeHintType.MARGIN to 2))
+        val bmp = Bitmap.createBitmap(m.width, m.height, Bitmap.Config.ARGB_8888)
+        for (y in 0 until m.height) for (x in 0 until m.width) bmp.setPixel(x, y, if (m.get(x, y)) Color.BLACK else Color.WHITE)
+        val side = (resources.displayMetrics.widthPixels * 0.62).toInt()
+        return ImageView(this).apply {
+            setImageDrawable(BitmapDrawable(resources, bmp).apply { isFilterBitmap = false })
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            layoutParams = LinearLayout.LayoutParams(side, side).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                topMargin = Ui.dp(this@MainActivity, 4)
+            }
+        }
     }
 
     private fun press(k: String) {
         if (Store.loginBusy || k.isEmpty()) return
-        typed = if (k == "⌫") typed.dropLast(1) else (typed + k).take(5)
+        typed = if (k == "⌫") typed.dropLast(1) else (typed + k).take(WaiterService.PIN_LEN)
         Store.loginMsg = ""
-        if (typed.length == 5) {
+        if (typed.length == WaiterService.PIN_LEN) {
             WaiterService.start(this, WaiterService.ACTION_LOGIN, pin = typed)
             typed = ""
         }
@@ -265,5 +319,7 @@ class MainActivity : Activity() {
 
     companion object {
         private val STEMS = setOf(KeyEvent.KEYCODE_STEM_1, KeyEvent.KEYCODE_STEM_2, KeyEvent.KEYCODE_STEM_3)
+        private const val QR_REFRESH_MS = 120_000L     // новый QR через 2 минуты (код живёт 3)
+        private const val QR_LIFE_MS = 170_000L
     }
 }

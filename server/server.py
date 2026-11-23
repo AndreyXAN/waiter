@@ -71,6 +71,7 @@ import math
 import os
 import random
 import re
+import secrets
 import socket
 import sqlite3
 import sys
@@ -129,7 +130,7 @@ AUTH_ON = bool(DEVICE_TOKEN or WAITER_TOKEN)
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "").rstrip("/")
 # что разрешено только официанту
 WAITER_ONLY = {"seat", "new_guests", "request_done", "request_take", "history", "push_subscribe", "push_unsubscribe",
-               "watch_login", "watch_logout", "iiko_menu", "iiko_order", "iiko_orders", "app_login", "app_set_pin",
+               "watch_login", "watch_logout", "watch_qr", "watch_claim", "iiko_menu", "iiko_order", "iiko_orders", "app_login", "app_set_pin",
                "voice_start", "voice_end", "staff_text", "staff_route", "staff_audio", "staff_recall", "staff_history"}
 
 
@@ -926,8 +927,14 @@ class Cabinet:
         nums = [r["number"] for r in self.q("SELECT number FROM tables WHERE restaurant_id = ?", rid)]
         return sorted(nums, key=lambda x: (len(x), x))
 
+    def waiter_by_id(self, rid, wid):
+        """Работающий официант ресторана по номеру (вход на часах по QR: билет хранит номер официанта)."""
+        rows = self.q("SELECT id, restaurant_id, name FROM waiters WHERE restaurant_id = ? AND id = ? AND active = 1",
+                      rid, wid)
+        return rows[0] if rows else None
+
     def waiter_by_pin(self, rid, pin):
-        """PIN, который официант вводит на общих часах ресторана (выдаётся в кабинете)."""
+        """ПИН официанта из 4 цифр: на телефоне и на общих часах ресторана."""
         rows = self.q("SELECT id, restaurant_id, name FROM waiters WHERE restaurant_id = ? AND pin_hash = ? AND active = 1",
                       rid, hashlib.sha256(("pin:%s:%s" % (rid, pin)).encode()).hexdigest())
         return rows[0] if rows else None
@@ -1200,6 +1207,77 @@ def pin_failed(key):
     rec[0] += 1
     rec[1] = time.time()
     return rec[0]
+
+
+# --------------------------------------------------------------------------
+# ПИН ровно из 4 цифр (решение Андрея 23.11.2026) и вход на общих часах по QR.
+# Часы без официанта показывают QR со ссылкой /waiter?watch=КОД (код живёт WATCH_QR_S и годится один раз).
+# Официант наводит камеру своего телефона: приложение официанта (уже вошедшее по ПИН) шлёт watch_claim, сервер
+# отдаёт часам билет (watch_ticket), часы входят им (watch_login с ticket) и помнят его, чтобы после обрыва связи
+# и перезапуска сервера войти снова самим. Билет живёт смену (WATCH_TICKET_S), стирается при «Сдать часы»;
+# на диске только его sha256.
+# --------------------------------------------------------------------------
+PIN_LEN = 4
+WATCH_QR_S = 180
+WATCH_TICKET_S = 18 * 3600
+WATCH_TICKETS_FILE = os.environ.get("WATCH_TICKETS_FILE", os.path.join(DATA_DIR, "watch_tickets.json"))
+watch_qr = {}        # код из QR на часах -> {"ws": соединение часов, "rid", "exp"}
+
+
+def _sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _load_tickets():
+    try:
+        with open(WATCH_TICKETS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        return {k: v for k, v in data.items() if isinstance(v, dict) and v.get("exp", 0) > time.time()}
+    except (OSError, ValueError):
+        return {}
+
+
+watch_tickets = _load_tickets()     # sha256(билет) -> {"rid", "wid", "exp"}
+
+
+def _save_tickets():
+    now = time.time()
+    for k in [k for k, v in watch_tickets.items() if v["exp"] <= now]:
+        watch_tickets.pop(k, None)
+    try:
+        tmp = WATCH_TICKETS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(watch_tickets, f)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, WATCH_TICKETS_FILE)
+    except OSError as err:
+        log("Часы: не сохранились билеты входа:", err)
+
+
+def ticket_new(rid, wid):
+    t = secrets.token_urlsafe(18)
+    watch_tickets[_sha(t)] = {"rid": rid, "wid": wid, "exp": time.time() + WATCH_TICKET_S}
+    _save_tickets()
+    return t
+
+
+def ticket_get(t):
+    rec = watch_tickets.get(_sha(t)) if t else None
+    return rec if rec and rec["exp"] > time.time() else None
+
+
+def ticket_drop(t):
+    if t and watch_tickets.pop(_sha(t), None) is not None:
+        _save_tickets()
+
+
+def watch_qr_new(ws, rid):
+    now = time.time()
+    for k in [k for k, v in watch_qr.items() if v["exp"] <= now or v["ws"] is ws]:
+        watch_qr.pop(k, None)            # у часов один живой код: старый QR больше не годится
+    code = secrets.token_urlsafe(9)
+    watch_qr[code] = {"ws": ws, "rid": rid, "exp": now + WATCH_QR_S}
+    return code
 
 
 def watches_of(rid):
@@ -3597,12 +3675,28 @@ async def handle(ws, path=None):
             elif kind == "watch_login":
                 # общие часы: официант вводит свой PIN из кабинета, и сервер знает, кто их сейчас носит
                 pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())[:8]
+                ticket = str(msg.get("ticket") or "")[:64]
                 watch = watch_wearer.get(ws, {}).get("watch") or str(msg.get("watch") or "?")[:12]
+                if ticket:
+                    # вход по QR: билет выдан, когда официант отсканировал часы своим телефоном
+                    rec = ticket_get(ticket)
+                    w = cabinet.waiter_by_id(rest, rec["wid"]) if rec and rec["rid"] == rest else None
+                    if not w:
+                        ticket_drop(ticket)
+                        await send_json(ws, {"type": "login_fail", "left": PIN_MAX_FAILS, "wait": 0, "ticket": True})
+                        continue
+                    who, waiter_id = w["name"], w["id"]
+                    watch_wearer[ws] = {"watch": watch, "name": who, "ticket": ticket}
+                    log(f"Часы {watch}: вошёл официант {who} (QR)")
+                    staff_set(ws, waiter_id, who, rest)
+                    await send_json(ws, {"type": "login_ok", "name": who})
+                    await watches_changed(rest)
+                    continue
                 wait = max(pin_lock_left((rest, watch), PIN_MAX_FAILS), pin_lock_left((rest, "*"), PIN_MAX_FAILS_ALL))
                 if wait:
                     await send_json(ws, {"type": "login_fail", "left": 0, "wait": wait})
                     continue
-                w = cabinet.waiter_by_pin(rest, pin) if 4 <= len(pin) <= 6 and rest is not None else None
+                w = cabinet.waiter_by_pin(rest, pin) if len(pin) == PIN_LEN and rest is not None else None
                 if not w:
                     n = pin_failed((rest, watch))
                     pin_failed((rest, "*"))
@@ -3624,7 +3718,7 @@ async def handle(ws, path=None):
                 pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())[:8]
                 lock = (rest, "app-%x" % id(ws))
                 wait = max(pin_lock_left(lock, PIN_MAX_FAILS), pin_lock_left((rest, "*"), PIN_MAX_FAILS_ALL))
-                w = None if wait else (cabinet.waiter_by_pin(rest, pin) if 4 <= len(pin) <= 6 and rest is not None else None)
+                w = None if wait else (cabinet.waiter_by_pin(rest, pin) if len(pin) == PIN_LEN and rest is not None else None)
                 if not w:
                     if not wait:
                         n = pin_failed(lock)
@@ -3643,8 +3737,8 @@ async def handle(ws, path=None):
                 pin = "".join(ch for ch in str(msg.get("pin", "")) if ch.isdigit())
                 if not waiter_id or rest is None:
                     ok, text = False, "ПИН задаётся после входа по личному коду из кабинета."
-                elif not 4 <= len(pin) <= 6 or len(set(pin)) == 1:
-                    ok, text = False, "ПИН — от 4 до 6 цифр, не одна и та же цифра."
+                elif len(pin) != PIN_LEN or len(set(pin)) == 1:
+                    ok, text = False, "ПИН — 4 цифры, не одна и та же цифра."
                 elif pin_lock_left((rest, "set-%s" % waiter_id), PIN_MAX_FAILS):
                     ok, text = False, "Слишком много попыток, подождите несколько минут."
                 else:
@@ -3663,6 +3757,8 @@ async def handle(ws, path=None):
                 await send_json(ws, {"type": "app_set_pin", "ok": ok, "message": text})
 
             elif kind == "watch_logout":
+                if ws in watch_wearer:
+                    ticket_drop(watch_wearer[ws].pop("ticket", None))
                 if watch_wearer.get(ws, {}).get("name"):
                     log(f"Часы {watch_wearer[ws]['watch']}: {watch_wearer[ws]['name']} сдал(а) часы")
                     watch_wearer[ws]["name"] = ""
@@ -3670,6 +3766,28 @@ async def handle(ws, path=None):
                 who, waiter_id = "", None
                 await send_json(ws, {"type": "logout_ok"})
                 await watches_changed(rest)
+
+            elif kind == "watch_qr":
+                # часы без официанта просят QR для входа: ссылка на приложение официанта с одноразовым кодом
+                if ws in watch_wearer and rest is not None:
+                    code = watch_qr_new(ws, rest)
+                    base = PUBLIC_URL or str(msg.get("server") or "").rstrip("/")[:100]
+                    await send_json(ws, {"type": "watch_qr", "url": f"{base}/waiter?watch={code}", "ttl": WATCH_QR_S})
+
+            elif kind == "watch_claim":
+                # телефон официанта отсканировал QR на общих часах: часы становятся его
+                code = str(msg.get("code") or "")[:40]
+                rec = watch_qr.get(code)
+                if not waiter_id or not who:
+                    ok, text = False, "Сначала войдите по ПИН, потом сканируйте часы."
+                elif (not rec or rec["exp"] <= time.time() or rec["rid"] != rest or rec["ws"] not in watch_wearer):
+                    ok, text = False, "QR на часах устарел. Отсканируйте его ещё раз."
+                else:
+                    watch_qr.pop(code, None)
+                    await send_json(rec["ws"], {"type": "watch_ticket", "ticket": ticket_new(rest, waiter_id)})
+                    ok, text = True, "Часы ваши, " + who
+                    log(f"Часы {watch_wearer[rec['ws']]['watch']}: {who} отсканировал(а) QR телефоном")
+                await send_json(ws, {"type": "watch_claim", "ok": ok, "message": text})
 
             elif kind == "push_subscribe":
                 # телефон официанта включил уведомления (страница /waiter)

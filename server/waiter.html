@@ -191,7 +191,6 @@
     <div id="p-msg" class="muted" style="min-height:20px"></div>
     <div id="p-pad" class="pinpad"></div>
     <button id="p-eye" type="button" class="link">Показать ПИН</button>
-    <button id="p-len" type="button" class="link" style="margin-top:4px">Запоминать длину ПИН-кода?</button>
     <button id="p-code" type="button" class="link" style="margin-top:4px">Первый вход: по личному коду</button>
   </div>
 </div>
@@ -768,6 +767,12 @@ function askKey(msg) {
   $("login").classList.add("on"); $("loginmsg").textContent = msg || "Введите личный код из кабинета";
 }
 let KEY = initKey("wkey");
+// QR на общих часах ведёт сюда со ссылкой ?watch=КОД: после входа по ПИН часы становятся этого официанта
+let watchCode = "";
+try {
+  const u = new URL(location.href); watchCode = (u.searchParams.get("watch") || "").slice(0, 40);
+  if (watchCode) { u.searchParams.delete("watch"); history.replaceState(null, "", u.pathname + u.search + u.hash); }
+} catch (e) {}
 $("keyshow").addEventListener("change", () => { $("keyinput").type = $("keyshow").checked ? "text" : "password"; $("keyinput").focus(); });
 $("keyinput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("keysave").click(); });
 $("keysave").addEventListener("click", () => {
@@ -829,14 +834,12 @@ function closeNotification(id) {
 // Телефон один раз входит по личному коду из кабинета (или общему паролю ресторана), дальше официант
 // входит по своему ПИН, как в приложении кассы. Первый раз ПИН задаёт сам (можно тот же, что в iikoWaiter).
 let pin = "", pinMode = "login", pinFirst = "", pinOk = "", hasPin = null;
-let pinLen = parseInt(load("pinlen", "0"), 10) || 0;
+const PIN_LEN = 4;          // ПИН ровно из 4 цифр, как на часах (решение Андрея 23.11.2026)
 function showPin(mode, msg) {
   pinMode = mode; pin = ""; pinFirst = "";
-  $("p-title").textContent = mode === "set" ? "Придумайте ПИН-код (4–6 цифр)" : "Введите ПИН-код";
+  $("p-title").textContent = mode === "set" ? "Придумайте ПИН-код из 4 цифр" : "Введите ПИН-код";
   $("p-msg").textContent = msg || (mode === "set" ? "Можно тот же, что в iikoWaiter" : "");
-  $("p-len").style.display = mode === "login" ? "" : "none";
   $("p-code").style.display = mode === "login" ? "" : "none";
-  $("p-len").textContent = pinLen ? "Длина ПИН-кода: " + pinLen + " (сбросить)" : "Запоминать длину ПИН-кода?";
   drawDots();
   document.querySelectorAll(".scr").forEach((s) => s.classList.toggle("on", s.id === "s-pin"));
   screen = "s-pin";
@@ -844,7 +847,7 @@ function showPin(mode, msg) {
 let pinVisible = false;
 function drawDots() {
   const d = $("p-dots"); d.innerHTML = "";
-  const n = Math.max(pinLen || 4, pin.length);
+  const n = PIN_LEN;
   for (let i = 0; i < n; i++) d.append(pinVisible && i < pin.length ? el("i", "dig", pin[i]) : el("i", i < pin.length ? "on" : ""));
 }
 $("p-eye").addEventListener("click", () => {
@@ -852,10 +855,10 @@ $("p-eye").addEventListener("click", () => {
 });
 function pinKey(k) {
   if (k === "⌫") pin = pin.slice(0, -1);
-  else if (k === "OK") { if (pin.length >= 4) pinSubmit(); return; }
-  else if (pin.length < 6) pin += k;
+  else if (k === "OK") { if (pin.length === PIN_LEN) pinSubmit(); return; }
+  else if (pin.length < PIN_LEN) pin += k;
   drawDots();
-  if (pinMode === "login" && pinLen && pin.length === pinLen) pinSubmit();
+  if (pin.length === PIN_LEN) pinSubmit();
 }
 function pinSubmit() {
   if (pinMode === "login") { pinOk = pin; send({ type: "app_login", pin: pin }); return; }
@@ -867,15 +870,13 @@ for (const k of ["1", "2", "3", "4", "5", "6", "7", "8", "9", "OK", "0", "⌫"])
   const b = el("button", "", k); b.type = "button"; if (k === "OK") b.style.fontSize = "18px";
   b.addEventListener("click", () => pinKey(k)); $("p-pad").append(b);
 }
-$("p-len").addEventListener("click", () => {
-  pinLen = pinLen ? 0 : (pin.length >= 4 ? pin.length : 4); store("pinlen", String(pinLen)); showPin("login");
-});
 $("lock").addEventListener("click", () => { pinOk = ""; showPin("login"); });
 $("p-code").addEventListener("click", () => askKey("Личный код официанта из кабинета. После входа придумаете ПИН."));
 function unlocked(name) {
   if (name) { myName = name; $("me").textContent = name.trim().charAt(0).toUpperCase(); $("m-name").textContent = name; }
   show("s-orders");
   send({ type: "staff_history" });       // рация: сообщения за сутки
+  if (watchCode) { send({ type: "watch_claim", code: watchCode }); watchCode = ""; }
 }
 
 // ---------- рация: держишь кнопку — говоришь, отпустил — сервер распознаёт и отправляет по имени ----------
@@ -1074,6 +1075,8 @@ function connect() {
     } else if (m.type === "app_login") {
       if (m.ok) unlocked(m.name);
       else { pinOk = ""; showPin("login", m.wait ? "Слишком много попыток, подождите " + Math.ceil(m.wait / 60) + " мин" : "Неверный ПИН-код"); }
+    } else if (m.type === "watch_claim") {
+      toast(m.message || (m.ok ? "Часы ваши" : "Не получилось"));
     } else if (m.type === "app_set_pin") {
       if (m.ok) { hasPin = true; toast("ПИН сохранён. Дальше входите по нему."); unlocked(myName); }
       else { pinOk = ""; showPin("set", m.message); }
