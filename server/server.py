@@ -206,7 +206,7 @@ CHAT_ECO_ALWAYS = {"cart_order", "order", "order_cancel", "order_dup", "order_cl
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
                    "about", "sound_check", "tech", "venue", "no_drinks", "service",
                    "complaint", "relay_ask", "tips", "modify", "menu_overview", "choose",
-                   "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise"}
+                   "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "wait_ask"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
@@ -214,7 +214,7 @@ CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cookin
 # эти ответы правил остаются как есть, модель не зовём
 FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
              "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat",
-             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "call_extra"}
+             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "call_extra", "wait_ask"}
 # шаги официанта, которые ведут правила (заходы Андрея 23.11.2026): «Всё верно?», «что подать первым?»,
 # «к стейку бокал вина?», «десерт перед счётом?» — ответ гостя на них разбирают правила, а не модель
 WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise", "call_extra", "call_ask"}
