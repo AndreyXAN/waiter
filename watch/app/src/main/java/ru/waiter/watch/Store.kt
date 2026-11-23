@@ -124,6 +124,10 @@ class Prefs(ctx: Context) {
     val watchId: String
         get() = p.getString("watch_id", null) ?: java.util.UUID.randomUUID().toString().take(6)
             .also { p.edit().putString("watch_id", it).apply() }
+    // скачанное обновление (versionCode); 0 — нет. Сам файл — filesDir/update.apk (Updater)
+    var updateVersion: Long
+        get() = p.getLong("update_version", 0L)
+        set(v) = p.edit().putLong("update_version", v).apply()
     var askedBattery: Boolean
         get() = p.getBoolean("asked_battery", false)
         set(v) = p.edit().putBoolean("asked_battery", v).apply()

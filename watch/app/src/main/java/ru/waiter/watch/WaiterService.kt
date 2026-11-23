@@ -234,6 +234,7 @@ class WaiterService : Service() {
                     if (Store.waiter.isNotEmpty()) showRequest(r, silent = true)
                 }
                 if (fresh && Store.waiter.isNotEmpty()) alert()
+                Updater.check(this)             // заодно: нет ли новой версии приложения (раз в полчаса)
                 // после обрыва связи сервер не помнит, кто в часах: входим снова тем же PIN
                 val pin = Prefs(this).pin
                 if (pin.isNotEmpty()) login(pin, quiet = true) else { Store.waiter = ""; askQr() }
