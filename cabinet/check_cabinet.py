@@ -222,6 +222,20 @@ def run(port):
     st, p2 = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w["id"]))
     check(st == 200 and store.waiter_by_pin(rid, w["pin"]) is None and store.waiter_by_pin(rid, p2["pin"]),
           "новый PIN отключает старый")
+    # приложение часов из кабинета: только после входа; нет файла — версия 0
+    wdir = tempfile.mkdtemp(prefix="cabinet-watch-")
+    cabinet.WATCH_APK = os.path.join(wdir, "waiter-watch.apk")
+    st, a = admin.call("GET", "watch-app")
+    check(st == 200 and a == {"version": 0}, "нет приложения часов — кнопки нет")
+    with open(cabinet.WATCH_APK, "wb") as f:
+        f.write(b"PK\x03\x04 test apk")
+    with open(os.path.join(wdir, "version.txt"), "w") as f:
+        f.write("7\n")
+    st, a = admin.call("GET", "watch-app")
+    st2, apk = admin.call("GET", "watch-app/waiter-watch.apk")
+    st3, _ = Client(port).call("GET", "watch-app/waiter-watch.apk")
+    check(st == 200 and a["version"] == 7 and st2 == 200 and apk == b"PK\x03\x04 test apk" and st3 == 401,
+          "приложение часов скачивается из кабинета только после входа")
     # свой ПИН от администратора (легко запомнить); занятый другим официантом или не 4 цифры — отказ
     st, p3 = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w["id"]), {"pin": "2580"})
     check(st == 200 and p3["pin"] == "2580" and store.waiter_by_pin(rid, "2580")["name"] == "Мария"

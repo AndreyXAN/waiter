@@ -831,8 +831,22 @@ async function waiters(pane) {
         <div class="muted">${w.phone ? esc(w.phone) + " · " : ""}код …${esc(w.code_hint)} · ${w.has_pin ? "ПИН есть" : `<span class="warn">нет ПИН</span>`}${w.iiko_id ? ` · <span class="good">связан с iiko</span>` : ""}</div></div>
         <button class="small" data-id="${w.id}">Изменить</button></div>`).join("")
       : `<p class="muted">Официантов пока нет. У каждого будет личный код: им официант входит в приложение на телефоне и на часах.</p>`}</div></div>`;
+  watchAppCard(pane);
   document.getElementById("add").onclick = () => waiterDialog(null);
   pane.querySelectorAll("[data-id]").forEach(b => b.onclick = () => waiterDialog(ws.find(w => w.id === Number(b.dataset.id))));
+}
+// последняя версия приложения для часов: скачать на телефон Android и поставить на часы без компьютера
+async function watchAppCard(pane) {
+  let a; try { a = await api("GET", "watch-app"); } catch (e) { return; }
+  if (!a.version) return;
+  const card = document.createElement("div"); card.className = "card";
+  card.innerHTML = `<div class="row" style="justify-content:space-between;align-items:center">
+      <div><b>Приложение для часов</b><div class="muted">версия ${a.version} · ${(a.size / 1048576).toFixed(1).replace(".", ",")} МБ.
+        Новые версии часы ставят сами (кнопка «Обновить»), скачивать нужно только для новых часов.</div></div>
+      <a class="btn primary" style="text-decoration:none" href="${API}watch-app/waiter-watch.apk" download>Скачать</a></div>
+    <p class="muted" style="margin:8px 0 0">Как поставить с телефона Android без компьютера —
+      <a href="https://claude.ai/artifact/W2PkVkuwqAmGPcokPCEfkj" target="_blank" rel="noopener">в инструкции</a>, раздел «Часы».</p>`;
+  pane.append(card);
 }
 function waiterDialog(w) {
   dialog(w ? w.name : "Новый официант", `

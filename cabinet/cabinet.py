@@ -80,6 +80,20 @@ def log(*args):
     print(time.strftime("%Y-%m-%d %H:%M:%S"), *args, flush=True)
 
 
+# приложение часов: сюда его кладёт автообновление сервера (waiter-deploy.sh, из watch/release/ репозитория)
+WATCH_APK = os.environ.get("WATCH_APK") or os.path.join(menu_check.SERVER_DIR, "watch", "waiter-watch.apk")
+
+
+def watch_app_info():
+    """(версия, размер) выложенного APK часов или None."""
+    try:
+        with open(os.path.join(os.path.dirname(WATCH_APK), "version.txt"), encoding="utf-8") as f:
+            ver = int(f.read().strip())
+        return (ver, os.path.getsize(WATCH_APK)) if ver > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
 class ApiError(Exception):
     def __init__(self, status, message):
         super().__init__(message)
@@ -368,6 +382,8 @@ class Handler(BaseHTTPRequestHandler):
                              [("Content-Disposition", "attachment; filename=\"menu_template.xlsx\"")])
 
         user = self.current_user()
+        if head == "watch-app" and method == "GET":
+            return self.api_watch_app(parts[1:])
         if head == "me" and method == "GET":
             return self.send(HTTPStatus.OK, {
                 "user": {"id": user["id"], "email": user["email"], "name": user["name"], "is_super": bool(user["is_super"])},
@@ -391,6 +407,19 @@ class Handler(BaseHTTPRequestHandler):
             need(role and store.restaurant(rid), "Нет доступа к этому ресторану.", HTTPStatus.FORBIDDEN)
             return self.api_restaurant(method, user, rid, role, parts[2:])
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
+
+    def api_watch_app(self, parts):
+        """Последняя подписанная версия приложения часов (просьба Андрея 23.11.2026: ставить часы с телефона).
+        Тот же файл, что часы берут для автообновления; секретов в нём нет (пароль сервера вводится на часах),
+        поэтому хватает входа в кабинет. Нет файла на сервере — версия 0, кнопки нет."""
+        info = watch_app_info()
+        if not parts:
+            return self.send(HTTPStatus.OK, {"version": info[0], "size": info[1]} if info else {"version": 0})
+        need(parts == ["waiter-watch.apk"] and info, "Приложение для часов на сервере ещё не выложено.", HTTPStatus.NOT_FOUND)
+        with open(WATCH_APK, "rb") as f:
+            data = f.read()
+        return self.send(HTTPStatus.OK, data, "application/vnd.android.package-archive",
+                         [("Content-Disposition", "attachment; filename=\"waiter-watch-%d.apk\"" % info[0])])
 
     def api_finance(self, user, mode="report"):
         """Финансы, кухня по цехам и явки сотрудников: только владелец из настроек сервера. Остальным — как будто такого адреса нет."""
