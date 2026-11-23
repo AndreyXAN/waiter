@@ -2528,7 +2528,7 @@ class Assistant:
                                                                             "совет", "выбр", "знаю")):
                 return self.advise_start(rest, state)
             if rest:
-                return None     # «нет, хочу пиво» — разбираем как обычно
+                return self.call_with_request(" ".join(rest), state)    # «нет, хочу пиво»
             state["pending"] = "take_order"
             return Reply("decline", "Хорошо. Чем могу помочь?")
         if all(t in yes for t in toks) and not self.best_dishes([t for t in toks if len(t) >= 4 and t not in yes]):
@@ -2539,7 +2539,24 @@ class Assistant:
         if has_word(toks, "посовет", "подскаж", "помоги", "помогите", "совет") and \
                 not self.match_categories(toks) and self.wants_advice(toks, "take_order"):
             return self.advise_start(toks, state)
-        return None
+        return self.call_with_request(text, state)
+
+    def call_with_request(self, text, state):
+        """После «Позвать официанта?» гость сразу просит («счёт», «два пива»): это и есть «да» — вызов уходит сразу,
+        а заказ или счёт после «Всё верно?» прицепится к нему. Вопрос о меню вызова не делает."""
+        r = self._answer(text, state)
+        if not r or r.intent in ("out_of_scope", "unclear", "advise", "clarify", "not_in_menu", "decline", "hello",
+                                 "thanks", "goodbye", "bye", "sound_check", "tech") or \
+                any(a["type"] in ("call_waiter", "order", "bill", "service") for a in r.actions):
+            return r
+        if r.intent not in ("order_clarify", "bill_upsell", "bill_ask", "pay_help", "order_dup", "relay_ask") and \
+                not (r.intent == "recommend" and state.get("order_list")):
+            return r
+        act = action("call_waiter", "вызов официанта (гость коснулся светильника)")
+        act["touch"] = True
+        r.actions = [act] + r.actions
+        r.text = "Зову официанта. " + r.text
+        return r
 
     def call_extra_reply(self, text, toks, state):
         """Ответ на «Официант уже идёт. Могу что-то ему передать?». None — разбираем как обычно (заказ, счёт…)."""
