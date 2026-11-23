@@ -244,6 +244,7 @@
   <div class="scroll">
     <div id="pushbox" class="item" style="display:none;flex-wrap:wrap"><span id="pushmsg" style="flex:1 1 200px"></span>
       <button id="pushbtn" class="btn" type="button">Включить уведомления</button></div>
+    <button id="install" class="item" type="button"><span>📲 Установить приложение на телефон</span><span class="muted">›</span></button>
     <button id="takewatch" class="item" type="button"><span>⌚ Взять часы: сканировать QR на часах</span><span class="muted">›</span></button>
     <button id="sound" class="item" type="button"><span>Звук новых заявок</span><span id="soundst" class="muted">выключен</span></button>
     <div id="watches" class="item muted" style="display:none"></div>
@@ -933,34 +934,89 @@ $("takewatch").addEventListener("click", () => {
     v.setAttribute("playsinline", ""); v.setAttribute("autoplay", ""); v.muted = true;
     v.style.cssText = "width:100%;border-radius:12px;background:#000;margin-top:10px;aspect-ratio:1;object-fit:cover";
     const msg = el("p", "muted", "Включаю камеру…");
-    d.append(v, msg);
-    let stream = null, timer = 0, done = false;
-    scanStop = () => { done = true; clearTimeout(timer); if (stream) stream.getTracks().forEach((t) => t.stop()); scanStop = null; };
-    navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false }).then(async (s) => {
-      if (done) { s.getTracks().forEach((t) => t.stop()); return; }
-      stream = s; v.srcObject = s;
-      try { await v.play(); } catch (e) {}
-      const read = await qrReader();
+    // У Samsung и других телефонов сзади несколько камер; браузер может взять ту, что даёт чёрный кадр
+    // (широкоугольная, глубины). «Другая камера» перебирает их по кругу.
+    const sw = el("button", "btn", "Другая камера"); sw.type = "button"; sw.style.display = "none"; sw.style.marginTop = "8px";
+    d.append(v, msg, sw);
+    let stream = null, timer = 0, done = false, read = null, cams = [], camIdx = -1, startedAt = 0;
+    const stopStream = () => { if (stream) stream.getTracks().forEach((t) => t.stop()); stream = null; };
+    scanStop = () => { done = true; clearTimeout(timer); stopStream(); scanStop = null; };
+    const probe = document.createElement("canvas"), pg = probe.getContext("2d", { willReadFrequently: true });
+    const isBlack = () => {
+      if (!v.videoWidth) return true;
+      probe.width = 32; probe.height = 32; pg.drawImage(v, 0, 0, 32, 32);
+      const px = pg.getImageData(0, 0, 32, 32).data; let sum = 0;
+      for (let i = 0; i < px.length; i += 4) sum += px[i] + px[i + 1] + px[i + 2];
+      return sum / (px.length / 4 * 3) < 6;
+    };
+    const tick = async () => {
+      if (done) return;
+      try {
+        for (const t of await read(v)) {
+          const code = watchCodeOf(t);
+          if (code) return claimWatch(code);
+          msg.textContent = "Это не QR часов. Наведите на QR на экране часов.";
+        }
+        if (Date.now() - startedAt > 2500 && isBlack()) {
+          msg.textContent = cams.length > 1 ? "Камера показывает чёрный экран. Нажмите «Другая камера»." :
+            "Камера показывает чёрный экран. Закройте другие приложения с камерой и откройте окно снова. Или: " + hint;
+        }
+      } catch (e) {}
+      timer = setTimeout(tick, 250);
+    };
+    const open = async (deviceId) => {
+      stopStream(); clearTimeout(timer);
+      msg.textContent = "Включаю камеру…";
+      const video = deviceId ? { deviceId: { exact: deviceId } }
+                             : { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } };
+      try {
+        const s = await navigator.mediaDevices.getUserMedia({ video: video, audio: false });
+        if (done) { s.getTracks().forEach((t) => t.stop()); return; }
+        stream = s; v.srcObject = s;
+        try { await v.play(); } catch (e) {}
+      } catch (e) {
+        msg.textContent = (e && e.name === "NotAllowedError"
+          ? "Камера запрещена для этого сайта. Разрешите её: замок слева от адреса → «Разрешения» → «Камера». Или: "
+          : "Камера не включилась. ") + hint;
+        if (cams.length > 1) sw.style.display = "";
+        return;
+      }
+      if (!cams.length) {
+        try { cams = (await navigator.mediaDevices.enumerateDevices()).filter((x) => x.kind === "videoinput"); } catch (e) {}
+        const cur = stream && stream.getVideoTracks()[0] && stream.getVideoTracks()[0].getSettings().deviceId;
+        camIdx = Math.max(0, cams.findIndex((c) => c.deviceId === cur));
+      }
+      if (cams.length > 1) sw.style.display = "";
+      if (!read) read = await qrReader();
       if (done) return;
       if (!read) { msg.textContent = "Сканер не загрузился. " + hint; return; }
       msg.textContent = "Наведите камеру на QR на часах.";
-      const tick = async () => {
-        if (done) return;
-        try {
-          for (const t of await read(v)) {
-            const code = watchCodeOf(t);
-            if (code) return claimWatch(code);
-            msg.textContent = "Это не QR часов. Наведите на QR на экране часов.";
-          }
-        } catch (e) {}
-        timer = setTimeout(tick, 250);
-      };
-      tick();
-    }, (e) => {
-      msg.textContent = (e && e.name === "NotAllowedError"
-        ? "Камера запрещена для этого сайта. Разрешите её: замок слева от адреса → «Камера» → «Разрешить». Или: "
-        : "Камера не включилась. ") + hint;
-    });
+      startedAt = Date.now(); tick();
+    };
+    sw.addEventListener("click", () => { if (!cams.length) return; camIdx = (camIdx + 1) % cams.length; open(cams[camIdx].deviceId); });
+    open();
+  });
+});
+
+// ---------- установить приложение на телефон (просьба Андрея 23.11.2026: в меню Chrome кнопки не видно) ----------
+let installEvt = null;
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvt = e; });
+window.addEventListener("appinstalled", () => { installEvt = null; $("install").style.display = "none"; toast("Значок «Официант» на экране телефона"); });
+if (standalone) $("install").style.display = "none";
+$("install").addEventListener("click", async () => {
+  if (installEvt) {
+    installEvt.prompt();
+    try { await installEvt.userChoice; } catch (e) {}
+    installEvt = null;
+    return;
+  }
+  const ios = /iPhone|iPad/.test(navigator.userAgent);
+  modal((d) => {
+    dlgHead(d, "Установить приложение", "Значок «Официант» на экране телефона");
+    d.append(el("p", "", ios
+      ? "Safari: кнопка «Поделиться» (квадрат со стрелкой) → «На экран Домой» → «Добавить»."
+      : "Chrome: меню ⋮ справа вверху → «Добавить на главный экран» → «Установить». Если такого пункта нет, " +
+        "значок уже стоит: найдите «Официант» среди приложений телефона. В браузере Samsung: меню ≡ → «Добавить страницу на» → «Главный экран»."));
   });
 });
 
