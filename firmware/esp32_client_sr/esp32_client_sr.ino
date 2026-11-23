@@ -149,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 11
+#define FW_VERSION 12
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -228,6 +228,16 @@ esp_afe_sr_data_t *afeData = nullptr;
 int feedChunk = 0, feedChannels = 0;
 volatile bool gMicRun = false;        // кормим ли AFE звуком с микрофонов
 volatile bool gFeedIdle = true;
+// Прошивка 12: стук по корпусу меняет яркость (просьба Андрея 23.11.2026). В ожидании микрофоны слушают
+// только стук (AFE не кормим): короткий громкий щелчок, намного громче фона. Настройки — команда /knock
+volatile bool gKnockRun = false;      // слушаем стук (только в ожидании, без разговора)
+volatile uint32_t gKnockN = 0;        // сколько стуков насчитала задача микрофонов
+volatile int32_t gKnockPk = 0, gKnockBg = 0;   // пик последнего стука и фон в тот момент
+bool knockOn = true;
+int knockStep = 20;                   // шаг яркости, %: 0 → 20 → … → 100 → 0 (выбор Андрея 23.11.2026)
+int knockMode = 2;                    // 2 = двойной стук «тук-тук» (одиночный путается со стуком по столу), 1 = каждый
+int32_t KNOCK_MIN = 12000;            // стук не тише этого пика (отсчёты при MIC_SHIFT)
+const int32_t KNOCK_RATIO = 6;        // и во столько раз громче фона
 volatile int32_t gMicPeak = 0;        // самый громкий отсчёт микрофона с прошлого замера (для настройки MIC_SHIFT)
 volatile int32_t gMicPeakR = 0;       // то же для второго (правого) микрофона: виден в тесте /mic
 // шум зала: сумма квадратов отсчётов обоих микрофонов в единицах «как при MIC_SHIFT 20» (не зависит от /micshift)
@@ -495,20 +505,41 @@ void feedTask(void *) {
     Log.println("Нет памяти для задачи микрофонов");
     vTaskDelete(NULL);
   }
+  float kbg = 300;                        // фон для стука: средний пик кусочков по 8 мс
+  uint32_t kLast = 0;
   for (;;) {
-    if (!gMicRun) {
-      gFeedIdle = true;
+    bool feeding = gMicRun;
+    gFeedIdle = !feeding;
+    if (!feeding && !gKnockRun) {
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
     }
-    gFeedIdle = false;
     size_t need = n * 2 * sizeof(int32_t), got = 0;
-    while (got < need && gMicRun) {
+    while (got < need && (gMicRun || gKnockRun)) {
       size_t r = micI2S.readBytes((char *)raw + got, need - got);
       if (r == 0) vTaskDelay(1);
       got += r;
     }
-    if (!gMicRun) continue;
+    if (got < need) continue;
+    if (gKnockRun && !spkOn && millis() - spkOffAt > 500) {
+      for (int b = 0; b + 128 <= n; b += 128) {
+        int32_t bp = 0;
+        for (int i = b; i < b + 128; i++) {
+          int32_t a = abs((int32_t)clamp16(raw[2 * i] >> MIC_SHIFT));
+          if (a > bp) bp = a;
+          a = abs((int32_t)clamp16(raw[2 * i + 1] >> MIC_SHIFT));
+          if (a > bp) bp = a;
+        }
+        uint32_t now = millis();
+        if (bp > KNOCK_MIN && bp > kbg * KNOCK_RATIO) {
+          if (now - kLast > 150) { gKnockPk = bp; gKnockBg = (int32_t)kbg; gKnockN++; }
+          kLast = now;                    // звон после стука — тот же стук
+        } else if (now - kLast > 300) {
+          kbg = kbg * 0.98f + bp * 0.02f;
+        }
+      }
+    }
+    if (!feeding || !gMicRun) continue;
     int32_t pk = 0, pkR = 0;
     float ss = 0;
     for (int i = 0; i < n; i++) {
@@ -970,6 +1001,36 @@ void lightRamp() {
 // Прошивка 11: касание во время разговора. Короткое (палец убрали за 1 с) — true, разговор закончить;
 // долгое — меняем яркость, разговор продолжается (false). Раньше долгое касание обрывало разговор,
 // а палец на сенсоре плата принимала за залипание (журнал 22.11.2026)
+uint32_t knockSeen = 0, knockPrevAt = 0, knockSaveAt = 0;
+
+// Стук: следующий шаг яркости (100% → 0). Сохраняем через 3 с после последнего стука, а не на каждый
+void knockLoop() {
+  bool want = knockOn && state == IDLE && !convoActive && !spkOn && !autotestPending;
+  if (want != gKnockRun) {               // стуки, пока не слушали (разговор, автотест, звук), не считаем
+    gKnockRun = want;
+    knockSeen = gKnockN;
+    knockPrevAt = 0;
+    return;
+  }
+  if (knockSaveAt && millis() > knockSaveAt) { knockSaveAt = 0; lightSave(); }
+  uint32_t n = gKnockN;
+  if (n == knockSeen) return;
+  knockSeen = n;
+  if (!want) return;
+  uint32_t now = millis();
+  Log.printf("Стук: пик %d, фон %d\n", (int)gKnockPk, (int)gKnockBg);
+  if (knockMode == 2) {
+    bool pair = knockPrevAt && now - knockPrevAt < 700;
+    knockPrevAt = pair ? 0 : now;
+    if (!pair) return;
+  }
+  int cur = lightNow();
+  int t = cur >= 100 ? 0 : min(100, (cur / knockStep + 1) * knockStep);
+  lightLevel(t);
+  knockSaveAt = now + 3000;
+  Log.printf("Яркость стуком: %d%%\n", t);
+}
+
 bool tapOrRamp() {
   uint32_t t0 = millis();
   while (btnDown()) {
@@ -1165,6 +1226,7 @@ void applyNoisyVolume(int chosen, float noise) {
 
 // /calib: один шаг громкости при нынешнем фоне
 void calibStart() {
+  gKnockRun = false;
   Log.println("Калибровка громкости: сядьте на место гостя. Меряю фон 2 с, не говорите...");
   float noise = measureNoiseNow(2000);
   if (isnan(noise)) { Log.println("Калибровка: фон не измерился"); return; }
@@ -1180,6 +1242,7 @@ void calibStart() {
 
 void autoTest() {
   gStopReq = false;
+  gKnockRun = false;
   noiseIdleStop();
   micStop();
   String sum = "";
@@ -1848,6 +1911,18 @@ bool handleCommand(String line) {
     ESP.restart();
   }
   if (line.startsWith("/light")) { lightCmd(line.substring(6)); return true; }
+  if (line.startsWith("/knock")) {
+    // /knock on|off; /knock 1|2 (каждый стук / двойной); /knock step 5; /knock min 12000 (меньше = чувствительнее)
+    String a = line.substring(6);
+    a.trim();
+    if (a == "on" || a == "off") { knockOn = (a == "on"); prefs.putBool("knock", knockOn); }
+    else if (a == "1" || a == "2") { knockMode = a.toInt(); prefs.putInt("kmode", knockMode); }
+    else if (a.startsWith("step")) { int v = a.substring(4).toInt(); if (v >= 1 && v <= 50) { knockStep = v; prefs.putInt("kstep", v); } }
+    else if (a.startsWith("min")) { int v = a.substring(3).toInt(); if (v >= 1000 && v <= 32000) { KNOCK_MIN = v; prefs.putInt("kmin", v); } }
+    Log.printf("Стук: %s, %s, шаг %d%%, порог пика %d (во сколько раз громче фона: %d)\n", knockOn ? "включён" : "выключен",
+               knockMode == 2 ? "двойной стук" : "каждый стук", knockStep, (int)KNOCK_MIN, (int)KNOCK_RATIO);
+    return true;
+  }
   if (line.startsWith("/fx")) {
     String a = line.substring(3);
     a.trim();
@@ -2533,6 +2608,10 @@ void setup() {
   SPEECH_OVER_DB = prefs.getFloat("spdb", SPEECH_OVER_DB);
   fxOn = prefs.getBool("fx", true);
   lightPrev = prefs.getInt("lprev", 25);
+  knockOn = prefs.getBool("knock", true);
+  knockMode = prefs.getInt("kmode", 2);
+  knockStep = prefs.getInt("kstep", 20);
+  KNOCK_MIN = prefs.getInt("kmin", KNOCK_MIN);
   if (playVolume > 100) playVolume = 100;   // выше 100% звук обрезается и усилитель берёт лишний ток (была перезагрузка)
   autoVol = prefs.getBool("avon", autoVol);
   volQuiet = prefs.getInt("vmin", volQuiet);
@@ -2571,6 +2650,7 @@ void loop() {
   panelLoop();
   otaLoop();
   lampLoop();
+  knockLoop();
 
   if (autotestPending && state == IDLE && !convoActive && !gPlayReady) { autotestPending = false; autoTest(); }
   if (touchCalPending && state == IDLE && !convoActive && fxMode == FX_IDLE) { touchCalPending = false; touchCalibrate(); }
