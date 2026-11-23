@@ -15,7 +15,7 @@
     HOST, PORT    адрес и порт, по умолчанию 0.0.0.0 и 8765
     VOICE         голос озвучки, по умолчанию alena (выбор Андрея 2026-10-24; ещё: marina, dasha, lera, julia ...)
     VOICE_ROLE    амплуа голоса, по умолчанию neutral (у alena ещё good)
-    TTS_SPEED     скорость речи, 1.0 по умолчанию
+    TTS_SPEED     скорость речи, 1.15 по умолчанию (1.0 — обычная скорость Яндекса)
     USE_TTS       0 = не озвучивать (только текст), по умолчанию 1
     TTS_RATE      частота озвучки, по умолчанию 16000 (как у микрофона и динамика на ESP32)
     SPEECH_GATE_DBFS  порог громкости речи для клиентов без своего детектора голоса, по умолчанию -42
@@ -119,7 +119,7 @@ if os.path.basename(MENU_FILE) == "menu_test.xlsx" and \
     MENU_FILE = os.path.join(os.path.dirname(MENU_FILE), "menu.xlsx")
 VOICE = os.environ.get("VOICE", "alena")
 VOICE_ROLE = os.environ.get("VOICE_ROLE", "neutral")
-TTS_SPEED = os.environ.get("TTS_SPEED", "")
+TTS_SPEED = os.environ.get("TTS_SPEED", "1.15")    # 1.0 звучало медленно (Андрей 23.11.2026)
 USE_TTS = os.environ.get("USE_TTS", "1") != "0"
 TTS_RATE = int(os.environ.get("TTS_RATE", "16000"))
 SERVER_TOKEN = os.environ.get("SERVER_TOKEN", "")
