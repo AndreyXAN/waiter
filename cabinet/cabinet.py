@@ -222,6 +222,20 @@ def public_restaurant(r, role):
 # цеха кухни и стандартные нормы, минут (те же ключи, что в server.py KITCHEN_SHOPS): Катя считает «когда будет готово»
 KITCHEN_SHOPS = (("cold", "Холодный цех (салаты, холодные закуски)", 12), ("hot", "Горячий цех", 20),
                  ("pizza", "Пицца", 15), ("sushi", "Роллы и суши", 15), ("pastry", "Десерты", 10), ("bar", "Бар", 5))
+# слова цехов — те же и в том же порядке, что в server.py KITCHEN_SHOPS (check_cabinet.py сверяет): блюдо из отчёта iiko
+# попадает в тот же цех, что и у Кати; ничего не подошло — горячий
+KITCHEN_WORDS = (("bar", ("напит", "чай", "кофе", "коктейл", "бар", "лимонад", "сок", "вино", "пиво", "фреш", "настойк",
+                          "виски", "водк", "коньяк", "ром", "джин", "текил", "вермут", "ликер", "биттер", "газиров")),
+                 ("pastry", ("десерт", "морожен", "джелато", "торт", "чизкейк", "тирамису")),
+                 ("sushi", ("ролл", "суши", "сашими", "сет", "гункан")),
+                 ("pizza", ("пицц", "кальцоне")),
+                 ("cold", ("салат", "холодн", "антипаст", "тар-тар", "тартар", "карпаччо")),
+                 ("hot", ()))
+
+
+def kitchen_shop(group, name):
+    t = f"{group} {name}".lower().replace("ё", "е")
+    return next((k for k, words in KITCHEN_WORDS if any(w in t for w in words)), "hot")
 
 
 # Кабинет как приложение на телефоне (PWA): значок на экране, без рамки браузера. Значки — те же, что
@@ -399,7 +413,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(HTTPStatus.OK, {
                 "user": {"id": user["id"], "email": user["email"], "name": user["name"], "is_super": bool(user["is_super"])},
                 "restaurants": [public_restaurant(r, r["role"] or "super") for r in store.restaurants_for(user)],
-                "voices": VOICES, "finance": finance_open(user)})
+                "voices": VOICES, "finance": finance_open(user), "kitchen_iiko": finance_open(user)})
         if head == "finance" and len(parts) == 1 and method == "GET":
             return self.api_finance(user)
         if head == "finance" and parts[1:] in (["kitchen"], ["staff"], ["menu"], ["analysis"]) and method == "GET":
@@ -618,6 +632,36 @@ class Handler(BaseHTTPRequestHandler):
                     fields["kitchen_norms"] = json.dumps(norms)
                 store.update_restaurant(rid, fields)
                 return self.send(HTTPStatus.OK, {"ok": True})
+
+        # ---------- нормы цехов из iiko: среднее время готовки за 60 дней (только владелец финансов: его учётка отчётов)
+        if head == "kitchen_iiko" and method == "POST":
+            need(finance_open(user), "Нет такого действия.", HTTPStatus.NOT_FOUND)
+            reports = finance_reports()
+            need(reports, "Связь с отчётами iiko на сервере не настроена.", HTTPStatus.SERVICE_UNAVAILABLE)
+            try:
+                got = reports.cook_norms(kitchen_shop)
+            except finance.FinanceError as e:
+                log("Время кухни из iiko:", e)
+                raise ApiError(HTTPStatus.BAD_GATEWAY, str(e))
+            need(got["norms"], "В отчётах iiko нет времени готовки за %d дней: его пишет кухонный экран (KDS) или отметки "
+                               "«готово» на кассе. Нормы остались прежними." % got["days"], HTTPStatus.CONFLICT)
+            try:
+                norms = json.loads(store.restaurant(rid).get("kitchen_norms") or "{}")
+            except ValueError:
+                norms = {}
+            for k, _, m in KITCHEN_SHOPS:
+                if k in got["norms"]:
+                    v = got["norms"][k]["min"]
+                    if v == m:
+                        norms.pop(k, None)
+                    else:
+                        norms[k] = v
+            store.update_restaurant(rid, {"kitchen_norms": json.dumps(norms)})
+            log("Время кухни из iiko:", rid, ", ".join("%s %d мин" % (k, v["min"]) for k, v in got["norms"].items()))
+            return self.send(HTTPStatus.OK, {"ok": True, "days": got["days"], "shops": [
+                {"key": k, "label": lab, "min": got["norms"][k]["min"], "qty": got["norms"][k]["qty"]}
+                for k, lab, _ in KITCHEN_SHOPS if k in got["norms"]],
+                "missing": [lab for k, lab, _ in KITCHEN_SHOPS if k not in got["norms"]]})
 
         # ---------- люди: приглашения и администраторы
         if head == "invites":
