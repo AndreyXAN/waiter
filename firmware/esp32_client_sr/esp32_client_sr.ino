@@ -149,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 12
+#define FW_VERSION 13
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -267,7 +267,14 @@ volatile bool gReady = false, gFinal = false, gReplyGot = false, gDone = false, 
 volatile bool gTurnEnd = false, gNextListen = false, gError = false;
 
 uint8_t *rxBuf = nullptr;
-size_t rxLen = 0;
+volatile size_t rxLen = 0;
+// Прошивка 13: ответ играем по мере прихода (раньше ждали audio_end: при слабом Wi-Fi 0,5–1,5 с тишины).
+// Набралось RX_PREBUF_BYTES — начинаем; буфер опустел раньше audio_end — ждём данных тишиной.
+const size_t RX_PREBUF_BYTES = 16000 * 2 * 35 / 100;   // 0,35 с звука (16 кГц, 16 бит)
+volatile bool gRxOpen = false;        // audio_start пришёл, audio_end ещё нет
+volatile bool gRxEarly = false;       // проигрывание уже начато до audio_end
+volatile bool gRxSkip = false;        // проигрывание прервали: остаток этого ответа выбрасываем
+volatile size_t gRxExpect = 0;        // сколько байт обещал сервер (audio_start)
 
 // ---------- Обновление по Wi-Fi: общие переменные ----------
 #define STR_(x) #x
@@ -886,10 +893,13 @@ PlayResult playRx(bool allowVoice) {
   PlayResult result = PLAY_DONE;
   bool listen = BARGE_IN && allowVoice;
   int vol = volumeNow();
+  bool stream = gRxOpen;                  // ответ ещё идёт: играем по мере прихода
+  float sec = (float)((stream && gRxExpect > rxLen) ? gRxExpect / 2 : samples) / SAMPLE_RATE;
   if (autoVol && !isnan(noiseDb))
-    Log.printf("Проигрываю: %.1f с, громкость %d%% (шум зала %.0f дБ)\n", (float)samples / SAMPLE_RATE, vol, noiseDb);
+    Log.printf("Проигрываю: %.1f с, громкость %d%% (шум зала %.0f дБ)%s\n", sec, vol, noiseDb, stream ? ", по мере прихода" : "");
   else
-    Log.printf("Проигрываю: %.1f с, громкость %d%%\n", (float)samples / SAMPLE_RATE, vol);
+    Log.printf("Проигрываю: %.1f с, громкость %d%%%s\n", sec, vol, stream ? ", по мере прихода" : "");
+  uint32_t gotAt = millis(), waitMs = 0;
   if (listen) micStart();
   fxSet(FX_SPEAK);
   fxTick();
@@ -899,7 +909,21 @@ PlayResult playRx(bool allowVoice) {
   static int16_t stereo[512];
   uint32_t speechMs = 0;
   size_t i = 0;
-  while (i < samples) {
+  for (;;) {
+    if (gRxOpen) {                        // забираем, что пришло (после audio_end — нет: следующий ответ ждёт своей очереди)
+      ws.loop();
+      size_t now = rxLen / 2;
+      if (now > samples) { samples = now; gotAt = millis(); }
+    }
+    if (i >= samples) {
+      if (!gRxOpen) break;
+      if (millis() - gotAt > 4000) { Log.println("Звук ответа перестал приходить"); break; }
+      memset(stereo, 0, sizeof(stereo));  // данных нет: тишина 16 мс, ждём
+      spkI2S.write((uint8_t *)stereo, sizeof(stereo));
+      waitMs += 16;
+      if (btnDown()) { result = PLAY_BUTTON; break; }
+      continue;
+    }
     size_t c = samples - i;
     if (c > 256) c = 256;
     for (size_t j = 0; j < c; j++) {
@@ -925,6 +949,8 @@ PlayResult playRx(bool allowVoice) {
   spkOn = false;
   spkOffAt = millis();
   if (listen && result != PLAY_VOICE) micStop();
+  if (gRxOpen) gRxSkip = true;            // прервали посреди прихода: остаток не копим
+  if (waitMs >= 200) Log.printf("Ждали звук посреди ответа: %.1f с (слабый Wi-Fi?)\n", waitMs / 1000.0f);
   rxLen = 0;
   return result;
 }
@@ -1106,7 +1132,7 @@ bool ttsGet(const char *text) {
   rxLen = 0;
   ws.sendTXT(String("{\"type\":\"tts\",\"text\":\"") + t + "\"}");
   uint32_t t0 = millis();
-  while (!gPlayReady && millis() - t0 < 10000 && !gStopReq) { ws.loop(); fxTick(); logPump(); delay(5); }
+  while ((!gPlayReady || gRxOpen) && millis() - t0 < 10000 && !gStopReq) { ws.loop(); fxTick(); logPump(); delay(5); }
   if (!gPlayReady) { Log.println("Автотест: озвучка не пришла"); return false; }
   gPlayReady = false;
   return rxLen > 0;
@@ -1455,10 +1481,12 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
       break;
     }
     case WStype_BIN:
+      if (gRxSkip) break;
       if (rxBuf && rxLen + length <= RX_BUF_BYTES) {
         memcpy(rxBuf + rxLen, payload, length);
         rxLen += length;
       }
+      if (gRxOpen && !gRxEarly && !gPlayReady && rxLen >= RX_PREBUF_BYTES) { gRxEarly = true; gPlayReady = true; }
       break;
     case WStype_TEXT: {
       const char *p = (const char *)payload;
@@ -1483,8 +1511,14 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
         if (findIn(p, length, "\"audio\": false")) gDone = true;
       } else if (msgIs(p, length, "audio_start")) {
         rxLen = 0;
+        gRxOpen = true;
+        gRxEarly = gRxSkip = false;
+        const char *b = findIn(p, length, "\"bytes\":");
+        gRxExpect = b ? (size_t)atol(b + 8) : 0;
       } else if (msgIs(p, length, "audio_end")) {
-        if (rxLen > 0) gPlayReady = true;
+        gRxOpen = false;
+        if (!gRxEarly && !gRxSkip && rxLen > 0) gPlayReady = true;
+        gRxSkip = false;
         if (gReplyGot) gDone = true;
       } else if (msgIs(p, length, "cmd")) {
         const char *c = findIn(p, length, "\"cmd\":");
@@ -1527,6 +1561,7 @@ void setState(State s) {
 
 void resetFlags() {
   gReady = gFinal = gReplyGot = gDone = gPlayReady = false;
+  gRxOpen = gRxEarly = gRxSkip = false;
   gTurnEnd = gNextListen = gError = false;
   rxLen = 0;
 }
