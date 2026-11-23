@@ -214,10 +214,10 @@ CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cookin
 # эти ответы правил остаются как есть, модель не зовём
 FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
              "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat",
-             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise"}
+             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "call_extra"}
 # шаги официанта, которые ведут правила (заходы Андрея 23.11.2026): «Всё верно?», «что подать первым?»,
 # «к стейку бокал вина?», «десерт перед счётом?» — ответ гостя на них разбирают правила, а не модель
-WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise"}
+WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise", "call_extra", "call_ask"}
 # о блюде Катя рассказывает своими словами на основе «Подачи» и состава, а не дословно (просьба Андрея 23.11.2026)
 FREE_OWN_WORDS = {"story", "dish_info"}
 FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
@@ -1604,6 +1604,7 @@ async def new_request(table, kind, text, guest="", items=None):
     await broadcast_waiters(dict(req, type="request"), key_rid(table))
     if webpush:
         asyncio.create_task(webpush.notify_request(req))
+    return req
 
 
 # --------------------------------------------------------------------------
@@ -1959,6 +1960,34 @@ def guest_welcome():
             "; ".join(sp) + "."
     # как официант (заход 1): «бывали у нас?», дальше — напиток; ответ гостя разбирают правила (pending welcome)
     return t + " Вы у нас раньше бывали?"
+
+
+def touch_open_call(table):
+    """Открытый вызов официанта с этого стола по касанию светильника (к нему цепляется дозаказ)."""
+    return next((r for r in open_requests if r.get("touch") and str(r["table"]) == str(table)), None)
+
+
+async def touch_call(table, dry=False):
+    """Гость коснулся светильника (решение Андрея 23.11.2026): «Позвать официанта?». Ответ разбирают правила
+    (pending call_ask): «да» — вызов сразу и «пока он идёт, могу помочь?»; «нет, подскажи» — наводящие вопросы."""
+    sess = sessions.get(table)
+    sess["state"]["pending"] = "call_ask"
+    sess["last_ts"] = time.time()
+    sessions.save()
+    text = bot.CALL_ASK
+    if not dry and IIKO:
+        text = await name_the_waiter(table, text)
+    return text
+
+
+async def touch_silence(table):
+    """После «Позвать официанта?» гость промолчал: вызов НЕ уходит — касание могло быть случайным (решение Андрея
+    23.11.2026: официанта зовём только по явному «да» или просьбе)."""
+    st = sessions.get(table)["state"]
+    if st.get("pending") == "call_ask":
+        st.pop("pending", None)
+        sessions.save()
+    return ""
 
 
 def welcome_table(table):
@@ -2973,8 +3002,13 @@ async def flush_order(table, why):
     sessions.save()
     if not act:
         return ""
-    log(f"*** ЗАЯВКА официанту: стол {table}: order {act['text']} ({why})")
-    await new_request(table, "order", act["text"], "", act.get("items"))
+    text = act["text"]
+    call = touch_open_call(table)
+    if call:
+        await close_request(call, "дополнен просьбой гостя")
+        text = "вызов + " + text
+    log(f"*** ЗАЯВКА официанту: стол {table}: order {text} ({why})")
+    await new_request(table, "order", text, "", act.get("items"))
     return phrase + " Детали уточнит официант."
 
 
@@ -3117,8 +3151,18 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 continue
         if dry:
             continue
-        log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {a['text']}")
-        await new_request(table, a["type"], a["text"], heard, a.get("items") if a["type"] == "order" else None)
+        call = touch_open_call(table)
+        if call and a["type"] == "call_waiter":
+            continue        # официант уже идёт по касанию светильника
+        text = a["text"]
+        if call and a["type"] in ("order", "bill", "service"):
+            # дозаказ к вызову по касанию: одна заявка на часах вместо двух
+            await close_request(call, "дополнен просьбой гостя")
+            text = "вызов + " + text
+        log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {text}")
+        req = await new_request(table, a["type"], text, heard, a.get("items") if a["type"] == "order" else None)
+        if a.get("touch"):
+            req["touch"] = True     # к этому вызову прицепится дозаказ
     log(f"Гость (стол {table}): {heard!r}")
     log(f"Помощник [{reply.intent}]: {reply.text}")
     dialog_log(table, "reply", guest=heard, intent=reply.intent, via=via, reply=reply.text, src=src,
@@ -3378,7 +3422,7 @@ async def handle(ws, path=None):
         if not heard:
             convo["silences"] += 1
             await send_json(ws, {"type": "silence"})
-            sent = await flush_order(table, "гость промолчал")
+            sent = await flush_order(table, "гость промолчал") or await touch_silence(table)
             if sent:
                 await say_and_end(sent + " " + FAREWELL, "sleep")
                 return
@@ -3393,7 +3437,7 @@ async def handle(ws, path=None):
 
         st_now = sessions.get(table)["state"]
         # «нет» на «подсказать, как оплатить?» и «всё отлично, спасибо» на вопрос об отзыве — не прощание
-        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help") or \
+        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help", "call_ask", "call_extra") or \
             bool(st_now.get("cart"))
         if is_stop(heard) and not has_pending_order:
             # «твою ж мать, стоп» (журнал 09.11): не «Чем могу помочь с меню?», а замолчать до касания
@@ -3479,6 +3523,13 @@ async def handle(ws, path=None):
                     test_tables.add(t_test)
                     if msg.get("new"):
                         sessions.reset(t_test)
+                    if str(msg.get("text", "")).strip() == "/касание":
+                        # проверка касания светильника без светильника: вызов не уходит (тестовый стол)
+                        sessions.reset(t_test)
+                        await send_json(ws, {"type": "reply", "heard": "", "intent": "call_extra",
+                                             "text": await touch_call(t_test, dry=True)})
+                        await send_json(ws, {"type": "test_done", "via": "touch"})
+                        continue
                     if str(msg.get("text", "")).strip() == "/гости":
                         # проверка встречи новых гостей без светильника
                         sessions.reset(t_test)
@@ -3509,14 +3560,17 @@ async def handle(ws, path=None):
                     convo.update(on=bool(msg.get("conversation")), turns=0, silences=0, prompted=False, unheard=0)
                 convo["active"] = True
                 new_guests = False
+                greet_text = ""
                 if msg.get("greet") and not msg.get("followup"):
                     new_guests = await guests_arrived(table)
+                    # касание = вызов официанта: заявка уходит сразу, ещё до голоса
+                    greet_text = welcome_table(table) if new_guests else await touch_call(table)
                 if not yandex.enabled:
                     await send_json(ws, {"type": "error", "where": "stt",
                                          "message": "на сервере не задан YC_API_KEY: распознавание речи недоступно"})
                     continue
                 if msg.get("greet") and not msg.get("followup"):
-                    await speak(ws, welcome_table(table) if new_guests else GREETING)
+                    await speak(ws, greet_text)
                     await send_json(ws, {"type": "greeting_done"})
                 queue = asyncio.Queue()
                 rx["bytes"] = 0

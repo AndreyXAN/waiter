@@ -490,10 +490,25 @@ async def run_iiko(port, keys, db):
                                                         "waiter": {"id": "e-1", "name": "Офик 1"}, "items": []}}]
     gd = await w.wait("request_done", 10, pred=lambda m: g and m.get("id") == g["id"])
     check(gd and gd.get("by") == "Офик 1", "официант открыл стол в iiko: «гости сели» снято у всех")
-    w.got = [m for m in w.got if m.get("type") != "request"]
+    w.got = [m for m in w.got if m.get("type") not in ("request", "request_done")]
+    # решение Андрея 23.11.2026: касание — «Позвать официанта?»; «да» — вызов сразу, дозаказ прицепляется к нему
     await d.send({"type": "start", "greet": True, "rate": 16000})
     await asyncio.sleep(0.5)
-    check(not [m for m in w.got if m.get("type") == "request"], "стол открыт: касание светильника официанта не зовёт")
+    check(not [m for m in w.got if m.get("type") == "request"], "касание: Катя спрашивает «Позвать официанта?», вызова ещё нет")
+    await d.send({"type": "text", "text": "Да"})
+    a = await d.wait("reply")
+    c = await w.wait("request")
+    check(c and c["kind"] == "call_waiter" and "коснулся" in c["text"] and a and "Пока он идёт" in a["text"],
+          "«да» — вызов сразу уходит официанту: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "И чизкейк"})
+    a = await d.wait("reply")
+    check(a and "Всё верно" in a["text"], "дозаказ после вызова — с «Всё верно?»: %s" % (a or {}).get("text"))
+    await d.send({"type": "text", "text": "да"})
+    a = await d.wait("reply")
+    o = await w.wait("request", pred=lambda m: m.get("kind") == "order")
+    cd = await w.wait("request_done", 5, pred=lambda m: c and m.get("id") == c["id"])
+    check(o and o["text"].startswith("вызов + заказ") and "Чизкейк" in o["text"] and cd,
+          "дозаказ прикреплён к вызову: одна заявка на часах: %s" % (o or {}).get("text"))
 
     # гость спрашивает, что уже заказано и на какую сумму (из заказа стола в iiko, только чтение)
     FakeIiko.test_orders[0]["order"].update(sum=1850, items=[
