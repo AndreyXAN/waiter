@@ -5146,6 +5146,54 @@ def firmware_response(path):
     return HTTPStatus.OK, "application/octet-stream", info["data"], {"x-MD5": info["md5"]}
 
 
+# --------------------------------------------------------------------------
+# Автообновление приложения часов (решение Андрея 23.11.2026). Подписанный APK собирает GitHub Actions
+# (watch-app.yml) и кладёт в watch/release/ вместе с номером версии; waiter-deploy копирует их в
+# /opt/waiter/watch/. Часы спрашивают /watch/latest.json и скачивают /watch/waiter-watch.apk (пароль официанта).
+# --------------------------------------------------------------------------
+WATCH_APK = os.environ.get("WATCH_APK", os.path.join(HERE, "watch", "waiter-watch.apk"))
+WATCH_VERSION_FILE = os.path.join(os.path.dirname(WATCH_APK), "version.txt")
+_watch_apk = {"mtime": None, "info": None}
+
+
+def watch_apk_info():
+    """{"version", "sha256", "size", "data"} или None (файла нет или версия не указана)."""
+    try:
+        mt = (os.stat(WATCH_APK).st_mtime, os.stat(WATCH_VERSION_FILE).st_mtime)
+    except OSError:
+        return None
+    if _watch_apk["mtime"] != mt:
+        try:
+            with open(WATCH_VERSION_FILE, encoding="utf-8") as f:
+                ver = int(f.read().strip())
+            with open(WATCH_APK, "rb") as f:
+                data = f.read()
+        except (OSError, ValueError) as err:
+            log("Часы: не читается обновление приложения:", err)
+            return None
+        ok = data[:2] == b"PK" and ver > 0
+        _watch_apk["info"] = {"version": ver, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+                              "data": data} if ok else None
+        _watch_apk["mtime"] = mt
+        if ok:
+            log(f"Часы: раздаю приложение версии {ver} ({len(data) // 1024} КБ)")
+    return _watch_apk["info"]
+
+
+def watch_app_response(path):
+    """GET /watch/latest.json и /watch/waiter-watch.apk (?token=пароль официанта)."""
+    if identify(path)[0] not in ("waiter", "admin"):
+        return HTTPStatus.FORBIDDEN, "text/plain; charset=utf-8", b"forbidden", {}
+    info = watch_apk_info()
+    if not info:
+        return HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"no watch app", {}
+    if path.split("?")[0] == "/watch/latest.json":
+        body = json.dumps({k: info[k] for k in ("version", "sha256", "size")}).encode()
+        return HTTPStatus.OK, "application/json", body, {"Cache-Control": "no-store"}
+    log(f"Часы: скачивают приложение версии {info['version']}")
+    return HTTPStatus.OK, "application/vnd.android.package-archive", info["data"], {}
+
+
 def process_request(*args):
     """Отдаёт тестовую страницу для телефона по обычному http-запросу; WebSocket пропускает дальше.
     Работает и с новой, и со старой версией библиотеки websockets."""
@@ -5165,6 +5213,8 @@ def process_request(*args):
         status, ctype, body, extra = brand_response(path)
     elif path.split("?")[0] == "/firmware/firmware.bin":
         status, ctype, body, extra = firmware_response(path)
+    elif path.split("?")[0] in ("/watch/latest.json", "/watch/waiter-watch.apk"):
+        status, ctype, body, extra = watch_app_response(path)
     elif path.split("?")[0] in ("/devices", "/devices/"):
         status, ctype, body = HTTPStatus.OK, "text/html; charset=utf-8", DEVICES_PAGE.encode()
         extra = {"Cache-Control": "no-store"}

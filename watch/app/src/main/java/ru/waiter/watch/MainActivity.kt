@@ -54,6 +54,7 @@ class MainActivity : Activity() {
         // приложение на экране: служба поднимается с микрофоном, и кнопка наушника работает при погашенном экране
         WaiterService.start(this, WaiterService.ACTION_MIC)
         Store.listen(render)
+        Updater.check(this)
         draw()
     }
 
@@ -83,6 +84,8 @@ class MainActivity : Activity() {
 
     private fun draw() {
         list.removeAllViews()
+        // скачанная новая версия: приложение работает дальше только после обновления (просьба Андрея 23.11.2026)
+        if (Updater.ready(this) && !(Updater.failed && skipUpdate)) return drawUpdate()
         if (Store.waiter.isEmpty()) return drawPin()
         pinMode = false
         typed = ""
@@ -230,6 +233,38 @@ class MainActivity : Activity() {
             })
             list.addView(card)
         }
+    }
+
+    // ---------- обновление: одна кнопка ----------
+
+    private var skipUpdate = false
+
+    private fun drawUpdate() {
+        list.addView(Ui.text(this, "Есть новая версия", 15f, bold = true, center = true))
+        list.addView(Ui.text(this, "Версия ${Updater.readyVersion(this)}, сейчас ${Updater.current(this)}", 12f, Ui.MUTED, center = true))
+        if (Updater.message.isNotEmpty())
+            list.addView(Ui.text(this, Updater.message, 12f, if (Updater.failed) Ui.RED else Ui.MUTED, center = true))
+        list.addView(Ui.button(this, "Обновить", Ui.GREEN) { askInstall() })
+        // установка не удалась (запрет, отмена): смена не должна вставать — можно работать на старой версии
+        if (Updater.failed) list.addView(Ui.button(this, "Пока работать на старой", Ui.MUTED) {
+            skipUpdate = true
+            draw()
+        })
+    }
+
+    private fun askInstall() {
+        // Android спрашивает один раз: разрешить этому приложению ставить обновления
+        if (!packageManager.canRequestPackageInstalls()) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+                Updater.message = "Разрешите установку и нажмите «Обновить» ещё раз"
+            } catch (e: Exception) {
+                Updater.fail("На часах нет настройки «установка приложений». Обновите установщиком с компьютера")
+            }
+            draw()
+            return
+        }
+        Updater.install(this)
     }
 
     // ---------- вход: QR (сканирует телефон официанта) или ПИН из 4 цифр ----------

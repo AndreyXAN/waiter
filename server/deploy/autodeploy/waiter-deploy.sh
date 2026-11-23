@@ -605,6 +605,9 @@ server_changed() {
   done
   for f in "$SRC"/*.xlsx; do [ -f "$f" ] && { cmp -s "$f" "$APP/$(basename "$f")" || return 0; }; done
   if [ -f "$REPO/firmware/firmware.bin" ]; then cmp -s "$REPO/firmware/firmware.bin" "$APP/firmware/firmware.bin" || return 0; fi
+  for f in waiter-watch.apk version.txt; do
+    if [ -f "$REPO/watch/release/$f" ]; then cmp -s "$REPO/watch/release/$f" "$APP/watch/$f" || return 0; fi
+  done
   return 1
 }
 
@@ -642,6 +645,7 @@ for f in $FILES; do [ -f "$APP/$f" ] && cp -a "$APP/$f" "$BK/"; done
 cp -a "$APP"/*.xlsx "$BK"/ 2>/dev/null || true
 [ -f "$APP/requirements.txt" ] && cp -a "$APP/requirements.txt" "$BK/"
 [ -f "$APP/firmware/firmware.bin" ] && cp -a "$APP/firmware/firmware.bin" "$BK/"
+[ -f "$APP/watch/waiter-watch.apk" ] && cp -a "$APP/watch/waiter-watch.apk" "$APP/watch/version.txt" "$BK/" 2>/dev/null
 echo "${CUR:-unknown}" > "$BK/commit"
 ls -1dt "$BACKUPS"/*/ 2>/dev/null | tail -n +11 | xargs -r rm -rf     # хранить 10 последних
 
@@ -652,6 +656,12 @@ cp -f "$SRC"/*.xlsx "$APP"/ 2>/dev/null || true
 if [ -f "$REPO/firmware/firmware.bin" ]; then
   install -d -m 755 "$APP/firmware"
   install -m 644 "$REPO/firmware/firmware.bin" "$APP/firmware/firmware.bin"
+fi
+# приложение часов для автообновления (собирает GitHub Actions, подписано ключом часов)
+if [ -f "$REPO/watch/release/waiter-watch.apk" ] && [ -f "$REPO/watch/release/version.txt" ]; then
+  install -d -m 755 "$APP/watch"
+  install -m 644 "$REPO/watch/release/waiter-watch.apk" "$APP/watch/waiter-watch.apk"
+  install -m 644 "$REPO/watch/release/version.txt" "$APP/watch/version.txt"
 fi
 if [ -f "$SRC/requirements.txt" ] && ! cmp -s "$SRC/requirements.txt" "$APP/requirements.txt"; then
   "$APP/venv/bin/pip" install -q -r "$SRC/requirements.txt" >"$STATE/pip.log" 2>&1 || {
@@ -694,6 +704,8 @@ journalctl -u waiter --since "$START" --no-pager -o cat 2>/dev/null | awk '/Trac
 for f in $FILES; do [ -f "$BK/$f" ] && install -m 644 "$BK/$f" "$APP/$f"; done
 cp -f "$BK"/*.xlsx "$APP"/ 2>/dev/null || true
 if [ -f "$BK/firmware.bin" ]; then install -m 644 "$BK/firmware.bin" "$APP/firmware/firmware.bin"; else rm -f "$APP/firmware/firmware.bin"; fi
+if [ -f "$BK/waiter-watch.apk" ]; then install -m 644 "$BK/waiter-watch.apk" "$APP/watch/waiter-watch.apk"; install -m 644 "$BK/version.txt" "$APP/watch/version.txt"
+else rm -f "$APP/watch/waiter-watch.apk" "$APP/watch/version.txt"; fi
 systemctl restart waiter
 echo "$NEW" > "$STATE/rejected"
 if healthy; then

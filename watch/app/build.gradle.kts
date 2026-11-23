@@ -21,8 +21,8 @@ android {
         applicationId = "ru.waiter.watch"
         minSdk = 30          // Wear OS 3 и новее: Pixel Watch 1–4, Galaxy Watch 4 и новее
         targetSdk = 34
-        versionCode = 6
-        versionName = "6"
+        versionCode = 7
+        versionName = "7"
     }
 
     signingConfigs {
