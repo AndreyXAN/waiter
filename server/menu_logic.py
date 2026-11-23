@@ -2818,6 +2818,11 @@ class Assistant:
                 return Reply("order_clarify", self.confirm_question(po), [], [x["dish_id"] for x in po["items"]])
             act, phrase = self.finish_order(state)
             return Reply("order", phrase + " Он скоро подойдёт.", [act], [d.id])
+        if n is None and len(toks) <= 4 and d in self.best_dishes([t for t in toks if len(t) >= 3]) and \
+                not [x for x in self.best_dishes([t for t in toks if len(t) >= 3]) if x.id != d.id]:
+            # «Бокал: маленький или большой?» — «разливное»: гость повторил блюдо, спрашиваем вариант ещё раз
+            return Reply("order_clarify", f"{label}: {', '.join(c[0] for c in choices[:-1])} или {choices[-1][0]}?",
+                         [], [d.id])
         other_topic = self.match_categories(toks) or [x for x in self.best_dishes(toks) if x.id != d.id]
         if not other_topic and has_word(toks, "посовет", "порекоменд", "знаю", "вкус", "люб", "обычн", "усмотрен",
                                         "все равно", "неважно", "какая", "какую", "какой"):
