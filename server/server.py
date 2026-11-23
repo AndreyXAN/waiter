@@ -5209,6 +5209,14 @@ def process_request(*args):
         ctype, body = STATIC[path.split("?")[0]]
         status = HTTPStatus.OK
         extra = {"Cache-Control": "no-cache"}
+    elif path.split("?")[0] == "/waiter-qr.js":
+        # jsQR: сканер QR часов в приложении официанта там, где браузер не читает QR сам (iPhone, Samsung, Яндекс)
+        try:
+            with open(os.path.join(HERE, "jsqr.js"), "rb") as f:
+                status, ctype, body = HTTPStatus.OK, "application/javascript; charset=utf-8", f.read()
+            extra = {"Cache-Control": "max-age=86400"}
+        except OSError:
+            status, ctype, body = HTTPStatus.NOT_FOUND, "text/plain; charset=utf-8", b"not found"
     elif path.startswith("/brand/"):
         status, ctype, body, extra = brand_response(path)
     elif path.split("?")[0] == "/firmware/firmware.bin":
