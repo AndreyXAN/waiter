@@ -278,6 +278,17 @@ def join_names(names):
     return ", ".join(names[:-1]) + " и " + names[-1]
 
 
+def quoted(name):
+    """«Карбонара»; «Вега-ролл» со свежим авокадо — без вторых кавычек"""
+    return name if name.startswith("«") else f"«{name}»"
+
+
+def join_or(names):
+    """«с мясом, с рыбой или без мяса»"""
+    names = list(names)
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " или " + names[-1]
+
+
 def few_names(names, limit=8):
     """Длинный список вслух не читаем: первые limit и «и другие» (число «и ещё 78» на слух ничего не даёт)."""
     names = list(names)
@@ -560,6 +571,51 @@ DRINK_EXACT = {"кола", "колу", "колы", "ром", "рома", "кок
 # раздел меню — напитки, если в его названии есть такое слово («Авторские коктейли», «Кофе», «Ром»)
 DRINK_CATEGORY_STEMS = ("напит", "кофе", "чай", "чаи", "лимонад", "фреш", "сок", "коктейл", "настойк", "коньяк",
                         "водк", "виски", "ром", "текил", "джин", "биттер", "вермут", "ликер", "пиво", "газиров", "бар")
+# Выбор «деревом» (просьба Андрея 23.11.2026): длинный раздел не перечисляем, а спрашиваем, с чем гость хочет.
+# Главное в блюде: (ключ, «с чем» для вопроса, начала слов, крупная группа)
+FACETS = (("говядина", "с говядиной", ("говя", "говяж", "мраморн", "рибай", "пастрам", "телят"), "мясо"),
+          ("свинина", "со свининой", ("свин", "бекон", "ветчин", "колбас", "пепперон"), "мясо"),
+          ("курица", "с курицей", ("куриц", "курин", "кура", "цыпл"), "мясо"),
+          ("индейка", "с индейкой", ("индейк",), "мясо"),
+          ("баранина", "с бараниной", ("баран", "ягнят"), "мясо"),
+          ("лосось", "с лососем", ("лосос", "семг", "форел"), "рыба"),
+          ("тунец", "с тунцом", ("тунец", "тунц"), "рыба"),
+          ("угорь", "с угрём", ("угор", "угрем", "угря", "угре"), "рыба"),
+          ("рыба", "с рыбой", ("рыб", "дорадо", "сибас", "треск", "судак", "скумбри", "сельд"), "рыба"),
+          ("креветки", "с креветками", ("кревет",), "морепродукты"),
+          ("краб", "с крабом", ("краб",), "морепродукты"),
+          ("кальмар", "с кальмаром", ("кальмар",), "морепродукты"),
+          ("мидии", "с мидиями", ("мидии", "мидий", "мидиям", "мидия"), "морепродукты"),
+          ("морепродукты", "с морепродуктами", ("морепродукт", "осьминог", "гребеш", "устриц"), "морепродукты"),
+          ("грибы", "с грибами", ("гриб", "шампиньон", "портобел"), "без мяса"),
+          ("сыр", "с сыром", ("сыр", "моцарел", "камамбер", "формадж", "горгонзол"), "без мяса"))
+COARSE = (("мясо", "с мясом", ("мяс",)), ("рыба", "с рыбой", ("рыб",)),
+          ("морепродукты", "с морепродуктами", ("морепродукт", "морск")),
+          ("без мяса", "без мяса", ("овощ", "вегетар", "постн")))
+FACET_GROUP = {k: g for k, _, _, g in FACETS}
+FACET_LABEL = {k: lab for k, lab, _, _ in FACETS}
+COARSE_LABEL = {g: lab for g, lab, _ in COARSE}
+FACET_GENITIVE = {"мясо": "мяса", "рыба": "рыбы", "морепродукты": "морепродуктов", "говядина": "говядины",
+                  "свинина": "свинины", "курица": "курицы", "индейка": "индейки", "баранина": "баранины",
+                  "лосось": "лосося", "тунец": "тунца", "угорь": "угря", "креветки": "креветок", "краб": "краба",
+                  "кальмар": "кальмара", "мидии": "мидий", "грибы": "грибов", "сыр": "сыра"}
+PICK_ANY = ("любо", "равно", "неважн", "важно", "вкус", "посовет", "посоветуй", "выбер", "сама", "популяр", "хит")
+PICK_ALL = ("все", "всё", "перечисл", "назов", "назови", "список", "полност", "подряд")
+# «что у вас есть?», «расскажи меню», «что можно поесть?» — сначала крупные разделы
+OVERVIEW_OK = {"а", "ну", "и", "что", "чего", "у", "вас", "тебя", "есть", "можно", "поесть", "покушать", "перекусить",
+               "заказать", "взять", "меню", "в", "по", "расскажи", "расскажите", "покажи", "подскажи", "подскажите",
+               "какое", "вообще", "тут", "здесь", "сегодня", "из", "еды", "еда", "кухня", "кухни", "ваше", "ваша",
+               "мне", "нам", "пожалуйста", "вкусного", "интересного", "хорошего", "с", "начать", "бы", "вот", "такое",
+               "там", "у", "ли", "имеется", "сейчас"}
+OVERVIEW_KEY = ("меню", "поесть", "покушать", "перекусить", "еды", "еда", "кухня", "кухни")
+# крупные разделы для обзора: (как назвать, начала слов в названии раздела меню); первый подходящий
+MENU_GROUPS = (("закуски и салаты", ("закуск", "салат", "антипаст", "тапас")),
+               ("горячее", ("суп", "огн", "гриль", "горяч", "основн", "стейк", "паст", "ризотт", "лапш", "вок",
+                                   "мяс", "рыб", "плов", "шашлык")),
+               ("пицца", ("пицц", "кальцоне", "пинс")),
+               ("роллы", ("ролл", "суш", "сет", "сашим", "поке")),
+               ("десерты", ("десерт", "сладк", "выпеч")))
+HIDDEN_GROUP_STEMS = ("соус", "гарнир", "хлеб", "добав", "допол")
 STRONG_WORDS = ("покрепч", "крепк", "крепч", "крепл")
 SOFT_WORDS = ("безалког", "безалкаг")
 
@@ -762,6 +818,18 @@ class Assistant:
             # «Назвать остальные?» — «да», «давайте», «а какие ещё?»
             return self.say_list(more["lead"], [self.by_id[i] for i in more["ids"] if i in self.by_id], state,
                                  start=more["start"], tail=more.get("tail", ""), all_ids=more.get("all"))
+        pick = state.pop("pick", None)
+        if pending == "pick" and pick:
+            # «Вам с мясом или с рыбой?» — «с мясом», «давайте говядину», «без мяса», «любой»
+            r = self.pick_reply(toks, pick, state)
+            if r:
+                return r
+        groups = state.pop("groups", None)
+        if pending == "menu_group" and groups:
+            # «У нас есть закуски и салаты, супы и горячее… С чего начнём?» — «горячее»
+            r = self.group_reply(toks, groups, state)
+            if r:
+                return r
         if pending == "review":
             r = self.review_reply(text, toks, state)
             if r:
@@ -862,6 +930,13 @@ class Assistant:
             state["pending"] = "suggest_waiter"
             return Reply("venue", "Это лучше спросить у официанта, он подскажет. Позвать его?",
                          [action("suggest_waiter", "")])
+
+        # «что у вас есть?», «расскажи меню»: сначала крупные разделы, дальше гость выбирает сам
+        if toks and all(t in OVERVIEW_OK for t in toks) and \
+                (has_word(toks, *OVERVIEW_KEY) or ("что" in toks and "есть" in toks)):
+            r = self.menu_overview(state)
+            if r:
+                return r
 
         # пустой звук / шум; «а из чего она?» после блюда — не шум, а вопрос про него
         meaningful = [t for t in toks if t not in STOP and len(t) >= 3 and t not in FILLERS]
@@ -1760,7 +1835,9 @@ class Assistant:
                         break
                 break
         if not hint:
-            hint = f" В меню есть разделы: {few_names([c.lower() for c in self.categories], 7)}."
+            labels = [lab for lab, _ in self.menu_groups()] + (["бар"] if self.drink_cats else [])
+            hint = f" У нас есть {join_names(labels)}." if labels else \
+                f" В меню есть разделы: {few_names([c.lower() for c in self.categories], 7)}."
         state["pending"] = "suggest_waiter"
         return Reply("not_in_menu", f"Такого блюда в нашем меню я не нашла.{hint.rstrip()} "
                                     "Если хотите, позову официанта.", [action("suggest_waiter", "")])
@@ -2274,11 +2351,204 @@ class Assistant:
         hit = next((d for d in sel if d.hit and d.story), None)
         ids = []
         state["sections"] = cats
-        if hit:
+        if hit and all(c in self.drink_cats for c in cats):
             t += f" Фирменный — «{hit.name}». {self.pitch(hit)}"
             ids = [hit.id]
             state["last_dish"] = hit.id
-        return Reply("recommend", t + " Какие назвать?", [], ids)
+            return Reply("recommend", t + " Какие назвать?", [], ids)
+        # «Закуски у нас холодные, горячие и антипасти. Какие вам?» — правила ведут выбор, модель не пересказывает
+        return Reply("choose", t + " Какие вам?", [], ids, numbered=True)
+
+    # ---------- выбор «деревом»: от крупного к частному ----------
+
+    @staticmethod
+    def _facet_keys(text):
+        toks = tokens(text)
+        return [k for k, _, stems, _ in FACETS if has_word(toks, *stems)]
+
+    def facets(self, d, main=True):
+        """Главное в блюде: «Цезарь с курицей» — курица; «Карбонара» — по составу: свинина (бекон).
+        main=False: всё из названия и состава («с креветками» находит и «Неро с морепродуктами»)."""
+        name = self._facet_keys(d.name + " " + d.aliases)
+        comp = self._facet_keys(d.composition)
+        meat_fish = [k for k in name if FACET_GROUP[k] != "без мяса"]
+        if not main:
+            return list(dict.fromkeys(name + comp))
+        if meat_fish:
+            return name
+        comp_mf = [k for k in comp if FACET_GROUP[k] != "без мяса"]
+        return comp_mf or name or comp[:1]
+
+    def coarse(self, d):
+        groups = [FACET_GROUP[k] for k in self.facets(d) if FACET_GROUP[k] != "без мяса"]
+        return list(dict.fromkeys(groups)) or ["без мяса"]
+
+    def choose_options(self, sel, within=None):
+        """Какой уточняющий вопрос задать о списке блюд: ("coarse"|"fine", [ключи]) или None.
+        within: только частные варианты этих крупных групп («с рыбой» — лосось, угорь, тунец)."""
+        if len(sel) < 2 or any(self.is_drink(d) or d.category == WINE_CATEGORY for d in sel):
+            return None
+        n = len(sel)
+        coarse = {g: sum(1 for d in sel if g in self.coarse(d)) for g, _, _ in COARSE}
+        coarse = [g for g, _, _ in COARSE if coarse[g]]
+        biggest = max(sum(1 for d in sel if g in self.coarse(d)) for g in coarse)
+        if len(coarse) >= 2 and biggest <= 0.7 * n and not within:
+            return "coarse", coarse
+        count = {k: sum(1 for d in sel if k in self.facets(d)) for k in FACET_GROUP}
+        fine = [k for k, _, _, _ in FACETS if 0 < count[k] < n and (not within or FACET_GROUP[k] in within)]
+        fine.sort(key=lambda k: (FACET_GROUP[k] == "без мяса", -count[k]))   # грибы и сыр — после мяса и рыбы
+        fine = fine[:4]
+        if len(fine) >= 2 and sum(1 for d in sel if set(self.facets(d)) & set(fine)) >= 0.6 * n:
+            return "fine", fine
+        return None
+
+    @staticmethod
+    def option_label(level, key, keys=()):
+        if level == "coarse" and key == "без мяса" and "мясо" not in keys:
+            return "без рыбы"       # роллы: «с рыбой, с морепродуктами или без рыбы»
+        return COARSE_LABEL[key] if level == "coarse" else FACET_LABEL[key]
+
+    def choose(self, lead, sel, state, within=None):
+        """«В разделе «Салаты» у нас семь блюд. Вам с мясом, с рыбой, с морепродуктами или без мяса?»
+        None — вопрос не помогает (десерты, четыре супа): тогда обычный список."""
+        opt = self.choose_options(sel, within)
+        if not opt:
+            return None
+        level, keys = opt
+        labels = [self.option_label(level, k, keys) for k in keys]
+        state["pending"] = "pick"
+        state["pick"] = {"ids": [d.id for d in sel], "level": level, "keys": keys}
+        state["suggested"] = []
+        t = f"{lead} {count_words(len(sel), ('блюдо', 'блюда', 'блюд'))}. Вам {join_or(labels)}?"
+        return Reply("choose", t, [], [], numbered=True)
+
+    def offer(self, lead, sel, state):
+        """Конец выбора: до трёх блюд, хиты первыми; остальные — по «Назвать ещё?»."""
+        sel = sorted(sel, key=lambda d: (not d.hit, not d.story))
+        now, rest = sel[:3], sel[3:]
+        ids = [d.id for d in sel]
+        state["suggested"] = ids
+        state["last_dish"] = now[0].id
+        if len(now) == 1:
+            t = f"{lead} у нас {quoted(now[0].name)}."
+            if now[0].story:
+                t += " " + (now[0].story if now[0].category == WINE_CATEGORY else self.pitch(now[0]))
+            return Reply("recommend", t, [], [now[0].id])
+        t = f"{lead} у нас " + join_names([quoted(d.name) for d in now]) + "."
+        hits = [d for d in now if d.hit]
+        if len(hits) == 1:
+            t += f" Гости чаще берут {quoted(hits[0].name)}."
+        if rest:
+            state["pending"] = "more_list"
+            state["more_list"] = {"lead": "Дальше", "ids": [d.id for d in rest], "start": len(now), "tail": "",
+                                  "all": ids}
+            return Reply("recommend", t + f" Есть ещё {count_words(len(rest), ('блюдо', 'блюда', 'блюд'))}. "
+                                          "Назвать?", [], [d.id for d in now], numbered=True)
+        return Reply("recommend", t + " Про любое расскажу подробнее.", [], [d.id for d in now])
+
+    def narrow(self, lead, sel, state, within=None):
+        """Гость выбрал «с мясом»: ещё вопрос (говядина, свинина…) или до трёх блюд.
+        within: выбранные крупные группы; уточняем только внутри них и только один раз."""
+        if len(sel) > 3 and within:
+            opt = self.choose_options(sel, within)
+            if opt and opt[0] == "fine":
+                return self.choose(f"{lead} у нас", sel, state, within)
+        return self.offer(lead, sel, state)
+
+    def pick_reply(self, toks, pick, state):
+        """Ответ на «Вам с мясом или с рыбой?». None — гость сказал другое (название блюда, вопрос)."""
+        sel = [self.by_id[i] for i in pick["ids"] if i in self.by_id and self.by_id[i].available]
+        if not sel or not toks or len(toks) > 8:
+            return None
+        if self.best_dishes([t for t in toks if not any(starts(t, *s) for _, _, s, _ in FACETS)]):
+            return None     # «давайте Цезарь» — уже блюдо
+        if has_word(toks, *PICK_ANY) and not self._facet_keys(" ".join(toks)):
+            return self.suggest(sel, state, "Тогда советую", 2)
+        if has_word(toks, *PICK_ALL) and len(toks) <= 4 and not self._facet_keys(" ".join(toks)):
+            return self.say_list("По порядку у нас", sel, state, tail="Про любое расскажу подробнее.")
+        want, avoid = [], []
+        for i, t in enumerate(toks):
+            neg = any(p in ("без", "не", "кроме", "нет") for p in toks[max(0, i - 2):i])   # «не люблю мясо»
+            hit = [("coarse", g) for g, _, stems in COARSE if starts(t, *stems)] or \
+                [("fine", k) for k, _, stems, _ in FACETS if starts(t, *stems)]
+            (avoid if neg else want).extend(hit)
+        if not want and not avoid:
+            return None
+        veg = "мясо" if "мясо" in pick["keys"] else "рыба"
+        if not want and avoid == [("coarse", veg)] and "без мяса" in pick["keys"] and "без" in toks:
+            want, avoid = [("coarse", "без мяса")], []     # «без мяса» — это и есть предложенный вариант
+
+        def has(d, kind, key):
+            return key in self.coarse(d) if kind == "coarse" else key in self.facets(d, main=False)
+        out = [d for d in sel if (not want or any(has(d, *w) for w in want)) and not any(has(d, *a) for a in avoid)]
+        if want:
+            lead = join_or([self.option_label(*w, pick["keys"]) for w in want]).replace(" или ", " и ")
+        else:
+            lead = "Без " + join_names([FACET_GENITIVE.get(k, k) for _, k in avoid])
+        lead = lead[0].upper() + lead[1:]
+        if not out:
+            state["pending"] = "pick"
+            state["pick"] = pick
+            others = [self.option_label(pick["level"], k, pick["keys"]) for k in pick["keys"]]
+            return Reply("choose", f"{lead} здесь, к сожалению, ничего нет. Вам {join_or(others)}?", [], [],
+                         numbered=True)
+        within = {k for kind, k in want if kind == "coarse"} if want and all(w[0] == "coarse" for w in want) else None
+        return self.narrow(lead, out, state, within)
+
+    def menu_groups(self):
+        """Крупные разделы меню для обзора: [(«закуски и салаты», [разделы меню])]; соусы и гарниры не называем."""
+        groups = {}
+        for c in self.categories:
+            if c in self.drink_cats or c == WINE_CATEGORY or \
+                    not any(d.available for d in self.dishes if d.category == c):
+                continue
+            low = c.lower().replace("ё", "е")
+            if any(s in low for s in HIDDEN_GROUP_STEMS):
+                continue
+            label = next((lab for lab, stems in MENU_GROUPS if any(s in low for s in stems)), low)
+            groups.setdefault(label, []).append(c)
+        order = [lab for lab, _ in MENU_GROUPS]
+        out = sorted(groups.items(), key=lambda g: order.index(g[0]) if g[0] in order else len(order))
+        return out
+
+    def menu_overview(self, state):
+        groups = self.menu_groups()
+        labels = [lab for lab, _ in groups]
+        if self.drink_cats:
+            labels.append("бар")
+        elif any(d.category == WINE_CATEGORY for d in self.dishes):
+            labels.append("вино")
+        if not labels:
+            return None
+        state["pending"] = "menu_group"
+        state["groups"] = groups
+        return Reply("menu_overview", f"У нас есть {join_names(labels)}. С чего начнём?", [], [], numbered=True)
+
+    def group_reply(self, toks, groups, state):
+        """Ответ на «С чего начнём?»: «горячее» — супы, пасты и блюдо на огне, а не «Горячие закуски»."""
+        if not toks or len(toks) > 6:
+            return None
+        stems = dict(MENU_GROUPS)
+        hit = next((cats for lab, cats in groups
+                    if any(len(w) >= 4 and same(t, w) for w in tokens(lab) for t in toks) or
+                    has_word(toks, *[x for x in stems.get(lab, ()) if len(x) >= 5])), None)   # «основное»
+        direct = self.match_categories(toks)
+        named = bool(hit and direct and set(direct) <= set(hit))    # «пиццу», «закуски»: гость назвал сами разделы
+        if named:
+            hit = direct
+        if not hit:
+            return None
+        sel = [d for d in self.dishes if d.category in hit and d.available and not self.allergy_hits(d, state)]
+        if not sel:
+            return None
+        if len(hit) > 1 and not tail_words_differ(hit):
+            return self.bar_sections(hit, sel, state)      # «Закуски у нас холодные и горячие. Какие вам?»
+        if len(hit) > 1 and not named:
+            state["sections"] = hit
+            names = [c.lower() for c in hit]
+            return Reply("choose", f"Здесь у нас {join_names(names)}. С чего начнём?", [], [], numbered=True)
+        where = f"В разделе «{hit[0]}»" if len(hit) == 1 else "В разделах " + join_names([f"«{c}»" for c in hit])
+        return self.choose(f"{where} у нас", sel, state) or self.offer(where, sel, state)
 
     # ---------- вино к блюду и напитки ----------
 
@@ -2478,9 +2748,8 @@ class Assistant:
                         " Скажите, к какому блюду, и я подберу вино к нему."
                 return r
             sel.sort(key=lambda d: not d.hit)
-            if len(cats) > 1 and all(c in self.drink_cats for c in cats) and len(sel) > LIST_CHUNK + 1 and \
-                    not found and not tail_words_differ(cats):
-                return self.bar_sections(cats, sel, state)
+            if len(cats) > 1 and len(sel) > LIST_CHUNK + 1 and not found and not tail_words_differ(cats):
+                return self.bar_sections(cats, sel, state)   # «Закуски у нас холодные и горячие. Какие вам?»
             # «пицца маргарита есть?»: названа позиция, которой в разделе нет
             unknown = [t for t in dish_toks if t not in STOP and len(t) >= 4 and t not in FILLERS and
                        not asks([t]) and not has_word([t], "есть", "имеет", "посовет", "мяс", "меню", "хоч",
@@ -2493,6 +2762,14 @@ class Assistant:
             tail = ("Сейчас нет в наличии: " + join_names([d.name for d in gone]) + ". ") if gone else ""
             if not sel:
                 return Reply("recommend", f"{where} сейчас ничего нет в наличии.", [], [])
+            if len(sel) > LIST_CHUNK and not found and not unknown and not gone and not wine_later and \
+                    not has_word(toks, *PICK_ALL):
+                # длинный раздел не перечисляем: «Вам с мясом, с рыбой или без мяса?» (просьба Андрея 23.11.2026)
+                r = self.choose(f"{where} у нас", sel, state) or \
+                    (self.offer(where, sel, state) if not any(self.is_drink(d) or d.category == WINE_CATEGORY
+                                                              for d in sel) else None)
+                if r:
+                    return r
             r = self.say_list(f"{where} у нас", sel, state, tail=tail + "Про любое расскажу подробнее.")
             if wine_later:
                 r.text = "Давайте сначала выберем блюдо, а вино подберу к нему. " + r.text
