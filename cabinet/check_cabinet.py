@@ -176,6 +176,13 @@ def run(port):
           and "wifi_pass" not in info["restaurant"], "Wi-Fi сохранён, пароль наружу не отдаётся")
     st, _ = admin.call("PUT", "r/%d" % rid, {"wifi_ssid": "Dynasty", "wifi_pass": ""})
     check(store.restaurant(rid)["wifi_pass"] == "secret-pass-1", "пустое поле пароля его не стирает")
+    # нормы цехов кухни: Катя отвечает «когда будет готово» (пусто — стандартная норма)
+    st, _ = admin.call("PUT", "r/%d" % rid, {"norm_hot": "25", "norm_cold": "", "norm_bar": "500"})
+    check(st == 400, "норма цеха больше 180 минут не принимается")
+    st, _ = admin.call("PUT", "r/%d" % rid, {"norm_hot": "25", "norm_cold": "", "norm_bar": "5"})
+    st, info = admin.call("GET", "r/%d" % rid)
+    check(st == 200 and info["restaurant"]["kitchen_norms"]["hot"] == 25 and info["restaurant"]["kitchen_norms"]["cold"] == 12
+          and json.loads(store.restaurant(rid)["kitchen_norms"]) == {"hot": 25}, "нормы цехов сохранены, пустое — стандарт")
     st, tk = admin.call("POST", "r/%d/tables/%d/lamp" % (rid, t5["id"]))
     check(st == 200 and tk["ssid"] == "Dynasty" and tk["pass"] == "secret-pass-1" and len(tk["ticket"]) == 10
           and tk["url"].startswith("http://192.168.4.1/"), "выдан билет привязки с Wi-Fi ресторана")

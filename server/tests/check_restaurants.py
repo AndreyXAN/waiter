@@ -9,6 +9,7 @@
 import asyncio
 import base64
 import json
+import re
 import os
 import shutil
 import socket
@@ -535,6 +536,16 @@ async def run_iiko(port, keys, db):
     check(a and a["intent"] == "wait_time" and "«Карбонара» примерно через 17 минут" in t
           and "«Салат Цезарь» примерно через 7 минут" in t and "«Морс» официант ещё не отправил" in t
           and "Портобелло" not in t, "сколько ждать: " + t)
+    # загрузка цеха: на другом столе 8 горячих позиций ушли на кухню раньше — карбонару ждать дольше; число заказов не называем
+    FakeIiko.test_orders.append({"id": "o-busy", "order": {"tableIds": ["t-it5"], "status": "New", "items": [
+        {"product": {"name": "Стейк Мачете"}, "amount": 8, "status": "PrintedNotCooking", "whenPrinted": ago(20)}]}})
+    await d.send({"type": "text", "text": "Когда будет готово?"})
+    a = await d.wait("reply")
+    t = (a or {}).get("text", "")
+    m = re.search(r"«Карбонара» примерно через (\d+)", t)
+    check(m and int(m.group(1)) > 17 and "заказ" not in t.split("Карбонара")[1][:40] and "8" not in t,
+          "сколько ждать с поправкой на загрузку горячего цеха: " + t)
+    FakeIiko.test_orders.pop()
     await d.send({"type": "text", "text": "Позовите официанта"})
     a = await d.wait("reply")
     check(a and "вашего официанта Офика" in a["text"], "Катя называет официанта стола по имени: %s" % (a or {}).get("text"))
