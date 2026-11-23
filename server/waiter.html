@@ -882,45 +882,84 @@ function unlocked(name) {
 }
 
 // ---------- взять часы: сканер QR прямо в приложении (просьба Андрея 23.11.2026) ----------
-// Часы показывают QR со ссылкой /waiter?watch=КОД. Сканер в приложении — Android (Chrome умеет читать QR сам);
-// на iPhone такого нет — тогда подсказка: навести обычную камеру телефона, ссылка откроет это же приложение.
+// Часы показывают QR со ссылкой /waiter?watch=КОД. QR читает сам браузер (BarcodeDetector, Chrome на Android),
+// а где он не умеет или не поддерживает QR (iPhone, Samsung Internet, Яндекс, Chrome без сервисов Google) — jsQR
+// (/waiter-qr.js с нашего сервера, запасной адрес — jsdelivr). Нет камеры — подсказка навести обычную камеру телефона.
 function watchCodeOf(text) {
   try { return (new URL(text, location.href).searchParams.get("watch") || "").slice(0, 40); } catch (e) { return ""; }
 }
 function claimWatch(code) { closeModal(); send({ type: "watch_claim", code: code }); toast("Привязываю часы…"); }
+function loadScript(src) {
+  return new Promise((ok, bad) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = bad; document.head.append(s); });
+}
+async function qrReader() {
+  // свой сканер браузера — если он знает QR (без сервисов Google список форматов пустой). Он бывает «есть, но не видит»
+  // (так было у Андрея на Samsung с Chrome), поэтому каждый кадр, где он ничего не нашёл, смотрит и jsQR.
+  let det = null;
+  if ("BarcodeDetector" in window) {
+    try {
+      const f = BarcodeDetector.getSupportedFormats ? await BarcodeDetector.getSupportedFormats() : ["qr_code"];
+      if (f.includes("qr_code")) det = new BarcodeDetector({ formats: ["qr_code"] });
+    } catch (e) {}
+  }
+  if (!window.jsQR) {
+    try { await loadScript("/waiter-qr.js"); } catch (e) {}
+    if (!window.jsQR) { try { await loadScript("https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"); } catch (e) {} }
+  }
+  if (!window.jsQR && !det) return null;
+  const c = document.createElement("canvas"), g = c.getContext("2d", { willReadFrequently: true });
+  return async (v) => {
+    if (det) {
+      try { const r = (await det.detect(v)).map((x) => x.rawValue || "").filter(Boolean); if (r.length) return r; } catch (e) {}
+    }
+    const w = v.videoWidth, h = v.videoHeight;
+    if (!window.jsQR || !w || !h) return [];
+    const k = Math.min(1, 640 / Math.max(w, h));          // кадр поменьше: быстрее, QR часов крупный
+    c.width = Math.round(w * k); c.height = Math.round(h * k);
+    g.drawImage(v, 0, 0, c.width, c.height);
+    const r = window.jsQR(g.getImageData(0, 0, c.width, c.height).data, c.width, c.height, { inversionAttempts: "attemptBoth" });
+    return r ? [r.data] : [];
+  };
+}
 $("takewatch").addEventListener("click", () => {
-  const can = "BarcodeDetector" in window && navigator.mediaDevices && navigator.mediaDevices.getUserMedia;
   modal((d) => {
     dlgHead(d, "Взять часы", "Откройте на часах «Катя: заявки» и наведите камеру на QR");
-    if (!can) {
-      d.append(el("p", "muted", "На этом телефоне сканер в приложении не работает. Откройте обычную камеру телефона, " +
-        "наведите на QR на часах и нажмите на появившуюся ссылку: часы станут вашими."));
+    const hint = "Откройте обычную камеру телефона, наведите на QR на часах и нажмите на появившуюся ссылку: часы станут вашими.";
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) {
+      d.append(el("p", "muted", "Браузер не даёт приложению камеру. " + hint));
       return;
     }
     const v = document.createElement("video");
-    v.setAttribute("playsinline", ""); v.muted = true;
+    v.setAttribute("playsinline", ""); v.setAttribute("autoplay", ""); v.muted = true;
     v.style.cssText = "width:100%;border-radius:12px;background:#000;margin-top:10px;aspect-ratio:1;object-fit:cover";
     const msg = el("p", "muted", "Включаю камеру…");
     d.append(v, msg);
     let stream = null, timer = 0, done = false;
     scanStop = () => { done = true; clearTimeout(timer); if (stream) stream.getTracks().forEach((t) => t.stop()); scanStop = null; };
-    const det = new BarcodeDetector({ formats: ["qr_code"] });
-    const tick = async () => {
-      if (done) return;
-      try {
-        for (const c of await det.detect(v)) {
-          const code = watchCodeOf(c.rawValue || "");
-          if (code) return claimWatch(code);
-          msg.textContent = "Это не QR часов. Наведите на QR на экране часов.";
-        }
-      } catch (e) {}
-      timer = setTimeout(tick, 250);
-    };
-    navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false }).then((s) => {
+    navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false }).then(async (s) => {
       if (done) { s.getTracks().forEach((t) => t.stop()); return; }
-      stream = s; v.srcObject = s; v.play(); msg.textContent = "Наведите камеру на QR на часах."; tick();
-    }, () => {
-      msg.textContent = "Нет доступа к камере. Разрешите камеру для этого сайта или откройте обычную камеру телефона и наведите на QR на часах.";
+      stream = s; v.srcObject = s;
+      try { await v.play(); } catch (e) {}
+      const read = await qrReader();
+      if (done) return;
+      if (!read) { msg.textContent = "Сканер не загрузился. " + hint; return; }
+      msg.textContent = "Наведите камеру на QR на часах.";
+      const tick = async () => {
+        if (done) return;
+        try {
+          for (const t of await read(v)) {
+            const code = watchCodeOf(t);
+            if (code) return claimWatch(code);
+            msg.textContent = "Это не QR часов. Наведите на QR на экране часов.";
+          }
+        } catch (e) {}
+        timer = setTimeout(tick, 250);
+      };
+      tick();
+    }, (e) => {
+      msg.textContent = (e && e.name === "NotAllowedError"
+        ? "Камера запрещена для этого сайта. Разрешите её: замок слева от адреса → «Камера» → «Разрешить». Или: "
+        : "Камера не включилась. ") + hint;
     });
   });
 });
