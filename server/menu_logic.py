@@ -874,6 +874,28 @@ class Assistant:
                      join_names([d.name[:1].lower() + d.name[1:] for d in pick]) +
                      ". Можно собрать и ассорти из антипасти. Что предложить?")
                 return Reply("recommend", t, [], [d.id for d in pick])
+        # «не знаю, посоветуй что-нибудь»: как официант — сначала один вопрос, потом одно-два блюда (заход 1)
+        adv = state.pop("advise", None)
+        if pending == "advise" and adv is not None and toks:
+            r = self.advise_reply(toks, adv, state)
+            if r:
+                return r
+        prev = [self.by_id[i] for i in state.get("suggested", []) if i in self.by_id]
+        if prev and has_word(toks, "еще") and has_word(toks, "посовет", "предлож", "есть", "вариант") and \
+                len(toks) <= 6 and not self.match_categories(toks) and not self.is_drink(prev[0]):
+            # «а что ещё посоветуете?» после двух салатов — другие салаты, а не случайные хиты (заход 2)
+            cats = {d.category for d in prev}
+            rest = [d for d in self.dishes if d.category in cats and d.available and d.id not in {x.id for x in prev}
+                    and not self.allergy_hits(d, state)]
+            if rest:
+                r = self.suggest(rest, state, "Ещё советую", 3, rotate=False)
+                if r:
+                    r.text = r.text.replace(" Про любое расскажу подробнее.", " Что выберете?")
+                    state["pending"] = "take_order"
+                    state["order_list"] = True
+                    return r
+        if self.wants_advice(toks, pending):
+            return self.advise_start(toks, state)
         # шаги официанта: «бывали у нас?», «что подать первым?», «к стейку бокал вина?», «десерт перед счётом?»
         offer_id = state.pop("offer", None)
         bill_text = state.pop("bill_text", None)
@@ -2480,6 +2502,87 @@ class Assistant:
         ordered.append(d)
         return Reply("order", f"Хорошо, передала официанту: {what}." + self.next_offer(last, ordered, state),
                      [act], [d.id])
+
+    ADVISE_MAIN = ("плотн", "сыт", "голод", "поесть", "горяч", "основн", "обед", "ужин", "наесть", "сытн")
+    ADVISE_LIGHT = ("перекус", "легк", "легон", "немного", "небольш", "закус", "салат", "чуть")
+    ADVISE_KIND = (("мясо", ("мяс", "говяд", "свин", "стейк", "барани")), ("птица", ("птиц", "куриц", "курочк", "индейк")),
+                   ("рыба", ("рыб", "лосос")), ("морепродукты", ("морепрод", "кревет", "кальмар", "мидии")),
+                   ("без мяса", ("овощ", "вегет", "без мяса", "постн")))
+
+    def wants_advice(self, toks, pending):
+        """«Посоветуй что-нибудь», «не знаю, что взять» — без раздела, блюда и признака."""
+        if not toks or len(toks) > 12:
+            return False
+        joined = " ".join(toks)
+        ask = has_word(toks, "посовет", "порекоменд", "предлож", "подскаж") or \
+            (("не знаю" in joined or "не могу выбрать" in joined) and (pending == "take_order" or
+                                                                       has_word(toks, "заказ", "взять", "выбрать")))
+        if not ask or has_word(toks, "еще", "ребен", "дет", "вин", "пить", "напит", "пиво", "пива", "коктейл", "бар", "десерт", "сладк",
+                                    "кофе", "чай", "аллерг", *self.ADVISE_MAIN, *self.ADVISE_LIGHT,
+                                    *[w for _, ws in self.ADVISE_KIND for w in ws]):
+            return False
+        return not self.match_categories(toks) and \
+            not self.best_dishes([t for t in toks if len(t) >= 4 and t not in STOP and
+                                  not starts(t, "посовет", "порекоменд", "предлож", "подскаж", "знаю", "нибудь")])
+
+    def advise_start(self, toks, state):
+        state["pending"] = "advise"
+        state["advise"] = {}
+        return Reply("advise", "С удовольствием подскажу. Вы хотите поесть плотно или скорее перекусить?")
+
+    def advise_reply(self, toks, adv, state):
+        """Ответы на «плотно или перекусить?» и «мясо, птицу или рыбу?». None — гость сказал другое."""
+        was = dict(adv)
+        if has_word(toks, *self.ADVISE_MAIN):
+            adv["size"] = "main"
+        elif has_word(toks, *self.ADVISE_LIGHT):
+            adv["size"] = "light"
+        kind = next((k for k, ws in self.ADVISE_KIND if has_word(toks, *ws)), None)
+        if kind:
+            adv["kind"] = kind
+            adv.setdefault("size", "main" if kind != "без мяса" else adv.get("size", "main"))
+        if has_word(toks, "салат"):
+            adv["cat"] = "салат"
+        elif has_word(toks, "закуск"):
+            adv["cat"] = "закуск"
+        if has_word(toks, "любо", "равно", "неважн", "всё", "все", "сама", "удивит"):
+            adv.setdefault("size", "main")
+            adv.setdefault("kind", "any")
+            adv.setdefault("cat", "any")
+        if (not adv.get("size") and not kind) or adv == was:
+            return None
+        if adv["size"] == "main" and not adv.get("kind"):
+            state["pending"], state["advise"] = "advise", adv
+            return Reply("advise", "Вам мясо, птицу или рыбу?")
+        if adv["size"] == "light" and not adv.get("cat"):
+            state["pending"], state["advise"] = "advise", adv
+            return Reply("advise", "Хорошо. Вам салат или горячую закуску?")
+        food = [d for d in self.dishes if d.available and not self.is_drink(d) and d.category != WINE_CATEGORY and
+                not self.allergy_hits(d, state)]
+        if adv["size"] == "main":
+            sel = [d for d in food if self.course(d) == "main"]
+            order = ("Блюдо на огне", "Пасты")
+            sel.sort(key=lambda d: order.index(d.category) if d.category in order else len(order))
+        else:
+            c = adv.get("cat")
+            sel = [d for d in food if (c == "салат" and "салат" in d.category.lower()) or
+                   (c == "закуск" and "закуск" in d.category.lower()) or
+                   (c == "any" and self.course(d) == "start")]
+        k = adv.get("kind")
+        if k and k != "any":
+            if k == "птица":
+                pick = [d for d in sel if {"курица", "индейка"} & set(self.facets(d))]
+            else:
+                pick = [d for d in sel if k in self.coarse(d)]
+            sel = pick or sel
+        sel = sel[:6]
+        r = self.suggest(sel, state, "Тогда советую", 2, rotate=False)
+        if not r:
+            return None
+        r.text = r.text.replace(" Про любое расскажу подробнее.", " Что выберете?")
+        state["pending"] = "take_order"
+        state["order_list"] = True
+        return r
 
     WINE_COLORS = {"красн": "красное", "бел": "белое", "розов": "розовое", "игрист": "игристое"}
 
