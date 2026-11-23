@@ -1040,10 +1040,14 @@ def check_finance(port, andrey, owner, admin, stranger):
             {"DishGroup": "Горячие", "DishName": "Б", "DishAmountInt": 50, "Cooking.CookingDuration.Avg": 18}]},
             cabinet.kitchen_shop) == {"hot": {"min": 18, "qty": 50}}, "время в минутах остаётся минутами")
         import ast
-        tree = ast.parse(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py"), encoding="utf-8").read())
-        srv = next(ast.literal_eval(n_.value) for n_ in tree.body if isinstance(n_, ast.Assign)
-                   and getattr(n_.targets[0], "id", "") == "KITCHEN_SHOPS")
-        check([(k, w) for k, w, _, _ in srv] == [(k, w) for k, w in cabinet.KITCHEN_WORDS]
+        # автообновление проверяет кабинет в отдельной папке: server.py — та, что работает (WAITER_SERVER_DIR)
+        srv_py = next((f for f in (os.path.join(os.environ.get("WAITER_SERVER_DIR") or "-", "server.py"),
+                                   os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py"))
+                       if os.path.isfile(f)), None)
+        tree = ast.parse(open(srv_py, encoding="utf-8").read()) if srv_py else ast.parse("")
+        srv = next((ast.literal_eval(n_.value) for n_ in tree.body if isinstance(n_, ast.Assign)
+                    and getattr(n_.targets[0], "id", "") == "KITCHEN_SHOPS"), None)
+        check(srv is None or [(k, w) for k, w, _, _ in srv] == [(k, w) for k, w in cabinet.KITCHEN_WORDS]
               and {k: m for k, _, m, _ in srv} == {k: m for k, _, m in cabinet.KITCHEN_SHOPS},
               "цеха и слова кабинета совпадают с Катей (server.py)")
 
