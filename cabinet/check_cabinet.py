@@ -750,6 +750,14 @@ class FakeFinanceIiko:
             return ok({"data": special})
         if body["groupByRowFields"] == finance.PAY_FIELDS:
             return ok({"data": self.staff()["pay"]})
+        if body["reportType"] == "SALES" and "Cooking.CookingDuration.Avg" in body["aggregateFields"] and "DishName" in body["groupByRowFields"]:
+            # время готовки по блюдам (секунды): салаты ~9 мин, горячее ~22 мин, десертов мало, у бара времени нет
+            return ok({"data": [
+                {"DishGroup": "Салаты", "DishName": "Тестовый салат", "DishAmountInt": 40, "Cooking.CookingDuration.Avg": 500},
+                {"DishGroup": "Холодные закуски", "DishName": "Тестовая нарезка", "DishAmountInt": 20, "Cooking.CookingDuration.Avg": 600},
+                {"DishGroup": "Горячие блюда", "DishName": "Тестовое рагу", "DishAmountInt": 100, "Cooking.CookingDuration.Avg": 1320},
+                {"DishGroup": "Десерты", "DishName": "Тестовый торт", "DishAmountInt": 5, "Cooking.CookingDuration.Avg": 300},
+                {"DishGroup": "Напитки", "DishName": "Тестовый морс", "DishAmountInt": 80, "Cooking.CookingDuration.Avg": None}]})
         if body["reportType"] == "SALES" and body["groupByRowFields"][0] in finance.MENU_GROUP_FIELDS:
             return ok({"data": self.menu(body["filters"]["OpenDate.Typed"]["from"] >= "2026-10-01")})
         if body["reportType"] == "SALES" and body["groupByRowFields"][0] == "OpenDate.Typed":
@@ -1011,6 +1019,33 @@ def check_finance(port, andrey, owner, admin, stranger):
                                   dt.date(2026, 10, 1), dt.date(2026, 10, 1))
         check(bare["places"][0]["name"] == "Без цеха" and bare["places"][0]["food"] is None and bare["advice"] == [],
               "нет себестоимости и цехов на сервере — отчёт без них, без ложных советов")
+
+        print("  Время кухни из iiko")
+        rid_k = owner.call("GET", "me")[1]["restaurants"][0]["id"]
+        store.update_restaurant(rid_k, {"kitchen_norms": json.dumps({"hot": 25, "bar": 7})})
+        n = len(fake.calls)
+        st, kn = andrey.call("POST", "r/%d/kitchen_iiko" % rid_k, {})
+        saved = json.loads(store.restaurant(rid_k)["kitchen_norms"])
+        check(st == 200 and {x["key"]: x["min"] for x in kn["shops"]} == {"cold": 9, "hot": 22} and saved == {"hot": 22, "cold": 9, "bar": 7},
+              "нормы цехов: среднее из iiko (секунды в минуты, по порциям), цех без данных или с малым числом порций — прежняя норма")
+        check("Десерты" in kn["missing"] and "Бар" in kn["missing"], "цеха без данных названы")
+        check(all(finance.ALLOWED.get(p) == m for m, p in fake.calls[n:]) and fake.calls[n:].count(("GET", "/auth")) == 1,
+              "время кухни: один вход и только чтение")
+        st, _ = owner.call("POST", "r/%d/kitchen_iiko" % rid_k, {})
+        check(st == 404, "время кухни из iiko — только владельцу финансов")
+        check(finance.cook_norms_of({"field": "Cooking.CookingDuration.Avg", "group": "DishGroup", "rows": [
+            {"DishGroup": "Салаты", "DishName": "А", "DishAmountInt": 50, "Cooking.CookingDuration.Avg": "0:11:30"}]},
+            cabinet.kitchen_shop) == {"cold": {"min": 12, "qty": 50}}, "время строкой «Ч:ММ:СС» тоже читается")
+        check(finance.cook_norms_of({"field": "Cooking.CookingDuration.Avg", "group": "DishGroup", "rows": [
+            {"DishGroup": "Горячие", "DishName": "Б", "DishAmountInt": 50, "Cooking.CookingDuration.Avg": 18}]},
+            cabinet.kitchen_shop) == {"hot": {"min": 18, "qty": 50}}, "время в минутах остаётся минутами")
+        import ast
+        tree = ast.parse(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "server", "server.py"), encoding="utf-8").read())
+        srv = next(ast.literal_eval(n_.value) for n_ in tree.body if isinstance(n_, ast.Assign)
+                   and getattr(n_.targets[0], "id", "") == "KITCHEN_SHOPS")
+        check([(k, w) for k, w, _, _ in srv] == [(k, w) for k, w in cabinet.KITCHEN_WORDS]
+              and {k: m for k, _, m, _ in srv} == {k: m for k, _, m in cabinet.KITCHEN_SHOPS},
+              "цеха и слова кабинета совпадают с Катей (server.py)")
 
         print("  Явки и зарплата")
         n = len(fake.calls)

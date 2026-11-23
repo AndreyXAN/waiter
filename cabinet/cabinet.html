@@ -1050,9 +1050,23 @@ async function settings(pane) {
     <h2 style="margin-top:8px">Время кухни, минут</h2>
     <p class="muted">По этим нормам Катя отвечает гостю «когда будет готово»: от отправки блюда на кухню, с поправкой на загрузку цеха. Пустое поле — стандартная норма.</p>
     <div class="row" style="flex-wrap:wrap">${(r.kitchen_shops || []).map(c => `<label>${esc(c.label)}<input name="norm_${c.key}" inputmode="numeric" maxlength="3" placeholder="${c.default}" value="${(r.kitchen_norms || {})[c.key] !== c.default ? esc(String((r.kitchen_norms || {})[c.key] ?? "")) : ""}"></label>`).join("")}</div>
+    ${me.kitchen_iiko ? `<button type="button" id="kiiko">Взять среднее время из iiko</button><p class="muted" id="kiiko_t">Среднее время готовки по каждому цеху за последние 60 дней из отчётов iiko. Цех без данных сохранит свою норму.</p>` : ""}
     <button class="primary">Сохранить</button>
     <p class="muted">Сеть и пароль светильник получает при привязке к столу. Сменили пароль Wi‑Fi — сохраните новый здесь и привяжите светильники заново.</p>
     <p class="muted">Имя помощника и приветствие при посадке гостей Катя берёт отсюда (обновляются за несколько секунд). Голос пока общий для всех ресторанов.</p></form></div>`;
+  const ki = document.getElementById("kiiko");
+  if (ki) ki.onclick = async () => {
+    ki.disabled = true; document.getElementById("kiiko_t").textContent = "Считаю по отчётам iiko…";
+    try {
+      const res = await api("POST", R() + "/kitchen_iiko", {});
+      cur = await api("GET", R());
+      const fresh = cur.restaurant;
+      for (const c of fresh.kitchen_shops || []) { const inp = document.querySelector(`[name="norm_${c.key}"]`); if (inp) inp.value = fresh.kitchen_norms[c.key] !== c.default ? fresh.kitchen_norms[c.key] : ""; }
+      document.getElementById("kiiko_t").textContent = "Из iiko за " + res.days + " дней: " + res.shops.map(x => x.label + " — " + x.min + " мин").join("; ") + "." + (res.missing.length ? " Без данных, норма прежняя: " + res.missing.join(", ") + "." : "") + " Уже сохранено.";
+      toast("Время кухни взято из iiko");
+    } catch (e) { document.getElementById("kiiko_t").textContent = ""; fail(e); }
+    ki.disabled = false;
+  };
   document.getElementById("sf").onsubmit = async ev => {
     ev.preventDefault();
     try { await api("PUT", R(), fdata(ev.target)); me = await api("GET", "me"); toast("Сохранено"); reload(); } catch (e) { fail(e); }
