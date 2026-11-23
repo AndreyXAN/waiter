@@ -209,8 +209,19 @@ def norm_name(name):
 
 def public_restaurant(r, role):
     # пароль Wi-Fi наружу не отдаём: только есть он или нет (сам пароль уходит светильнику при привязке)
+    try:
+        norms = json.loads(r.get("kitchen_norms") or "{}")
+    except ValueError:
+        norms = {}
     return {k: r[k] for k in ("id", "name", "address", "hours", "assistant", "greeting", "voice")} | \
-        {"role": role, "wifi_ssid": r.get("wifi_ssid") or "", "wifi_pass_set": bool(r.get("wifi_pass"))}
+        {"role": role, "wifi_ssid": r.get("wifi_ssid") or "", "wifi_pass_set": bool(r.get("wifi_pass")),
+         "kitchen_norms": {k: norms.get(k) or m for k, _, m in KITCHEN_SHOPS}, "kitchen_shops":
+             [{"key": k, "label": lab, "default": m} for k, lab, m in KITCHEN_SHOPS]}
+
+
+# цеха кухни и стандартные нормы, минут (те же ключи, что в server.py KITCHEN_SHOPS): Катя считает «когда будет готово»
+KITCHEN_SHOPS = (("cold", "Холодный цех (салаты, холодные закуски)", 12), ("hot", "Горячий цех", 20),
+                 ("pizza", "Пицца", 15), ("sushi", "Роллы и суши", 15), ("pastry", "Десерты", 10), ("bar", "Бар", 5))
 
 
 # Кабинет как приложение на телефоне (PWA): значок на экране, без рамки браузера. Значки — те же, что
@@ -596,6 +607,15 @@ class Handler(BaseHTTPRequestHandler):
                     fields["wifi_pass"] = pw
                 if body.get("wifi_open"):     # сеть без пароля
                     fields["wifi_pass"] = ""
+                if any(("norm_" + k) in body for k, _, _ in KITCHEN_SHOPS):
+                    norms = {}
+                    for k, lab, m in KITCHEN_SHOPS:
+                        v = str(body.get("norm_" + k, "")).strip()
+                        if v:
+                            need(v.isdigit() and 1 <= int(v) <= 180, f"{lab}: минуты от 1 до 180.")
+                            if int(v) != m:
+                                norms[k] = int(v)
+                    fields["kitchen_norms"] = json.dumps(norms)
                 store.update_restaurant(rid, fields)
                 return self.send(HTTPStatus.OK, {"ok": True})
 

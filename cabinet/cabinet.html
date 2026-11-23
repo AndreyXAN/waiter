@@ -1047,6 +1047,9 @@ async function settings(pane) {
     <div class="row"><label>Сеть (2,4 ГГц)<input name="wifi_ssid" maxlength="32" autocomplete="off" value="${esc(r.wifi_ssid)}"></label>
     <label>Пароль<input name="wifi_pass" type="password" maxlength="63" autocomplete="new-password" placeholder="${r.wifi_pass_set ? "сохранён, оставьте пустым" : ""}"></label></div>
     <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" name="wifi_open" style="width:auto"> Сеть без пароля</label>
+    <h2 style="margin-top:8px">Время кухни, минут</h2>
+    <p class="muted">По этим нормам Катя отвечает гостю «когда будет готово»: от отправки блюда на кухню, с поправкой на загрузку цеха. Пустое поле — стандартная норма.</p>
+    <div class="row" style="flex-wrap:wrap">${(r.kitchen_shops || []).map(c => `<label>${esc(c.label)}<input name="norm_${c.key}" inputmode="numeric" maxlength="3" placeholder="${c.default}" value="${(r.kitchen_norms || {})[c.key] !== c.default ? esc(String((r.kitchen_norms || {})[c.key] ?? "")) : ""}"></label>`).join("")}</div>
     <button class="primary">Сохранить</button>
     <p class="muted">Сеть и пароль светильник получает при привязке к столу. Сменили пароль Wi‑Fi — сохраните новый здесь и привяжите светильники заново.</p>
     <p class="muted">Имя помощника и приветствие при посадке гостей Катя берёт отсюда (обновляются за несколько секунд). Голос пока общий для всех ресторанов.</p></form></div>`;

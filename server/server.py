@@ -1867,6 +1867,43 @@ def cook_minutes(group, name):
     return next((m for w, m in COOK_MIN if w in t), COOK_DEFAULT_MIN)
 
 
+# цеха кухни (решение Андрея 23.11.2026): у цеха своя норма (стандартные средние, правятся в кабинете → Настройки),
+# плюс поправка на загрузку цеха: позиции всех столов, ушедшие на кухню раньше и ещё не готовые. Гостю — только время.
+# (ключ, слова в группе/названии блюда iiko, норма минут, сколько позиций цех ведёт параллельно)
+KITCHEN_SHOPS = (("bar", ("напит", "чай", "кофе", "коктейл", "бар", "лимонад", "сок", "вино", "пиво", "фреш", "настойк",
+                          "виски", "водк", "коньяк", "ром", "джин", "текил", "вермут", "ликер", "биттер", "газиров"), 5, 6),
+                 ("pastry", ("десерт", "морожен", "джелато", "торт", "чизкейк", "тирамису"), 10, 4),
+                 ("sushi", ("ролл", "суши", "сашими", "сет", "гункан"), 15, 3),
+                 ("pizza", ("пицц", "кальцоне"), 15, 4),
+                 ("cold", ("салат", "холодн", "антипаст", "тар-тар", "тартар", "карпаччо"), 12, 4),
+                 ("hot", (), 20, 6))
+KITCHEN_DEFAULT = {k: m for k, _, m, _ in KITCHEN_SHOPS}
+
+
+def kitchen_shop(group, name):
+    t = f"{group} {name}".lower().replace("ё", "е")
+    return next((k for k, words, _, _ in KITCHEN_SHOPS if any(w in t for w in words)), "hot")
+
+
+def kitchen_norms(rid):
+    """Нормы цехов ресторана: из кабинета (Настройки → Время кухни), иначе стандартные."""
+    norms = dict(KITCHEN_DEFAULT)
+    try:
+        saved = json.loads((cabinet.restaurant(rid) or {}).get("kitchen_norms") or "{}") if rid is not None else {}
+    except (ValueError, TypeError, AttributeError):
+        saved = {}
+    for k, v in (saved or {}).items():
+        if k in norms and isinstance(v, (int, float)) and 1 <= v <= 180:
+            norms[k] = int(v)
+    return norms
+
+
+def kitchen_extra(shop, norm, ahead):
+    """Сколько минут добавить, если в цехе до нас больше позиций, чем он готовит одновременно."""
+    cap = next((c for k, _, _, c in KITCHEN_SHOPS if k == shop), 4)
+    return min(2 * norm, int(round(max(0, ahead - cap) * norm / cap)))
+
+
 def minutes_word(n):
     return "минут" if 11 <= n % 100 <= 14 else {1: "минуту", 2: "минуты", 3: "минуты", 4: "минуты"}.get(n % 10, "минут")
 
@@ -1887,6 +1924,24 @@ def iiko_wait_text(rid, number, now=None):
         return None
     group = {d["id"]: d.get("group") or "" for d in dishes}
     now = now or datetime.datetime.now()
+    norms = kitchen_norms(rid)
+
+    def sent_at(it):
+        try:
+            return datetime.datetime.strptime(it["printed"][:19], "%Y-%m-%d %H:%M:%S") if it["printed"] else None
+        except ValueError:
+            return None
+
+    # загрузка цехов: позиции всех открытых столов ресторана, ушедшие на кухню и ещё не готовые
+    try:
+        everyone = IIKO.table_orders(org, list(cabinet.iiko_tables(rid).values())) or orders
+    except iiko.IikoError:
+        everyone = orders
+    queue = []
+    for it in [it for o in everyone for it in o["items"]]:
+        at = sent_at(it)
+        if at and it["status"] not in ("CookingCompleted", "Served") and 0 <= (now - at).total_seconds() < 3 * 3600:
+            queue.append((kitchen_shop(group.get(it["product_id"], ""), it["name"]), at, it["amount"] or 1))
     parts, served = [], 0
     for it in [it for o in orders for it in o["items"]]:
         name = f"«{it['name']}»"
@@ -1903,7 +1958,9 @@ def iiko_wait_text(rid, number, now=None):
         if not sent:
             parts.append(f"{name} официант ещё не отправил на кухню")
             continue
-        norm = cook_minutes(group.get(it["product_id"], ""), it["name"]) + SERVE_MIN
+        shop = kitchen_shop(group.get(it["product_id"], ""), it["name"])
+        ahead = sum(int(q) for sh, at, q in queue if sh == shop and at < sent)
+        norm = norms[shop] + kitchen_extra(shop, norms[shop], ahead) + SERVE_MIN
         passed = (now - sent).total_seconds() / 60
         if passed < -5 or passed > 600:       # часы кассы и сервера разошлись: говорим только норму
             parts.append(f"{name} обычно готовят около {norm} {minutes_word(norm)}")

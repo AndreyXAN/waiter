@@ -208,6 +208,8 @@ class Store:
         if "wifi_ssid" not in cols:     # Wi-Fi ресторана: его получает светильник при привязке
             self.db.execute("ALTER TABLE restaurants ADD COLUMN wifi_ssid TEXT NOT NULL DEFAULT ''")
             self.db.execute("ALTER TABLE restaurants ADD COLUMN wifi_pass TEXT NOT NULL DEFAULT ''")
+        if "kitchen_norms" not in cols:  # нормы цехов (минуты, JSON): Катя отвечает «когда будет готово?»
+            self.db.execute("ALTER TABLE restaurants ADD COLUMN kitchen_norms TEXT NOT NULL DEFAULT ''")
 
     # ---------------------------------------------------------------- общее
 
@@ -345,7 +347,7 @@ class Store:
         return self.run("INSERT INTO restaurants (name, created) VALUES (?, ?)", name.strip(), now())
 
     def update_restaurant(self, rid, fields):
-        allowed = ("name", "address", "hours", "assistant", "greeting", "voice", "wifi_ssid", "wifi_pass")
+        allowed = ("name", "address", "hours", "assistant", "greeting", "voice", "wifi_ssid", "wifi_pass", "kitchen_norms")
         sets = [(k, str(v).strip()) for k, v in fields.items() if k in allowed]
         if sets:
             self.run("UPDATE restaurants SET %s WHERE id = ?" % ", ".join(k + " = ?" for k, _ in sets),
