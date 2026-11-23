@@ -3263,7 +3263,7 @@ DEV_LOG_KEEP = 500                                     # столько посл
 DEV_CMD_RE = re.compile(r"^/(status|tone|touch|say|fw|ota|stop|reboot|mic( \d{1,3})?|vol \d{1,3}"
                         r"|sens \d(\.\d{1,3})?|micshift \d{1,2}|speechdb( \d{1,2}(\.\d)?)?|selftest|noise|autovol (on|off)|volmin \d{1,3}"
                         r"|touchcal|led( \d{1,3}( \d{1,3})?)?|micsd \d{1,2}|calib|autotest|fx (on|off)"
-                        r"|light( (up|down|on|off|\d{1,3}))?"
+                        r"|light( (up|down|on|off|\d{1,3}))?|knock( (on|off|1|2|step \d{1,2}|min \d{4,5}))?"
                         r"|noiseq -?\d{1,3}(\.\d)? -?\d{1,3}(\.\d)?)$")
 dev_info = {}        # номер стола -> {"online", "seen", "status", "status_at", "log": deque[(n, время, строка)], "n"}
 admins = set()       # открытые страницы «Платы»
