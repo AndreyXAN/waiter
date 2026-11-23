@@ -205,14 +205,19 @@ CHAT_PAUSE_S = 3600      # модель сказала «кончились то
 CHAT_ECO_ALWAYS = {"cart_order", "order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
                    "about", "sound_check", "tech", "venue", "no_drinks", "service",
-                   "complaint", "relay_ask", "tips", "modify", "menu_overview", "choose"}
+                   "complaint", "relay_ask", "tips", "modify", "menu_overview", "choose",
+                   "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
 # свободный разговор (ключи free*): модель ведёт разговор сама, правила оформляют заказ и проверяют аллергены;
 # эти ответы правил остаются как есть, модель не зовём
 FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
-             "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat"}
+             "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat",
+             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix"}
+# шаги официанта, которые ведут правила (заходы Андрея 23.11.2026): «Всё верно?», «что подать первым?»,
+# «к стейку бокал вина?», «десерт перед счётом?» — ответ гостя на них разбирают правила, а не модель
+WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome"}
 # о блюде Катя рассказывает своими словами на основе «Подачи» и состава, а не дословно (просьба Андрея 23.11.2026)
 FREE_OWN_WORDS = {"story", "dish_info"}
 FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
@@ -445,7 +450,10 @@ def is_repeat(text):
     """«Повтори», «что ты сказала?», «не расслышал» — просьба повторить прошлый ответ."""
     t = " ".join(words(text))
     w = t.split()
+    # «с мясом, с каким ты сказала?», «какие ты назвала?» (журнал светильника 23.11)
+    said = re.search(r"\b(как\w*|что|чего) (ты|вы) (сказал|назвал|говорил|предлагал|советовал)", t)
     return any(x.startswith("повтор") for x in w) or "что ты сказал" in t or "что вы сказал" in t or \
+        (said and len(w) <= 8) or \
         ("расслыш" in t and len(w) <= 5) or (t in ("что", "а что", "чего", "не понял", "не поняла", "еще раз"))
 
 
@@ -1943,13 +1951,23 @@ def guest_welcome():
     """Приветствие новых гостей, когда официанта ещё нет: Катя уже позвала его и предлагает рассказать о блюдах."""
     v = current_brain().venue
     place = f" в {v['name']}" if v.get("name") else ""
-    t = (f"Здравствуйте! Добро пожаловать{place}. Меня зовут {v.get('assistant') or 'Катя'}. "
-         "Я уже позвала официанта, он скоро подойдёт.")
+    t = (f"Здравствуйте! Добро пожаловать{place}. Меня зовут {v.get('assistant') or 'Катя'}, "
+         "официант уже идёт к вам.")
     sp = v.get("specials") or []
     if sp:
-        t += " А пока расскажу: сегодня у нас " + ("спецпредложение: " if len(sp) == 1 else "спецпредложения: ") + \
+        t += " Сегодня у нас " + ("спецпредложение: " if len(sp) == 1 else "спецпредложения: ") + \
             "; ".join(sp) + "."
-    return t + " Могу рассказать о любом блюде из меню. Что вам подсказать?"
+    # как официант (заход 1): «бывали у нас?», дальше — напиток; ответ гостя разбирают правила (pending welcome)
+    return t + " Вы у нас раньше бывали?"
+
+
+def welcome_table(table):
+    """Поздороваться с новыми гостями и ждать ответа на «Вы у нас раньше бывали?»."""
+    sess = sessions.get(table)
+    sess["state"]["pending"] = "welcome"
+    sess["last_ts"] = time.time()
+    sessions.save()
+    return guest_welcome()
 
 
 async def guests_arrived(table):
@@ -2671,6 +2689,9 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
              {it["dish_id"] for it in (state.get("pending_order") or {}).get("items", [])})):
         return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     po = before.get("pending_order")
+    if (po and not po.get("queue")) or before.get("pending") in WAITER_STEPS:
+        if reply.intent not in ("out_of_scope", "unclear", "clarify", "not_in_menu"):
+            return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     po_ids = {it["dish_id"] for it in po["items"]} if po else set()
     other_dish = any(d.id not in po_ids for d, _ in bot.match_dishes(toks)[:1])
     # короткий ответ на вопрос правил («средняя», «да», «нет») — правила знают, что спрашивали
@@ -2715,7 +2736,7 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
         if act:
             actions.append(act)
             head.append(phrase + " Детали уточнит официант.")
-    elif po:
+    elif po and po.get("queue"):
         i, k = po["queue"][0]
         if bot.match_choice(toks, bot.by_id[po["items"][i]["dish_id"]].options[k][1]) is not None:
             # «средняя, и вина к нему посоветуйте»: ответ на уточнение уже разобрали правила
@@ -2799,7 +2820,9 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
             tail += warn
             actions += r.actions
         elif r.intent == "order_clarify":
-            tail.append(r.text)   # «Прожарка: ...?» — вопрос в конце
+            # «Прожарка: ...?» или «Цезарь и капучино. Всё верно?» — вопрос в конце; повтор заказа — только последний
+            tail = [x for x in tail if "Всё верно?" not in x]
+            tail.append(r.text)
             actions += r.actions
         else:
             notes.append(f"правила не заказали {d.name}: {r.intent}")
@@ -3450,6 +3473,13 @@ async def handle(ws, path=None):
                     test_tables.add(t_test)
                     if msg.get("new"):
                         sessions.reset(t_test)
+                    if str(msg.get("text", "")).strip() == "/гости":
+                        # проверка встречи новых гостей без светильника
+                        sessions.reset(t_test)
+                        await send_json(ws, {"type": "reply", "heard": "", "intent": "welcome",
+                                             "text": welcome_table(t_test)})
+                        await send_json(ws, {"type": "test_done", "via": "welcome"})
+                        continue
                     await reply_to(ws, t_test, str(msg.get("text", ""))[:300], 0, src="test",
                                    dry=True, tts=bool(msg.get("tts")), chat=str(msg.get("chat") or "")[:10])
                 elif kind == "voice_sample":
@@ -3480,7 +3510,7 @@ async def handle(ws, path=None):
                                          "message": "на сервере не задан YC_API_KEY: распознавание речи недоступно"})
                     continue
                 if msg.get("greet") and not msg.get("followup"):
-                    await speak(ws, guest_welcome() if new_guests else GREETING)
+                    await speak(ws, welcome_table(table) if new_guests else GREETING)
                     await send_json(ws, {"type": "greeting_done"})
                 queue = asyncio.Queue()
                 rx["bytes"] = 0
