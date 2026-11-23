@@ -205,7 +205,7 @@ CHAT_PAUSE_S = 3600      # модель сказала «кончились то
 CHAT_ECO_ALWAYS = {"cart_order", "order", "order_cancel", "order_dup", "order_clarify", "orders", "call_waiter", "bill", "bill_offer",
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
                    "about", "sound_check", "tech", "venue", "no_drinks", "service",
-                   "complaint", "relay_ask", "tips", "modify"}
+                   "complaint", "relay_ask", "tips", "modify", "menu_overview", "choose"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
@@ -213,6 +213,8 @@ CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cookin
 # эти ответы правил остаются как есть, модель не зовём
 FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
              "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat"}
+# о блюде Катя рассказывает своими словами на основе «Подачи» и состава, а не дословно (просьба Андрея 23.11.2026)
+FREE_OWN_WORDS = {"story", "dish_info"}
 FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
 # Катя ничего не делает сама и не знает того, чего нет в меню
 FREE_BANNED = ("уточню", "сообщу", "добавим", "добавлю", "сделаем", "передам", "скажу официант", "предупрежу", "организуем", "будут готов", "будет готов",
@@ -2519,9 +2521,6 @@ async def chat_step(heard, reply, state, before, sess, model_key):
         return reply, via, usage
     if do == "say" and getattr(reply, "numbered", False):
         return reply, via + "_kept", usage   # «Первое — … Второе — …»: модель сливает список в одну строку
-    if do == "say" and getattr(reply, "verbatim", False) and \
-            not named_dishes(heard) - set(getattr(reply, "dish_ids", None) or []):
-        return reply, via + "_kept", usage   # фраза из «Подачи» дословно (кроме «между рибаем и мачете»)
     if do == "say":
         text = trim_spoken(" ".join(str(res.get("text", "")).replace("«", "").replace("»", "").split()))
         why = check_chat(heard, reply.text, cards, text, [d.name for d in bot.dishes] + bot.categories,
@@ -2666,7 +2665,7 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
         not has_word(toks, "кстати", "также", "тоже", "потом", "но") and not (set(toks) & {"и", "а", "или"})
     said = named_dishes(heard)
     if simple and said and not before.get("pending_order") and (
-            (reply.intent in CHAT_ECO_DISH and named_dish(heard, reply)) or
+            (reply.intent in CHAT_ECO_DISH - FREE_OWN_WORDS and named_dish(heard, reply)) or
             (reply.intent in ("order", "order_clarify") and said <= {it.get("dish_id") for a in reply.actions
                                                                     for it in a.get("items") or []} |
              {it["dish_id"] for it in (state.get("pending_order") or {}).get("items", [])})):
@@ -3051,8 +3050,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     # языковая модель 2: ответ о блюде рассказываем, как живой официант
     if usage is not None:
         pass    # разговорная схема: один вызов модели на фразу
-    elif getattr(reply, "verbatim", False):
-        pass    # готовая фраза ресторана из меню («Подача»): говорим как написано, без пересказа моделью
+    elif getattr(reply, "numbered", False):
+        pass    # перечисление по номерам и вопрос «с чем вам?»: модель сливает в строку, говорим как есть
     elif llm and LLM_WAITER and reply.intent in WAITER_INTENTS and getattr(reply, "dish_ids", None) and \
             "нет в наличии" not in reply.text and "аллерг" not in reply.text:   # важное говорим дословно
         nice = await waiter_text(heard, reply)
