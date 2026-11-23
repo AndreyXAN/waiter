@@ -1267,7 +1267,7 @@ class Assistant:
             r = self.request_reply(f"хочу {dish.name}", tokens(f"хочу {dish.name}"), state)
             if r:
                 return self.remember(r, state, dish)
-        if request_mode:
+        if request_mode or (has_word(toks, "бокал", "бутыл") and not asks(toks)):
             # «хочу лимонад» (их семь), «бокал красного»: гость ещё не выбрал — называем два-три, а не первый попавшийся
             r = self.family_reply(toks, state)
             if r:
@@ -1959,6 +1959,7 @@ class Assistant:
         s = dish.story.strip()
         # «Наше фирменное: …», «Фирменный: …» — это слово Катя почти не говорит (заход 1, Андрей 23.11.2026)
         s = re.sub(r"^(наш[аеи]?\s+)?фирменн\w*(\s+блюдо)?\s*[:—–-]\s*", "", s, flags=re.I)
+        s = re.sub(r"\b(наш[аеи]?\s+)?фирменн\w*\s+", "", s, flags=re.I)
         s = s[:1].upper() + s[1:]
         if s and s[-1] not in ".!?":
             s += "."
@@ -2454,6 +2455,7 @@ class Assistant:
                 r = self.answer(f"Посоветуйте {color} вино", state)
                 if r and r.intent == "recommend":
                     state["pending"] = "take_order"
+                    state["order_list"] = True
                     return r
             if len(key) != 1:
                 return None
