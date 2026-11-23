@@ -263,7 +263,7 @@ async def run(port, keys):
     await wb.wait("waiter_init")
     last = None
     for _ in range(5):
-        await wb.send({"type": "watch_login", "pin": "00000"})      # такой PIN кабинет не выдаёт
+        await wb.send({"type": "watch_login", "pin": "0000"})      # такой ПИН кабинет не выдаёт
         last = await wb.wait("login_fail")
     check(last and last["left"] == 0 and last["wait"] > 0, "после 5 неверных PIN часы ждут")
     await wb.send({"type": "watch_login", "pin": keys[1]["pin"]})
@@ -272,6 +272,48 @@ async def run(port, keys):
     await d0.send({"type": "watch_login", "pin": keys[1]["pin"]})
     e = await d0.wait("error")
     check(e and e.get("where") == "auth", "плата не может входить по PIN")
+
+    # вход на часах по QR: часы показывают ссылку, телефон официанта её открывает, часы получают билет
+    await wt.send({"type": "watch_qr"})
+    qr = await wt.wait("watch_qr")
+    check(qr and "/waiter?watch=" in qr["url"], "часы без официанта получают QR со ссылкой на приложение")
+    code = (qr or {}).get("url", "=").split("=")[-1]
+    ph2 = await connect(port, keys[2]["waiter"])
+    await ph2.send({"type": "hello", "role": "waiter"})
+    await ph2.wait("waiter_init")
+    await ph2.send({"type": "watch_claim", "code": code})
+    c = await ph2.wait("watch_claim")
+    check(c and not c["ok"], "официант другого ресторана часы по QR не берёт")
+    ph = await connect(port, keys[1]["waiter"])
+    await ph.send({"type": "hello", "role": "waiter"})
+    await ph.wait("waiter_init")
+    await ph.send({"type": "watch_claim", "code": "chuzhoy-kod"})
+    c = await ph.wait("watch_claim")
+    check(c and not c["ok"], "выдуманный код QR не подходит")
+    await ph.send({"type": "watch_claim", "code": code})
+    c = await ph.wait("watch_claim")
+    t = await wt.wait("watch_ticket")
+    check(c and c["ok"] and t and t.get("ticket"), "телефон отсканировал QR — часы получили билет входа")
+    await wt.send({"type": "watch_login", "ticket": t["ticket"]})
+    ok = await wt.wait("login_ok")
+    check(ok and ok["name"] == "Офик 1", "часы вошли по QR от имени официанта с телефона")
+    await ph.send({"type": "watch_claim", "code": code})
+    c = await ph.wait("watch_claim")
+    check(c and not c["ok"], "код QR годится один раз")
+    wt2 = await connect(port, "wai-legacy")
+    await wt2.send({"type": "hello", "role": "waiter", "watch": "w1"})
+    await wt2.wait("waiter_init")
+    await wt2.send({"type": "watch_login", "ticket": t["ticket"]})
+    ok = await wt2.wait("login_ok")
+    check(ok and ok["name"] == "Офик 1", "после обрыва связи часы входят снова тем же билетом")
+    await wt2.send({"type": "watch_logout"})
+    await wt2.wait("logout_ok")
+    await wt2.send({"type": "watch_login", "ticket": t["ticket"]})
+    f = await wt2.wait("login_fail")
+    check(f and f.get("ticket"), "после «Сдать часы» билет больше не действует")
+    await wt2.send({"type": "watch_login", "ticket": "vydumanny-bilet"})
+    f = await wt2.wait("login_fail")
+    check(f and f.get("ticket"), "выдуманный билет не подходит")
 
 
 class FakeIiko(BaseHTTPRequestHandler):
@@ -339,6 +381,9 @@ async def run_iiko(port, keys, db):
     await w.send({"type": "app_set_pin", "pin": "1111"})
     r = await w.wait("app_set_pin")
     check(r and not r["ok"], "ПИН из одинаковых цифр не принимается")
+    await w.send({"type": "app_set_pin", "pin": "48261"})
+    r = await w.wait("app_set_pin")
+    check(r and not r["ok"], "ПИН не из 4 цифр не принимается")
     await w.send({"type": "app_set_pin", "pin": "4826"})
     r = await w.wait("app_set_pin")
     check(r and r["ok"], "официант задал себе ПИН: " + (r or {}).get("message", ""))

@@ -85,6 +85,8 @@ object Store {
     var waiter = ""          // кто вошёл на часах по PIN ("" — никто, часы ждут PIN)
     var loginMsg = ""        // ответ на последний PIN: «неверный PIN …», «подождите …»
     var loginBusy = false    // PIN отправлен, ждём ответа сервера
+    var qrUrl = ""           // ссылка для QR входа (официант сканирует её своим телефоном), "" — ещё не пришла
+    var qrAt = 0L            // когда пришла: код живёт 3 минуты, часы просят новый раньше
 
     private val main = Handler(Looper.getMainLooper())
     private val listeners = mutableSetOf<() -> Unit>()
@@ -115,7 +117,7 @@ class Prefs(ctx: Context) {
     var name: String
         get() = p.getString("name", "") ?: ""
         set(v) = p.edit().putString("name", v.trim()).apply()
-    // PIN хранится, только пока официант не сдал часы: чтобы после обрыва связи войти снова самим
+    // ПИН (или "t:" + билет входа по QR) хранится, только пока официант не сдал часы: чтобы после обрыва связи войти снова самим
     var pin: String
         get() = p.getString("pin", "") ?: ""
         set(v) = p.edit().putString("pin", v).apply()

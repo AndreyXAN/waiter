@@ -145,15 +145,18 @@ def new_waiter_code():
     return c[:4] + "-" + c[4:]
 
 
+PIN_LEN = 4     # ПИН официанта: ровно 4 цифры на телефоне и на часах (решение Андрея 23.11.2026)
+
+
 def pin_hash(rid, pin):
-    """PIN часов (5 цифр) уникален внутри ресторана; хранится только sha256 вместе с номером ресторана."""
+    """ПИН официанта (4 цифры) уникален внутри ресторана; хранится только sha256 вместе с номером ресторана."""
     return sha("pin:%s:%s" % (rid, pin))
 
 
 def new_pin():
-    """Случайный PIN из 5 цифр, но не 11111, не 12345 и подобные: их пробуют первыми."""
+    """Случайный ПИН из 4 цифр, но не 1111, не 1234 и подобные: их пробуют первыми."""
     while True:
-        p = "".join(secrets.choice("0123456789") for _ in range(5))
+        p = "".join(secrets.choice("0123456789") for _ in range(PIN_LEN))
         steps = {int(b) - int(a) for a, b in zip(p, p[1:])}
         if len(set(p)) > 2 and steps not in ({1}, {-1}):
             return p
@@ -190,6 +193,7 @@ class Store:
             self.db.execute("ALTER TABLE waiters ADD COLUMN pin_hash TEXT")
         if "iiko_id" not in cols:       # база создана до переноса официантов из iiko
             self.db.execute("ALTER TABLE waiters ADD COLUMN iiko_id TEXT NOT NULL DEFAULT ''")
+        self.drop_long_pins()
         cols = {r[1] for r in self.db.execute("PRAGMA table_info(restaurants)")}
         if "iiko_org_id" not in cols:   # база создана до связи с iiko
             self.db.execute("ALTER TABLE restaurants ADD COLUMN iiko_org_id TEXT NOT NULL DEFAULT ''")
@@ -543,8 +547,21 @@ class Store:
                  sha(code), code[-2:], wid, rid)
         return code
 
+    def drop_long_pins(self):
+        """С 23.11.2026 ПИН ровно из 4 цифр. ПИН другой длины (раньше выдавались 5 цифр, приложение разрешало 4–6)
+        стирается: в кабинете у официанта «нет ПИН», он задаёт новый при входе по коду или получает его в кабинете.
+        Длину видно только перебором 10 000 вариантов на ресторан: в базе лежит лишь хеш."""
+        rows = self.db.execute("SELECT id, restaurant_id, pin_hash FROM waiters WHERE pin_hash IS NOT NULL").fetchall()
+        ok = {}
+        for r in rows:
+            rid = r["restaurant_id"]
+            if rid not in ok:
+                ok[rid] = {pin_hash(rid, "%04d" % n) for n in range(10 ** PIN_LEN)}
+            if r["pin_hash"] not in ok[rid]:
+                self.db.execute("UPDATE waiters SET pin_hash = NULL WHERE id = ?", (r["id"],))
+
     def new_waiter_pin(self, rid, wid):
-        """Новый PIN для входа на часах; старый перестаёт действовать. Показывается один раз."""
+        """Новый ПИН из 4 цифр (телефон и часы); старый перестаёт действовать. Показывается один раз."""
         with self.tx():
             taken = {r["pin_hash"] for r in self.q("SELECT pin_hash FROM waiters WHERE restaurant_id = ? AND id != ?",
                                                     rid, wid)}

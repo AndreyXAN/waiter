@@ -66,6 +66,16 @@
   .tbl b { font-size: 22px; }
   .secret { font: 600 18px/1.3 ui-monospace, Menlo, Consolas, monospace; background: var(--new); padding: 10px;
             border-radius: 8px; word-break: break-all; user-select: all; white-space: pre-line; }
+  .qrlist { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; margin-bottom: 10px; }
+  .qrcard { display: grid; gap: 4px; justify-items: center; text-align: center; border: 1px solid var(--line);
+            border-radius: 12px; padding: 10px; break-inside: avoid; }
+  .qrcard .qr svg { display: block; max-width: 100%; height: auto; border-radius: 6px; }
+  @media print {
+    body > *:not(#dlg) { display: none !important; }
+    #dlg { position: static; border: 0; max-width: none; width: auto; }
+    #dlg button, #dlg .muted:first-of-type { display: none !important; }
+    .qrcard { color: #000; border-color: #999; }
+  }
   .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
   .stat { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; text-align: center; }
   .stat b { display: block; font-size: 26px; }
@@ -184,6 +194,121 @@ function showSecret(title, value, hint) {
   dialog(title, `<div class="secret">${esc(value)}</div><p class="muted">${hint}</p>
     <button type="button" id="cp">Скопировать</button>`);
   document.getElementById("cp").onclick = () => copy(value);
+}
+
+// QR-код без внешних библиотек (байтовый режим, уровень коррекции M, версии 1–9: ссылка до 180 знаков).
+// Возвращает матрицу: массив строк из true/false (true — тёмный модуль).
+function qrMatrix(text) {
+  const ECC = [0, 10, 16, 26, 18, 24, 16, 18, 22, 22, 26], BLK = [0, 1, 1, 1, 2, 2, 4, 4, 4, 5, 5];
+  const data = Array.from(new TextEncoder().encode(text));
+  const rawMods = v => { let r = (16 * v + 128) * v + 64; if (v >= 2) { const n = Math.floor(v / 7) + 2; r -= (25 * n - 10) * n - 55; if (v >= 7) r -= 36; } return r; };
+  const cap = v => Math.floor(rawMods(v) / 8) - ECC[v] * BLK[v];
+  let ver = 1; while (ver <= 9 && 4 + 8 + data.length * 8 > cap(ver) * 8) ver++;
+  if (ver > 9) throw new Error("слишком длинный текст для QR");
+  // биты: режим «байты», длина, данные, конец, добивка
+  const bits = []; const put = (v, n) => { for (let i = n - 1; i >= 0; i--) bits.push((v >>> i) & 1); };
+  put(4, 4); put(data.length, 8); data.forEach(b => put(b, 8));
+  const capBits = cap(ver) * 8;
+  put(0, Math.min(4, capBits - bits.length)); put(0, (8 - bits.length % 8) % 8);
+  for (let p = 0xEC; bits.length < capBits; p ^= 0xEC ^ 0x11) put(p, 8);
+  const cw = []; for (let i = 0; i < bits.length; i += 8) cw.push(parseInt(bits.slice(i, i + 8).join(""), 2));
+  // Рида — Соломона по блокам и перемежение
+  const mul = (x, y) => { let z = 0; for (let i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >>> 7) * 0x11D); z ^= ((y >>> i) & 1) * x; } return z; };
+  const deg = ECC[ver], div = new Array(deg).fill(0); div[deg - 1] = 1;
+  for (let i = 0, root = 1; i < deg; i++) { for (let j = 0; j < deg; j++) { div[j] = mul(div[j], root); if (j + 1 < deg) div[j] ^= div[j + 1]; } root = mul(root, 2); }
+  const rem = d => { const r = new Array(deg).fill(0); d.forEach(b => { const f = b ^ r.shift(); r.push(0); div.forEach((c, i) => r[i] ^= mul(c, f)); }); return r; };
+  const nb = BLK[ver], raw = Math.floor(rawMods(ver) / 8), nShort = nb - raw % nb, shortLen = Math.floor(raw / nb);
+  const blocks = []; for (let i = 0, k = 0; i < nb; i++) {
+    const d = cw.slice(k, k + shortLen - deg + (i < nShort ? 0 : 1)); k += d.length;
+    const e = rem(d); if (i < nShort) d.push(0); blocks.push(d.concat(e));
+  }
+  const all = []; for (let i = 0; i < blocks[0].length; i++) blocks.forEach((b, j) => { if (i !== shortLen - deg || j >= nShort) all.push(b[i]); });
+  // служебные узоры
+  const size = ver * 4 + 17, M = [], F = [];
+  for (let y = 0; y < size; y++) { M.push(new Array(size).fill(false)); F.push(new Array(size).fill(false)); }
+  const set = (x, y, d) => { M[y][x] = d; F[y][x] = true; };
+  for (let i = 0; i < size; i++) { set(6, i, i % 2 === 0); set(i, 6, i % 2 === 0); }
+  [[3, 3], [size - 4, 3], [3, size - 4]].forEach(([cx, cy]) => {
+    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
+      const x = cx + dx, y = cy + dy, d = Math.max(Math.abs(dx), Math.abs(dy));
+      if (x >= 0 && x < size && y >= 0 && y < size) set(x, y, d !== 2 && d !== 4);
+    }
+  });
+  if (ver > 1) {
+    const n = Math.floor(ver / 7) + 2, step = Math.ceil((ver * 4 + 4) / (n * 2 - 2)) * 2, pos = [6];
+    for (let p = size - 7; pos.length < n; p -= step) pos.splice(1, 0, p);
+    pos.forEach((ax, i) => pos.forEach((ay, j) => {
+      if ((i === 0 && j === 0) || (i === 0 && j === n - 1) || (i === n - 1 && j === 0)) return;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) set(ax + dx, ay + dy, Math.max(Math.abs(dx), Math.abs(dy)) !== 1);
+    }));
+  }
+  const format = mask => {
+    const d = (0 << 3) | mask; let r = d; for (let i = 0; i < 10; i++) r = (r << 1) ^ ((r >>> 9) * 0x537);
+    const b = ((d << 10) | r) ^ 0x5412, g = i => ((b >>> i) & 1) === 1;
+    for (let i = 0; i <= 5; i++) set(8, i, g(i));
+    set(8, 7, g(6)); set(8, 8, g(7)); set(7, 8, g(8));
+    for (let i = 9; i < 15; i++) set(14 - i, 8, g(i));
+    for (let i = 0; i < 8; i++) set(size - 1 - i, 8, g(i));
+    for (let i = 8; i < 15; i++) set(8, size - 15 + i, g(i));
+    set(8, size - 8, true);
+  };
+  format(0);
+  if (ver >= 7) {
+    let r = ver; for (let i = 0; i < 12; i++) r = (r << 1) ^ ((r >>> 11) * 0x1F25);
+    const b = (ver << 12) | r;
+    for (let i = 0; i < 18; i++) { const d = ((b >>> i) & 1) === 1, a = size - 11 + i % 3, c = Math.floor(i / 3); set(a, c, d); set(c, a, d); }
+  }
+  // данные змейкой
+  let i = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let v = 0; v < size; v++) for (let j = 0; j < 2; j++) {
+      const x = right - j, up = ((right + 1) & 2) === 0, y = up ? size - 1 - v : v;
+      if (!F[y][x] && i < all.length * 8) { M[y][x] = ((all[i >>> 3] >>> (7 - (i & 7))) & 1) === 1; i++; }
+    }
+  }
+  // маска: выбираем ту, где меньше длинных полос и квадратов одного цвета
+  const MASKS = [(x, y) => (x + y) % 2 === 0, (x, y) => y % 2 === 0, x => x % 3 === 0, (x, y) => (x + y) % 3 === 0,
+    (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0, (x, y) => x * y % 2 + x * y % 3 === 0,
+    (x, y) => (x * y % 2 + x * y % 3) % 2 === 0, (x, y) => ((x + y) % 2 + x * y % 3) % 2 === 0];
+  const apply = m => { for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) if (!F[y][x] && MASKS[m](x, y)) M[y][x] = !M[y][x]; };
+  const score = () => {
+    let s = 0, dark = 0;
+    for (let a = 0; a < size; a++) for (const row of [true, false]) {
+      let run = 1;
+      for (let b = 1; b <= size; b++) {
+        const same = b < size && (row ? M[a][b] === M[a][b - 1] : M[b][a] === M[b - 1][a]);
+        if (same) run++; else { if (run >= 5) s += run - 2; run = 1; }
+      }
+    }
+    for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+      if (M[y][x]) dark++;
+      if (x < size - 1 && y < size - 1 && M[y][x] === M[y][x + 1] && M[y][x] === M[y + 1][x] && M[y][x] === M[y + 1][x + 1]) s += 3;
+    }
+    return s + Math.floor(Math.abs(dark * 20 - size * size * 10) / (size * size)) * 10;
+  };
+  let best = 0, bestScore = Infinity;
+  for (let m = 0; m < 8; m++) { apply(m); format(m); const sc = score(); if (sc < bestScore) { best = m; bestScore = sc; } apply(m); }
+  apply(best); format(best);
+  return M;
+}
+function qrSvg(text, px) {
+  const M = qrMatrix(text), n = M.length + 8; let d = "";
+  M.forEach((row, y) => row.forEach((on, x) => { if (on) d += `M${x + 4} ${y + 4}h1v1h-1z`; }));
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n} ${n}" width="${px || 220}" height="${px || 220}" shape-rendering="crispEdges" role="img" aria-label="QR-код"><rect width="${n}" height="${n}" fill="#fff"/><path d="${d}" fill="#000"/></svg>`;
+}
+
+// Первый вход официанта по QR: камера телефона открывает приложение официанта уже с его личным кодом
+// (ссылка /waiter?key=КОД, код запоминается на телефоне и исчезает из адреса). Дальше официант задаёт ПИН из 4 цифр.
+function waiterLink(code) { return location.origin + "/waiter?key=" + encodeURIComponent(code); }
+function showLoginQR(title, people, hint) {
+  dialog(title, `<p class="muted">${hint}</p><div class="qrlist">${people.map((p, i) => `<div class="qrcard">
+      <div class="qr">${qrSvg(waiterLink(p.code), 200)}</div><b>${esc(p.name)}</b>
+      <div class="muted">код ${esc(p.code)}${p.pin ? " · ПИН " + esc(p.pin) : ""}</div>
+      <button type="button" class="small" data-cp="${i}">Скопировать ссылку</button></div>`).join("")}</div>
+    <button type="button" id="qrprint">Распечатать</button>`);
+  document.querySelectorAll("[data-cp]").forEach(b => b.onclick = () => copy(waiterLink(people[Number(b.dataset.cp)].code)));
+  document.getElementById("qrprint").onclick = () => window.print();
 }
 
 // ---------------------------------------------------------------- вход и приглашение
@@ -593,7 +718,7 @@ async function overview(pane) {
     <div class="card"><h2>С чего начать</h2><div class="list">
       ${steps.map(([done, text, t]) => `<div class="item"><div class="grow ${done ? "good" : ""}">${done ? "✓" : "○"} ${text}</div>
         ${done ? "" : `<button class="small" data-go="${t}">Перейти</button>`}</div>`).join("")}</div></div>
-    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Катя отвечает гостям по меню, включённому здесь. Светильник привязывается к столу с телефона: Столы → стол → «Привязать светильник». Личный код официанта — его пароль на странице официанта; PIN из 5 цифр — вход на общих часах ресторана.</p>`;
+    <p class="muted">Ваша роль: ${esc(ROLE[cur.restaurant.role])}. Катя отвечает гостям по меню, включённому здесь. Светильник привязывается к столу с телефона: Столы → стол → «Привязать светильник». Официант один раз входит в приложение на телефоне по QR-коду (или личному коду) из раздела «Официанты», дальше — по своему ПИН из 4 цифр, на телефоне и на часах. Часы можно взять и без ПИН: отсканировать телефоном QR на экране часов.</p>`;
   pane.querySelectorAll("[data-go]").forEach(b => b.onclick = () => { tab = b.dataset.go; reload(); });
 }
 
@@ -715,25 +840,26 @@ function waiterDialog(w) {
     <label>Телефон<input name="phone" maxlength="30" type="tel" value="${esc(w ? w.phone : "")}"></label></div>
     <p class="muted">Столы за официантами не закрепляются: стол берёт себе тот, кто откроет его в iikoWaiter, а пока стол ничей, заявки Кати видят все официанты смены.</p>
     ${w ? `<label style="display:flex;gap:8px;align-items:center;color:var(--text)"><input type="checkbox" name="active" style="width:auto" ${w.active ? "checked" : ""}> Работает (получает заявки)</label>
-      <div class="row"><button type="button" id="code">Новый код входа</button><button type="button" id="pin">${w.has_pin ? "Новый PIN часов" : "Выдать PIN часов"}</button><button type="button" class="danger" id="del">Удалить</button></div>` : ""}`,
+      <div class="row"><button type="button" id="code">Новый код входа</button><button type="button" id="pin">${w.has_pin ? "Новый ПИН" : "Выдать ПИН"}</button><button type="button" class="danger" id="del">Удалить</button></div>` : ""}`,
     async d => {
       const body = { name: d.name, phone: d.phone, table_ids: [], active: w ? !!d.active : true };
       if (w) { await api("PUT", R() + "/waiters/" + w.id, body); reload(); return; }
       const r = await api("POST", R() + "/waiters", body);
       document.getElementById("dlg").close(); await reload();
-      showSecret("Код входа и PIN: " + body.name, "код " + r.code + " · PIN " + r.pin, "Показываются один раз, передайте их официанту. Код — вход в приложение на телефоне. PIN из 5 цифр — вход на общих часах ресторана: официант вводит его, когда надевает часы. Потерянные код и PIN можно заменить новыми.");
+      showLoginQR("Вход для официанта: " + body.name, [{ name: body.name, code: r.code, pin: r.pin }],
+        "Показывается один раз. Официант наводит камеру своего телефона на QR, и приложение открывается уже от его имени. ПИН из 4 цифр — вход на телефоне и на часах, официант может сменить его на свой. Потерянные код и ПИН можно заменить новыми.");
       return false;
     });
   if (!w) return;
   document.getElementById("code").onclick = async () => {
     if (!confirm("Старый код перестанет работать. Продолжить?")) return;
     try { const r = await api("POST", R() + "/waiters/" + w.id + "/code"); document.getElementById("dlg").close(); await reload();
-          showSecret("Новый код: " + w.name, r.code, "Код показывается один раз. Старый код больше не действует."); } catch (e) { fail(e); }
+          showLoginQR("Новый вход: " + w.name, [{ name: w.name, code: r.code }], "Показывается один раз, старый код больше не действует. Официант наводит камеру телефона на QR."); } catch (e) { fail(e); }
   };
   document.getElementById("pin").onclick = async () => {
-    if (w.has_pin && !confirm("Старый PIN перестанет работать. Продолжить?")) return;
+    if (w.has_pin && !confirm("Старый ПИН перестанет работать. Продолжить?")) return;
     try { const r = await api("POST", R() + "/waiters/" + w.id + "/pin"); document.getElementById("dlg").close(); await reload();
-          showSecret("PIN часов: " + w.name, r.pin, "PIN показывается один раз. Им официант входит на общих часах ресторана, когда их надевает."); } catch (e) { fail(e); }
+          showSecret("ПИН: " + w.name, r.pin, "ПИН из 4 цифр показывается один раз. Им официант входит и в приложение на телефоне, и на часах."); } catch (e) { fail(e); }
   };
   document.getElementById("del").onclick = async () => {
     if (!confirm("Удалить официанта " + w.name + "?")) return;
@@ -848,7 +974,7 @@ async function iiko(pane) {
             <input type="checkbox" value="${esc(p.id)}" ${p.waiter || p.in_cabinet ? "checked" : ""}>
             <span>${esc(p.name)} <span class="muted">${esc(p.role || "должность не указана")}</span>${p.in_cabinet ? ` <span class="good">✓ в кабинете</span>` : ""}</span></label>`).join("")}</div>`
           : `<p class="muted">iiko не вернула работающих сотрудников этого ресторана.</p>`)
-        + `<p class="muted">Отмечены официанты. Новым выдаётся код первого входа; при первом входе в приложение официант задаёт свой ПИН (тот же, что в iikoWaiter). Имена берутся из iiko. В iiko ничего не меняется.</p>`
+        + `<p class="muted">Отмечены официанты. Новым выдаётся код первого входа; при первом входе в приложение (по QR) официант задаёт свой ПИН из 4 цифр (можно тот же, что в iikoWaiter). Имена берутся из iiko. В iiko ничего не меняется.</p>`
         + (r.gone.length ? `<p class="warn">В iiko больше не работают: ${r.gone.map(esc).join(", ")}. При переносе они будут выключены в кабинете.</p>` : "")
         + (r.people.length ? `<button class="primary" id="impW">Перенести отмеченных в кабинет</button>` : "");
       const b = document.getElementById("impW");
@@ -857,8 +983,8 @@ async function iiko(pane) {
         try {
           const x = await api("POST", R() + "/iiko/waiters/import", { ids });
           const msg = "Связано: " + x.linked + ", добавлено: " + x.added.length + (x.off ? ", выключено: " + x.off : "");
-          if (x.added.length) showSecret("Коды первого входа", x.added.map(a => a.name + ": " + a.code).join("\n"),
-            msg + ". Коды показываются один раз, передайте их официантам. Официант входит по коду и задаёт свой ПИН.");
+          if (x.added.length) showLoginQR("Вход для официантов", x.added.map(a => ({ name: a.name, code: a.code })),
+            msg + ". Показывается один раз. Каждый официант наводит камеру своего телефона на свой QR и придумывает ПИН из 4 цифр. Можно распечатать и раздать.");
           else toast(msg, 6000);
         } catch (e) { fail(e); }
       };

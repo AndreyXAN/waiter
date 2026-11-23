@@ -213,7 +213,7 @@ def run(port):
     check(st == 200 and len(w["code"]) == 9, "официант добавлен, выдан код")
     found = store.waiter_by_code(w["code"].lower().replace("-", " "))
     check(found and found["restaurant_id"] == rid and found["name"] == "Мария", "по коду находится официант")
-    check(len(w["pin"]) == 5 and w["pin"].isdigit(), "выдан PIN часов из 5 цифр")
+    check(len(w["pin"]) == 4 and w["pin"].isdigit(), "выдан ПИН из 4 цифр")
     found = store.waiter_by_pin(rid, w["pin"])
     check(found and found["name"] == "Мария", "по PIN находится официант")
     check(store.waiter_by_pin(rid2, w["pin"]) is None, "PIN чужого ресторана не подходит")
@@ -226,6 +226,12 @@ def run(port):
     check(st in (403, 404), "PIN чужого официанта не выдаётся")
     st, ws = admin.call("GET", "r/%d/waiters" % rid)
     check([x["has_pin"] for x in ws] == [1, 1], "в списке видно, что PIN выдан")
+    # ПИН из 5–6 цифр (выдавались до 23.11.2026) стирается при запуске кабинета, ПИН из 4 цифр остаётся
+    store.run("UPDATE waiters SET pin_hash = ? WHERE id = ?", sys.modules["store"].pin_hash(rid, "73914"), w2["id"])
+    store.drop_long_pins()
+    check(store.waiter_by_pin(rid, p2["pin"]) and not store.one("SELECT pin_hash FROM waiters WHERE id = ?", w2["id"])["pin_hash"],
+          "ПИН не из 4 цифр стёрт, ПИН из 4 цифр остался")
+    store.run("UPDATE waiters SET pin_hash = ? WHERE id = ?", sys.modules["store"].pin_hash(rid, "5820"), w2["id"])
     check(next(x for x in ws if x["name"] == "Мария")["table_ids"] == [t5["id"]],
           "чужие и несуществующие столы официанту не назначаются")
     admin.call("DELETE", "r/%d/waiters/%d" % (rid, w2["id"]))
