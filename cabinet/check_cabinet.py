@@ -222,6 +222,15 @@ def run(port):
     st, p2 = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w["id"]))
     check(st == 200 and store.waiter_by_pin(rid, w["pin"]) is None and store.waiter_by_pin(rid, p2["pin"]),
           "новый PIN отключает старый")
+    # свой ПИН от администратора (легко запомнить); занятый другим официантом или не 4 цифры — отказ
+    st, p3 = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w["id"]), {"pin": "2580"})
+    check(st == 200 and p3["pin"] == "2580" and store.waiter_by_pin(rid, "2580")["name"] == "Мария"
+          and store.waiter_by_pin(rid, p2["pin"]) is None, "администратор задаёт свой ПИН, старый отключается")
+    st, _ = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w2["id"]), {"pin": "2580"})
+    check(st == 400 and store.waiter_by_pin(rid, "2580")["name"] == "Мария", "чужой ПИН в ресторане не выдаётся")
+    st, _ = admin.call("POST", "r/%d/waiters/%d/pin" % (rid, w2["id"]), {"pin": "123"})
+    check(st == 400, "ПИН не из 4 цифр не принимается")
+    p2 = p3
     st, _ = owner.call("POST", "r/%d/waiters/%d/pin" % (rid2, w["id"]))
     check(st in (403, 404), "PIN чужого официанта не выдаётся")
     st, ws = admin.call("GET", "r/%d/waiters" % rid)

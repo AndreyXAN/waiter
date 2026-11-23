@@ -560,14 +560,23 @@ class Store:
             if r["pin_hash"] not in ok[rid]:
                 self.db.execute("UPDATE waiters SET pin_hash = NULL WHERE id = ?", (r["id"],))
 
-    def new_waiter_pin(self, rid, wid):
-        """Новый ПИН из 4 цифр (телефон и часы); старый перестаёт действовать. Показывается один раз."""
+    def new_waiter_pin(self, rid, wid, pin=None):
+        """Новый ПИН из 4 цифр (телефон и часы); старый перестаёт действовать. Показывается один раз.
+        pin — свой ПИН, который ввёл администратор (просьба Андрея 23.11.2026: легко запомнить); без него — случайный.
+        ПИН занят другим официантом ресторана — ValueError: по ПИН часы узнают официанта, он должен быть один."""
         with self.tx():
             taken = {r["pin_hash"] for r in self.q("SELECT pin_hash FROM waiters WHERE restaurant_id = ? AND id != ?",
                                                     rid, wid)}
-            pin = new_pin()
-            while pin_hash(rid, pin) in taken:
+            if pin is not None:
+                pin = str(pin).strip()
+                if len(pin) != PIN_LEN or not pin.isdigit():
+                    raise ValueError("ПИН — ровно 4 цифры.")
+                if pin_hash(rid, pin) in taken:
+                    raise ValueError("Этот ПИН уже у другого официанта ресторана. Выберите другой.")
+            else:
                 pin = new_pin()
+                while pin_hash(rid, pin) in taken:
+                    pin = new_pin()
             self.run("UPDATE waiters SET pin_hash = ? WHERE id = ? AND restaurant_id = ?", pin_hash(rid, pin), wid, rid)
         return pin
 

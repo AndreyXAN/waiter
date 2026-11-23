@@ -856,10 +856,21 @@ function waiterDialog(w) {
     try { const r = await api("POST", R() + "/waiters/" + w.id + "/code"); document.getElementById("dlg").close(); await reload();
           showLoginQR("Новый вход: " + w.name, [{ name: w.name, code: r.code }], "Показывается один раз, старый код больше не действует. Официант наводит камеру телефона на QR."); } catch (e) { fail(e); }
   };
-  document.getElementById("pin").onclick = async () => {
-    if (w.has_pin && !confirm("Старый ПИН перестанет работать. Продолжить?")) return;
-    try { const r = await api("POST", R() + "/waiters/" + w.id + "/pin"); document.getElementById("dlg").close(); await reload();
-          showSecret("ПИН: " + w.name, r.pin, "ПИН из 4 цифр показывается один раз. Им официант входит и в приложение на телефоне, и на часах."); } catch (e) { fail(e); }
+  document.getElementById("pin").onclick = () => {
+    // Свой ПИН (легко запомнить) или пусто — кабинет придумает сам. У двух официантов ресторана ПИН не совпадает.
+    dialog((w.has_pin ? "Новый ПИН: " : "ПИН: ") + w.name,
+      `<label>ПИН из 4 цифр<input name="pin" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off"
+         placeholder="например 2580" style="font-size:22px;letter-spacing:6px"></label>
+       <p class="muted">Введите свой ПИН, чтобы его было легко запомнить, или оставьте поле пустым: кабинет придумает сам.
+       ${w.has_pin ? "Старый ПИН перестанет работать." : ""} Тем же ПИН официант входит и в приложение на телефоне, и на часах.</p>`,
+      async data => {
+        const pin = (data.pin || "").trim();
+        if (pin && !/^[0-9]{4}$/.test(pin)) throw new Error("ПИН — ровно 4 цифры.");
+        const r = await api("POST", R() + "/waiters/" + w.id + "/pin", pin ? { pin } : {});
+        document.getElementById("dlg").close(); await reload();
+        showSecret("ПИН: " + w.name, r.pin, "Запомните или передайте официанту: больше кабинет этот ПИН не покажет.");
+        return false;
+      }, "Сохранить ПИН");
   };
   document.getElementById("del").onclick = async () => {
     if (!confirm("Удалить официанта " + w.name + "?")) return;
