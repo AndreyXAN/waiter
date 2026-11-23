@@ -689,7 +689,12 @@ class Handler(BaseHTTPRequestHandler):
             if parts[1:] == ["code"] and method == "POST":
                 return self.send(HTTPStatus.OK, {"code": store.new_waiter_code(rid, wid)})
             if parts[1:] == ["pin"] and method == "POST":
-                return self.send(HTTPStatus.OK, {"pin": store.new_waiter_pin(rid, wid)})
+                pin = self.json_body().get("pin")
+                need(pin is None or isinstance(pin, str), "ПИН — ровно 4 цифры.")
+                try:
+                    return self.send(HTTPStatus.OK, {"pin": store.new_waiter_pin(rid, wid, pin or None)})
+                except ValueError as e:
+                    raise ApiError(HTTPStatus.BAD_REQUEST, str(e))
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
     def api_menu(self, method, user, rid, parts):
