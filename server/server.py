@@ -2692,6 +2692,12 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
     if (po and not po.get("queue")) or before.get("pending") in WAITER_STEPS:
         if reply.intent not in ("out_of_scope", "unclear", "clarify", "not_in_menu"):
             return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
+    if state.get("pending_order") or state.get("pending") in WAITER_STEPS | {"take_order"} or \
+            (state.get("pending") == "more_list" and state.get("order_list")):
+        # правила только что приняли заказ («…Всё верно?», «Каждому или одну на стол?») или ведут шаг официанта
+        # («Пиво у нас разливное, бутылочное…» — ждём выбора): модель их не переписывает, иначе заказ теряется
+        if reply.intent not in ("out_of_scope", "unclear", "clarify", "not_in_menu"):
+            return reply, f"chat_{model_key}_skip", {"total_tokens": 0}
     po_ids = {it["dish_id"] for it in po["items"]} if po else set()
     other_dish = any(d.id not in po_ids for d, _ in bot.match_dishes(toks)[:1])
     # короткий ответ на вопрос правил («средняя», «да», «нет») — правила знают, что спрашивали
