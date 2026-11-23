@@ -811,7 +811,13 @@ class Assistant:
         counting = {"раз", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять", "проверка",
                     "тест", "микрофон", "алло"}
         sound_check = toks and (all(t.isdigit() or t in counting for t in toks) and len(toks) >= 2 or
-                                has_word(toks, "слышно", "слышишь", "слышите") and len(toks) <= 5)
+                                has_word(toks, "слышно", "слышишь", "слышите") and len(toks) <= 5 or
+                                # журнал 22.11: «тест связи», «проверка связи», «как ты меня слышишь, хорошо или плохо?»,
+                                # «ты слышала речь?» — нейросеть отвечала «я программа-помощник»
+                                has_word(toks, "тест", "провер") and has_word(toks, "связ", "слыш", "кричиш") or
+                                toks in (["тест"], ["тест", "проверки"], ["проверка", "связи"]) or
+                                has_word(toks, "слыш") and has_word(toks, "меня", "речь", "хорошо", "плохо") and
+                                len(toks) <= 16 and not self.best_dishes(toks))
         tech = has_word(toks, "динамик", "микрофон", "звук", "сломал", "глюч", "зависл") or \
             ("не" in toks and has_word(toks, "работа", "слыш", "отвеча", "говори"))
         if tech and has_word(toks, "микрофон", "слыш") and \
@@ -2479,7 +2485,7 @@ class Assistant:
             unknown = [t for t in dish_toks if t not in STOP and len(t) >= 4 and t not in FILLERS and
                        not asks([t]) and not has_word([t], "есть", "имеет", "посовет", "мяс", "меню", "хоч",
                                                                          "хотел", "вариант", "легк", "легон", "сытн", "сладк", "вкусн",
-                                                                         "необычн", "свеж", "небольш", "нибудь",
+                                                                         "необычн", "свеж", "небольш", "нибудь", "кажд", "подробн",
                                                                          "расскаж", "покаж", "назов", "перечисл") and
                        not (cats == [WINE_CATEGORY] and has_word([t], *[p for p, _ in WINE_STYLES], "полусух"))]
             if unknown and not found and has_word(toks, "есть", "имеет", "бывает"):
