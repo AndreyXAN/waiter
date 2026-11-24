@@ -500,11 +500,11 @@ async def run_iiko(port, keys, db):
     await d.send({"type": "text", "text": "Да"})
     a = await d.wait("reply")
     c = await w.wait("request")
-    check(c and c["kind"] == "call_waiter" and "коснулся" in c["text"] and a and "Пока он идёт" in a["text"],
+    check(c and c["kind"] == "call_waiter" and "коснулся" in c["text"] and a and "Что ему передать" in a["text"],
           "«да» — вызов сразу уходит официанту: %s" % (a or {}).get("text"))
-    await d.send({"type": "text", "text": "Можешь"})
+    await d.send({"type": "text", "text": "Посоветуй"})
     a = await d.wait("reply")
-    check(a and "блюдо или напиток" in a["text"], "«можешь» на «могу помочь?» — «Подсказать блюдо или напиток?»: %s" % (a or {}).get("text"))
+    check(a and "блюдо или напиток" in a["text"], "«посоветуй» на «Что ему передать?» — наводящий вопрос: %s" % (a or {}).get("text"))
     await d.send({"type": "text", "text": "И чизкейк"})
     a = await d.wait("reply")
     check(a and "Всё верно" in a["text"], "дозаказ после вызова — с «Всё верно?»: %s" % (a or {}).get("text"))
