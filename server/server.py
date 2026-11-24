@@ -449,7 +449,7 @@ STOP_STEMS = ("стоп", "хватит", "замолч", "помолч", "от�
 
 # «Катя, замечание: …» (просьба Андрея 24.11.2026): обучение на рабочем месте. Человек поправляет прошлый ответ Кати
 # голосом, сервер записывает замечание (REMARKS_DIR) вместе с этим ответом; Катя не заказывает, не советует и реплику не тратит.
-REMARK_RE = re.compile(r"^\W*(?:(?:ну|так|слушай)\s+)?(?:кат[яеюиь]|катенька)?\W*(?:замечани[еяй]|заметк[аиуе]|поправка)"
+REMARK_RE = re.compile(r"^\W*(?:(?:ну|так|слушай|это|вот)\s+)?(?:кат[яеюиь]|катенька)?\W*(?:замечани[еяй]|заметк[аиуе]|поправка)"
                        r"(?:\s+(?:такое|такое\s+же|к\s+ответу|по\s+ответу))?(?=\W|$)\W*(.*)$", re.I | re.S)
 REMARK_SAVED = "Записала замечание. Продолжаем."
 REMARK_ASK = "Слушаю замечание."
@@ -463,7 +463,8 @@ def remark_of(heard, state):
     m = REMARK_RE.match(text)
     if not m:
         return None
-    return m.group(1).strip(" ,.:;—-")
+    # «Заметка, Катя» — имя после слова не замечание (тест Андрея 24.11.2026: записалось замечание «катя»)
+    return re.sub(r"(?i)^\W*(?:кат[яеюиь]|катенька)(?!\w)", "", m.group(1)).strip(" ,.:;—-")
 
 
 def save_remark(table, remark, sess, src):
@@ -3147,6 +3148,22 @@ async def flush_order(table, why):
     return phrase + " Детали уточнит официант."
 
 
+def unasked_dishes(heard, reply):
+    """Ответ модели называет блюда (не напитки), а гость не назвал ни блюда, ни раздела, ни продукта и ничего не заказал."""
+    if reply.intent != "chat" or reply.actions:
+        return False
+    low = reply.text.lower()
+    named = [d for d in bot.dishes if not bot.is_drink(d) and d.category != WINE_CATEGORY and
+             len(d.name) >= 6 and d.name.lower()[:14] in low]
+    if not named:
+        return False
+    toks = tokens(heard)
+    if bot.match_categories(toks) or bot.best_dishes([t for t in toks if len(t) >= 4]):
+        return False
+    return not has_word(toks, "мяс", "рыб", "кур", "птиц", "кревет", "морепрод", "салат", "суп", "паст", "пицц", "ролл",
+                        "десерт", "закус", "горяч", "овощ", "вегетар", "остр", "сладк", "сытн", "легк", "перекус")
+
+
 async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, chat=""):
     """dry: проверка (ключ журнала) — заявки официанту не создаются, вместо озвучки только замер её времени."""
     t = time.time()
@@ -3201,6 +3218,18 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 await dev_log_add(table, [f"— голос: {cmd}"])
             reply = type("R", (), {})()
             reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, [], False
+    if reply is None and re.search(r"(?<!\w)(?:ты\s+)?передава?л[аи]?(?!\w)", heard.lower()) and \
+            not re.search(r"(?<!\w)(?:не\s+)?передавай|передай", heard.lower()):
+        # «а настойку ты передала официанту?» (тест Андрея 24.11.2026: Катя начинала выбор настойки заново)
+        sent = [o.get("name") or (bot.by_id[o["dish_id"]].name if o.get("dish_id") in bot.by_id else "")
+                for o in state.get("orders", [])]
+        sent = [x for x in dict.fromkeys(sent) if x]
+        reply = type("R", (), {})()
+        reply.actions, reply.ask_review, reply.intent = [], False, "orders_sent"
+        reply.text = ("Да, передала официанту: " + ", ".join(sent) + ". Что-нибудь ещё?") if sent else \
+            "Пока я ничего не передавала официанту. Что вам принести?"
+        if sent:
+            state["pending"] = "more_help"
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
     if reply is None:
@@ -3209,7 +3238,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 
     usage = None
     chat_info = None
-    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark"):
+    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark", "orders_sent"):
         step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
         think = {"said": ""}
         filler = None
@@ -3233,6 +3262,13 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if filler and think["said"]:
             # пометка после ступени: раньше via ступени её затирал, и в журнале фраза-пауза не была видна
             via = (via + "+" if via else "") + "think"
+        if usage is not None and unasked_dishes(heard, reply):
+            # модель сама советует блюда, о которых гость не спрашивал (тест Андрея 24.11.2026: соте и ризони
+            # на «да», «скажи», «продолжаем») — как официант: сначала вопрос
+            log(f"   модель советует блюда без запроса гостя: {reply.text!r} -> наводящий вопрос")
+            reply.text = "Подсказать блюдо или напиток?"
+            state["pending"] = "call_help"
+            via += "+ask"
     if usage is not None:
         pass    # разговорная схема уже ответила: старые шаги с моделью не нужны
     # языковая модель 1: непонятную фразу переписываем в простой вопрос, дальше отвечают обычные правила
@@ -3279,6 +3315,11 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         # «что мы уже заказали?» — всё, что в заказе стола в iiko (и от официанта, и от Кати)
         text = await table_items_text(table)
         if text:
+            # заказ через Катю, который официант ещё не внёс в iiko (тест Андрея 24.11.2026: настойки в ответе не было)
+            waiting = [it["name"] for r in open_requests if str(r["table"]) == str(table) and r["kind"] == "order"
+                       for it in r.get("items") or []]
+            if waiting:
+                text += " Ещё я передала официанту: " + ", ".join(dict.fromkeys(waiting)) + ", он скоро добавит в заказ."
             reply.text = text
     elif not dry and IIKO and reply.intent == "bill" and await table_sum_text(table):
         reply.text += " Хотите, скажу сумму вашего заказа?"

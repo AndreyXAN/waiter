@@ -929,6 +929,14 @@ class Assistant:
             r = self.advise_reply(toks, {}, state)
             if r:
                 return r
+        if pending == "more_help" and toks:
+            # «Передала официанту. Что-нибудь ещё?» — «да» (тест Андрея 24.11.2026: модель сразу советовала соте)
+            if all(t in YES_WORDS or t in ("ну", "можно", "еще", "хочу") for t in toks):
+                state["pending"] = "call_help"
+                return Reply("advise", "Подсказать блюдо или напиток?")
+            if all(t in NO_WORDS or t in ("ничего", "пока", "все", "всё", "больше", "нам", "мне", "хватит", "достаточно")
+                   for t in toks):
+                return Reply("decline", "Хорошо. Если что-то понадобится, скажите «Катя» или коснитесь светильника.")
         if pending == "call_help" and toks:
             if all(t in YES_WORDS or t in ("ну", "да", "скажи", "подскажи", "подскажите", "посоветуй", "посоветуйте",
                                             "давай", "давайте", "что", "нибудь", "мне", "помоги", "помогите", "сама", "выбери")
@@ -2557,6 +2565,7 @@ class Assistant:
             offered.append("drink")
             state["pending"] = "take_order"
             return " Что будете пить?"
+        state["pending"] = "more_help"      # «да» — спросить, что именно, а не советовать блюда наугад
         return " Что-нибудь ещё?"
 
     # ---------- шаги официанта ----------
@@ -2636,6 +2645,12 @@ class Assistant:
             state["offer"] = offer_id
             return None
         n = 2 if has_word(toks, "два", "две", "оба", "обоим") else 1
+        if d.category != WINE_CATEGORY:
+            # не вино («Настойка ром-специи. Принести?» — «да»): обычный заказ с «Всё верно?», без «бокала»
+            q = ("хочу две " if n == 2 else "хочу ") + d.name
+            r = self.request_reply(q, tokens(q), state)
+            if r and r.intent in ("order", "order_clarify"):
+                return r
         state["pending_order"] = {"items": [{"dish_id": d.id, "name": d.name, "qty": n,
                                              "notes": ["бутылка" if bottle else "бокал"]}], "queue": []}
         act, _ = self.finish_order(state)
@@ -2874,7 +2889,7 @@ class Assistant:
     # напитки как у официанта (просьба Андрея 23.11.2026, «давай напиток» → «передала: напиток» — ерунда):
     # общее слово — один наводящий вопрос, раздел из многих позиций — три названия и «какой вам?», без длинных списков
     DRINK_FILL = ("хочу", "хотим", "хотел", "хотела", "давай", "давайте", "принес", "принест", "дайт", "дай", "налей",
-                  "помог", "подобр", "подбер", "подбир", "посовет", "подскаж", "выбер", "выбр",
+                  "помог", "предлож", "подобр", "подбер", "подбир", "посовет", "подскаж", "выбер", "выбр",
                   "можно", "нибудь", "может", "будем", "буду", "закаж", "бокал", "стакан", "чашк", "чашеч", "порц", "чтоб")
     DRINK_ROOT = ("напит", "выпить", "выпьем", "попить", "пить", "попьем", "выпивк")
     DRINK_SOFT = ("безалког", "безалк")
@@ -2996,6 +3011,9 @@ class Assistant:
         if narrowed:        # после наводящего вопроса — как официант: «Тогда советую…»
             names = [f"«{d.name}»" for d in pick]
             text = "Тогда советую " + (", ".join(names[:-1]) + " или " + names[-1] if len(names) > 1 else names[0]) + "."
+            if len(pick) == 1:
+                # «Принести?» про один напиток: «да» — заказ (тест Андрея 24.11.2026: «да» было «не расслышала»)
+                state["pending"], state["offer"], state["last_dish"] = "offer", pick[0].id, pick[0].id
             return Reply("recommend", text + (" Что выберете?" if len(pick) > 1 else " Принести?"), [],
                          [d.id for d in pick])
         short = drop_lead_word(cat, pick)
@@ -3010,9 +3028,21 @@ class Assistant:
         None — гость назвал конкретную позицию или говорит не о напитках."""
         if not toks or len(toks) > 8 or "?" in text or \
                 (asks(toks) and not has_word(toks, "посовет", "подскаж", "подбер", "подобр", "помог") and
-                 not (pending == "advise_drink" and has_word(toks, "легч", "полегч", "крепч", "покрепч"))):
+                 not (pending == "advise_drink" and "нибудь" in toks) and     # «хочу что-нибудь фруктовое» — не вопрос
+                 not ((pending == "advise_drink" or has_word(toks, "давай", "давайте", "хочу", "хотим", "налей", "принес")) and
+                      has_word(toks, "легч", "полегч", "крепч", "покрепч"))):
             return None                 # вопрос «что выпить?», «есть безалкогольные?» — обзор бара, как раньше
         stage = state.pop("drink", None) if pending == "advise_drink" else None
+        if stage in ("root", "strong", "soft", "wine", "cocktail") and \
+                all(t in YES_WORDS or t in ("да", "ага", "угу", "ну", "давай", "можно") for t in toks):
+            # «да» на «Пиво, вино или что-то крепче?» (тест Андрея 24.11.2026): модель сама выбрала вино — переспросить
+            again = {"root": "Что вам ближе: безалкогольное или покрепче?",
+                     "strong": "Что вам ближе: пиво, вино или что-то крепче?",
+                     "soft": "Что вам ближе: лимонад, сок, чай или кофе?",
+                     "wine": "Какое вино вам ближе: красное, белое, розовое или игристое?",
+                     "cocktail": "Вам покрепче или лёгкий, освежающий?"}[stage]
+            state["pending"], state["drink"] = "advise_drink", stage
+            return Reply("advise", again)
         if stage == "tree":
             info = state.pop("drink_tree", None)
             w = self.drink_words(toks)
@@ -3034,7 +3064,9 @@ class Assistant:
             if r:
                 return r
         if stage is None and (self.is_cancel(toks) or
-                              (has_word(toks, "нет", "не") and not re.search(r"\bне знаю|\bне решил", " ".join(toks)))):
+                              (has_word(toks, "нет", "не") and not re.search(r"\bне знаю|\bне решил", " ".join(toks)))) and \
+                not has_word(toks, "покрепч", "крепч", "полегч", "легч", "безалког"):
+            # «нет, не хочу, давай что-нибудь покрепче» (тест Андрея 24.11.2026) — не отказ, а новый выбор
             return None                 # «нет, кофе не надо»
         w = self.drink_words(toks)
         if not w:
