@@ -3013,6 +3013,16 @@ class Assistant:
                  not (pending == "advise_drink" and has_word(toks, "легч", "полегч", "крепч", "покрепч"))):
             return None                 # вопрос «что выпить?», «есть безалкогольные?» — обзор бара, как раньше
         stage = state.pop("drink", None) if pending == "advise_drink" else None
+        if stage in ("root", "strong", "soft", "wine", "cocktail") and \
+                all(t in YES_WORDS or t in ("да", "ага", "угу", "ну", "давай", "можно") for t in toks):
+            # «да» на «Пиво, вино или что-то крепче?» (тест Андрея 24.11.2026): модель сама выбрала вино — переспросить
+            again = {"root": "Что вам ближе: безалкогольное или покрепче?",
+                     "strong": "Что вам ближе: пиво, вино или что-то крепче?",
+                     "soft": "Что вам ближе: лимонад, сок, чай или кофе?",
+                     "wine": "Какое вино вам ближе: красное, белое, розовое или игристое?",
+                     "cocktail": "Вам покрепче или лёгкий, освежающий?"}[stage]
+            state["pending"], state["drink"] = "advise_drink", stage
+            return Reply("advise", again)
         if stage == "tree":
             info = state.pop("drink_tree", None)
             w = self.drink_words(toks)
