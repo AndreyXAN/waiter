@@ -917,6 +917,11 @@ class Assistant:
             if r:
                 return r
         if pending == "call_help" and toks:
+            if all(t in YES_WORDS or t in ("ну", "да", "скажи", "подскажи", "подскажите", "посоветуй", "посоветуйте",
+                                            "давай", "давайте", "что", "нибудь", "мне", "помоги", "помогите", "сама", "выбери")
+                   for t in toks):
+                # «скажи», «подскажи» на «Подсказать блюдо или напиток?» (тест Андрея 24.11.2026): начать с блюда, вопросом
+                return self.advise_start(toks, state)
             if has_word(toks, "напит", "пить", "выпить", "попить"):
                 state["pending"], state["drink"] = "advise_drink", "root"
                 return Reply("advise", "Вам что-нибудь безалкогольное или покрепче?")
