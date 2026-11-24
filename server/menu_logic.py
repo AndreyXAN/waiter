@@ -2639,7 +2639,9 @@ class Assistant:
                                                                             "совет", "выбр", "знаю")):
                 return self.advise_start(rest, state)
             if rest:
-                return self.call_with_request(" ".join(rest), state)    # «нет, хочу пиво»
+                # «нет, хочу пиво» — заказ зовёт официанта; «нет, расскажи о вине» — нет (тест Андрея 24.11.2026:
+                # на «нет» вызов уходил, потому что список вин считался заказом)
+                return self.call_with_request(" ".join(rest), state, said_no=True)
             state["pending"] = "take_order"
             return Reply("decline", "Хорошо. Чем могу помочь?")
         if all(t in yes for t in toks) and not self.best_dishes([t for t in toks if len(t) >= 4 and t not in yes]):
@@ -2652,7 +2654,7 @@ class Assistant:
             return self.advise_start(toks, state)
         return self.call_with_request(text, state)
 
-    def call_with_request(self, text, state):
+    def call_with_request(self, text, state, said_no=False):
         """После «Позвать официанта?» гость сразу просит («счёт», «два пива»): это и есть «да» — вызов уходит сразу,
         а заказ или счёт после «Всё верно?» прицепится к нему. Вопрос о меню вызова не делает."""
         r = self._answer(text, state)
@@ -2661,7 +2663,8 @@ class Assistant:
                 any(a["type"] in ("call_waiter", "order", "bill", "service") for a in r.actions):
             return r
         if r.intent not in ("order_clarify", "bill_upsell", "bill_ask", "pay_help", "order_dup", "relay_ask") and \
-                not (r.intent == "recommend" and state.get("order_list")):
+                not (r.intent == "recommend" and state.get("order_list") and not said_no and
+                     has_word(tokens(text), *REQUEST_VERBS)):     # «хочу пива» — да; «расскажи о вине» — вопрос
             return r
         act = action("call_waiter", "вызов официанта (гость коснулся светильника)")
         act["touch"] = True
