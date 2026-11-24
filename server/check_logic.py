@@ -638,6 +638,19 @@ if os.path.exists(real_path):
         print(f"{'OK ' if not bad else 'ОШИБКА'} список нейросети -> {got}")
         for b in bad:
             print("       !!", b)
+    # касание открытого стола, «Позвать официанта?»: «хочу выбрать» / «посмотрю» — без вызова (журнал 24.11.2026)
+    for q, intent, has in (("Хочу выбрать", "advise", ["плотно"]), ("Я ещё посмотрю меню", "decline", ["не тороплю"]),
+                           ("Да", "call_waiter", ["Зову официанта"])):
+        reply = rbot.answer(q, {"pending": "call_ask"})
+        calls = [a for a in reply.actions if a.get("type") == "call_waiter"]
+        bad = ([f"намерение {reply.intent!r}"] if reply.intent != intent else []) + \
+            [f"нет: {h!r}" for h in has if h.lower() not in reply.text.lower()] + \
+            (["лишний вызов официанта"] if calls and intent != "call_waiter" else [])
+        real_total += 1
+        real_ok += not bad
+        print(f"{'OK ' if not bad else 'ОШИБКА'} «Позвать официанта?» → {q} -> {reply.text}")
+        for b in bad:
+            print("       !!", b)
     print(f"\nНастоящее меню: пройдено {real_ok} из {real_total}")
 else:
     print(f"\nНастоящего меню {real_path} нет: вторая часть пропущена")
