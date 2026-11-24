@@ -55,6 +55,7 @@ class MainActivity : Activity() {
         Store.unlisten(render)
         list.removeCallbacks(qrTick)
         pinMode = false
+        menuMode = false
         super.onPause()
     }
 
@@ -77,10 +78,11 @@ class MainActivity : Activity() {
         list.removeAllViews()
         // скачанная новая версия: приложение работает дальше только после обновления (просьба Андрея 23.11.2026)
         if (Updater.ready(this) && !(Updater.failed && skipUpdate)) return drawUpdate()
-        if (Store.waiter.isEmpty()) return drawPin()
+        if (Store.waiter.isEmpty()) { menuMode = false; return drawPin() }
         pinMode = false
         typed = ""
-        list.addView(Ui.text(this, Store.waiter, 15f, bold = true, center = true))
+        if (menuMode) return drawMenu()
+        list.addView(Ui.text(this, Store.waiter, 15f, bold = true, center = true).also { openMenuOnHold(it) })
         list.addView(Ui.text(this, (if (Store.online) "● " else "○ ") + Store.status, 13f,
             if (Store.online) Ui.GREEN else Ui.RED, center = true))
 
@@ -107,6 +109,33 @@ class MainActivity : Activity() {
             list.addView(c)
         }
 
+        // «Сдать часы» и настройки спрятаны в меню (просьба Андрея 24.11.2026): долгое нажатие на имя
+        list.addView(Ui.text(this, "\nМеню: удерживайте имя вверху", 11f, Ui.MUTED, center = true))
+        keyButton()
+    }
+
+    /** Кнопки «Настройки» нет (просьба Андрея 24.11.2026): пароль и адрес сервера ставит установщик один раз.
+     *  Экран настроек — только когда пароль не подошёл (кнопка «Пароль сервера») или долгим нажатием на заголовок. */
+    private fun keyButton() {
+        if (Store.badKey) list.addView(Ui.button(this, "Пароль сервера", Ui.ORANGE) {
+            startActivity(Intent(this, SettingsActivity::class.java))
+        })
+    }
+
+    private fun hiddenSettings(v: android.view.View) {
+        v.setOnLongClickListener { startActivity(Intent(this, SettingsActivity::class.java)); true }
+    }
+
+    // ---------- меню: «Сдать часы» и пароль сервера, не на виду ----------
+
+    private var menuMode = false
+
+    private fun openMenuOnHold(v: android.view.View) {
+        v.setOnLongClickListener { menuMode = true; draw(); true }
+    }
+
+    private fun drawMenu() {
+        list.addView(Ui.text(this, Store.waiter, 15f, bold = true, center = true))
         // «Сдать часы»: второе нажатие подтверждает, чтобы не выйти случайно рукавом
         var armed = false
         list.addView(Ui.button(this, "Сдать часы", Ui.MUTED) {}.also { b ->
@@ -116,13 +145,16 @@ class MainActivity : Activity() {
                     b.text = "Точно сдать? Нажмите ещё"
                     b.postDelayed({ armed = false; b.text = "Сдать часы" }, 3000)
                 } else {
+                    menuMode = false
                     WaiterService.start(this, WaiterService.ACTION_LOGOUT)
                 }
             }
         })
-        list.addView(Ui.button(this, "Настройки", Ui.MUTED) {
+        list.addView(Ui.button(this, "Пароль сервера", Ui.MUTED) {
+            menuMode = false
             startActivity(Intent(this, SettingsActivity::class.java))
         })
+        list.addView(Ui.button(this, "← К заявкам", Ui.GREEN) { menuMode = false; draw() })
     }
 
     // ---------- обновление: одна кнопка ----------
@@ -184,15 +216,13 @@ class MainActivity : Activity() {
             else -> "Наведите камеру своего телефона" to Ui.MUTED
         }
         if (!pinMode) {
-            list.addView(Ui.text(this, "Войти в часы", 14f, bold = true, center = true))
+            list.addView(Ui.text(this, "Войти в часы", 14f, bold = true, center = true).also { hiddenSettings(it) })
             val fresh = Store.online && Store.qrUrl.isNotEmpty() && System.currentTimeMillis() - Store.qrAt < QR_LIFE_MS
             if (fresh) list.addView(qrView(Store.qrUrl))
             else list.addView(Ui.text(this, "QR загружается…", 12f, Ui.MUTED, center = true))
             list.addView(Ui.text(this, msg, 11f, color, center = true))
             list.addView(Ui.button(this, "Ввести ПИН", Ui.MUTED) { pinMode = true; draw() })
-            list.addView(Ui.button(this, "Настройки", Ui.MUTED) {
-                startActivity(Intent(this, SettingsActivity::class.java))
-            })
+            keyButton()
             return
         }
         list.addView(Ui.text(this, "Введите ПИН", 14f, bold = true, center = true))
