@@ -41,43 +41,9 @@ data class Req(
     }
 }
 
-/** Сообщение рации (сообщение сервера "staff_msg"). */
-data class StaffMsg(
-    val id: Int,
-    val from: String,
-    val toNames: List<String>,
-    val text: String,
-    val table: String,
-    val time: String,
-    val audio: Boolean,
-) {
-    /** Сервер после перезапуска снова считает с 1, поэтому «то же самое» узнаём по номеру и времени. */
-    val uid get() = "$id|$time"
-    val mine get() = from == Store.waiter
-    val title get() = if (mine) "Вы → " + toNames.joinToString().ifEmpty { "всем" }
-                      else from + if (toNames.isEmpty()) " (всем)" else ""
-
-    companion object {
-        fun from(o: JSONObject): StaffMsg {
-            val to = o.optJSONArray("to_names")
-            return StaffMsg(o.optInt("id"), o.optString("from"),
-                (0 until (to?.length() ?: 0)).map { to!!.getString(it) }, o.optString("text"),
-                o.optString("table"), o.optString("time"), o.optBoolean("audio"))
-        }
-    }
-}
-
-/** Сервер не понял, кому из тёзок: отправитель выбирает на часах. */
-data class StaffChoice(val id: Int, val text: String, val candidates: List<Pair<Int, String>>)
-
 /** Общее состояние приложения. Меняется и читается только в главном потоке. */
 object Store {
     val requests = mutableListOf<Req>()
-    val staff = mutableListOf<StaffMsg>()     // рация: непрослушанные сообщения коллег, новые в конце
-    val heard = LinkedHashSet<String>()       // uid прослушанных: история смены их больше не вернёт
-    var choice: StaffChoice? = null
-    var radioMsg = ""        // что сейчас с рацией: «Говорите…», «→ Ане», ошибка
-    var recording = false
     var online = false
         private set
     var status = "Нет связи"

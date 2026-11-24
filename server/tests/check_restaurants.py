@@ -253,9 +253,16 @@ async def run(port, keys):
     # второй вызов с того же стола не создаётся (официант уже идёт, 24.11.2026): часы проверяем вызовом со стола 8
     await dl.send({"type": "text", "table": "8", "text": "Позовите официанта"})
     q = await wt.wait("request")
-    await wt.send({"type": "request_take", "id": q["id"], "name": "кто-то"})
+    dl.got.clear()
+    await wt.send({"type": "request_take", "id": q["id"], "name": "кто-то", "eta": "soon"})
     tk = await wl.wait("request_taken", pred=lambda m: m["id"] == q["id"])
-    check(tk and tk["by"] == "Офик 1", "«Принял» с часов — от имени вошедшего официанта")
+    check(tk and tk["by"] == "Офик 1", "«Через пару минут» с часов — от имени вошедшего официанта")
+    an = await dl.wait("announce")
+    check(an and an["text"] == "Официант принял ваш вызов и подойдёт к вам через пару минут.",
+          "светильник стола сам говорит гостям: " + str((an or {}).get("text")))
+    await wt.send({"type": "request_take", "id": q["id"], "eta": "now"})
+    await asyncio.sleep(0.5)
+    check(not dl.kinds("announce"), "второе нажатие по той же заявке светильник не повторяет")
     await wt.send({"type": "watch_logout"})
     check(await wt.wait("logout_ok") is not None, "«Сдать часы»")
     wv = await wl.wait("watches", pred=lambda m: any(x["watch"] == "w1" and not x["name"] for x in m["list"]))
