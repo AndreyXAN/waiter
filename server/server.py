@@ -2071,10 +2071,41 @@ def touch_open_call(table):
     return next((r for r in open_requests if r.get("touch") and str(r["table"]) == str(table)), None)
 
 
+def waiter_coming(table):
+    """Вызов официанта к этому столу уже ушёл, а официант его ещё не выполнил (просьба Андрея 24.11.2026:
+    тогда Катя говорит «официант уже идёт», а не зовёт снова)."""
+    return next((r for r in open_requests if str(r["table"]) == str(table) and
+                 (r.get("touch") or r["kind"] == "call_waiter")), None)
+
+
+COMING_TEXT = "Официант уже идёт к вам."
+COMING_TOUCH = "Официант уже идёт к вам. Пока он идёт, могу чем-то помочь?"
+
+
+def coming_reply(table, reply):
+    """Официант уже идёт: «Зову официанта…» → «Официант уже идёт…», второй вызов не создаём (заказ и счёт уходят)."""
+    if not any(a["type"] == "call_waiter" for a in reply.actions) or not waiter_coming(table):
+        return
+    reply.actions = [a for a in reply.actions if a["type"] != "call_waiter"]
+    text = reply.text
+    if text.startswith("Зову официанта. Пока он идёт"):
+        reply.text = COMING_TOUCH
+    elif text.startswith("Зову официанта. "):
+        reply.text = "Официант уже идёт. " + text[len("Зову официанта. "):]
+    elif reply.intent == "call_waiter":
+        reply.text = COMING_TEXT
+
+
 async def touch_call(table, dry=False):
     """Гость коснулся светильника (решение Андрея 23.11.2026): «Позвать официанта?». Ответ разбирают правила
     (pending call_ask): «да» — вызов сразу и «пока он идёт, могу помочь?»; «нет, подскажи» — наводящие вопросы."""
     sess = sessions.get(table)
+    if not dry and waiter_coming(table):
+        # вызов уже ушёл, официант ещё не выполнил: не спрашиваем «Позвать?», а говорим, что он идёт
+        sess["state"]["pending"] = "call_extra"
+        sess["last_ts"] = time.time()
+        sessions.save()
+        return COMING_TOUCH
     sess["state"]["pending"] = "call_ask"
     sess["last_ts"] = time.time()
     sessions.save()
@@ -3252,6 +3283,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     elif not dry and IIKO and reply.intent == "bill" and await table_sum_text(table):
         reply.text += " Хотите, скажу сумму вашего заказа?"
         state["bill_sum_offer"] = 1
+    if not dry:
+        coming_reply(table, reply)
     if not dry and IIKO and any(a["type"] in ("call_waiter", "bill", "order", "service") for a in reply.actions):
         reply.text = await name_the_waiter(table, reply.text)     # «позову вашего официанта Аню»
 

@@ -250,7 +250,8 @@ async def run(port, keys):
     check(ok and ok["name"] == "Офик 1", "вход на часах по PIN")
     wv = await wl.wait("watches", pred=lambda m: any(x["name"] == "Офик 1" for x in m["list"]))
     check(wv is not None, "страница официанта видит, кто носит часы")
-    await dl.send({"type": "text", "table": "7", "text": "Позовите официанта"})
+    # второй вызов с того же стола не создаётся (официант уже идёт, 24.11.2026): часы проверяем вызовом со стола 8
+    await dl.send({"type": "text", "table": "8", "text": "Позовите официанта"})
     q = await wt.wait("request")
     await wt.send({"type": "request_take", "id": q["id"], "name": "кто-то"})
     tk = await wl.wait("request_taken", pred=lambda m: m["id"] == q["id"])
