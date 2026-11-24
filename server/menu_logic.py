@@ -929,6 +929,14 @@ class Assistant:
             r = self.advise_reply(toks, {}, state)
             if r:
                 return r
+        if pending == "more_help" and toks:
+            # «Передала официанту. Что-нибудь ещё?» — «да» (тест Андрея 24.11.2026: модель сразу советовала соте)
+            if all(t in YES_WORDS or t in ("ну", "можно", "еще", "хочу") for t in toks):
+                state["pending"] = "call_help"
+                return Reply("advise", "Подсказать блюдо или напиток?")
+            if all(t in NO_WORDS or t in ("ничего", "пока", "все", "всё", "больше", "нам", "мне", "хватит", "достаточно")
+                   for t in toks):
+                return Reply("decline", "Хорошо. Если что-то понадобится, скажите «Катя» или коснитесь светильника.")
         if pending == "call_help" and toks:
             if all(t in YES_WORDS or t in ("ну", "да", "скажи", "подскажи", "подскажите", "посоветуй", "посоветуйте",
                                             "давай", "давайте", "что", "нибудь", "мне", "помоги", "помогите", "сама", "выбери")
@@ -2557,6 +2565,7 @@ class Assistant:
             offered.append("drink")
             state["pending"] = "take_order"
             return " Что будете пить?"
+        state["pending"] = "more_help"      # «да» — спросить, что именно, а не советовать блюда наугад
         return " Что-нибудь ещё?"
 
     # ---------- шаги официанта ----------
