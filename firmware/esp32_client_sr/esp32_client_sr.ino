@@ -149,7 +149,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 13
+#define FW_VERSION 14
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -171,7 +171,7 @@ const bool CONVERSATION   = true;                 // после ответа с�
 // Возможности ESP-SR
 const bool BARGE_IN       = false;   // true: гость может перебить ответ голосом (включается AEC). Экспериментально:
                                      //       проверьте в зале, не срабатывает ли от музыки и соседей
-const bool USE_WAKEWORD   = false;   // true: разговор начинается и по фразе «Hi ESP» (английская, русских нет)
+bool USE_WAKEWORD = false;  // /wake on — разговор и по фразе «Hi ESP» без касания (по умолчанию нет: Андрей 24.11.2026 — не слушать зал постоянно)
 const bool AFE_HIGH_PERF  = false;   // true: более качественная, но более тяжёлая обработка звука
 const int  MIC_COUNT      = 2;       // сколько микрофонов подключено: 1 или 2
                                      //   1: шумоподавление + детектор голоса (L/R микрофона на GND)
@@ -633,6 +633,7 @@ bool setupAfe() {
   cfg->vad_delay_ms = 256;                  // запас звука до начала речи, чтобы не обрезать первое слово
   cfg->agc_init = true;
   cfg->wakenet_init = USE_WAKEWORD && cfg->wakenet_model_name != nullptr;
+  if (USE_WAKEWORD && !cfg->wakenet_init) { Log.println("Модели слова «Hi ESP» нет: только касание"); USE_WAKEWORD = false; }
   cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
   cfg->afe_perferred_core = 1;
   cfg->afe_perferred_priority = 5;
@@ -1946,6 +1947,20 @@ bool handleCommand(String line) {
     ESP.restart();
   }
   if (line.startsWith("/light")) { lightCmd(line.substring(6)); return true; }
+  if (line.startsWith("/wake")) {
+    // /wake on|off — разговор по фразе «Hi ESP» без касания; меняется после перезагрузки (модель грузится при старте)
+    String a = line.substring(5);
+    a.trim();
+    if (a == "on" || a == "off") {
+      prefs.putBool("wake", a == "on");
+      Log.printf("Фраза «Hi ESP»: %s. Перезагружаюсь\n", a == "on" ? "включаю" : "выключаю");
+      uint32_t t = millis();
+      while (millis() - t < 800) { ws.loop(); logPump(); delay(10); }
+      ESP.restart();
+    }
+    Log.printf("Фраза «Hi ESP»: %s (/wake on|off)\n", USE_WAKEWORD ? "включена" : "выключена");
+    return true;
+  }
   if (line.startsWith("/knock")) {
     // /knock on|off; /knock 1|2 (каждый стук / двойной); /knock step 5; /knock min 12000 (меньше = чувствительнее)
     String a = line.substring(6);
@@ -2073,10 +2088,14 @@ void handleSerial() {
   }
 }
 
-// Слово-пробуждение в покое (если включено)
+// Слово-пробуждение в покое (если включено). Микрофоны работают всё время, поэтому фон зала меряем здесь же
+uint32_t wakeNoiseAt = 0;
 void idleWakeword() {
   if (!USE_WAKEWORD) return;
-  micStart();
+  if (spkOn) return;
+  if (!gMicRun) { micStart(); noiseBegin(); wakeNoiseAt = millis(); }
+  noiseTick(true);
+  if (millis() - wakeNoiseAt > NOISE_SAMPLE_MS) { noiseEnd(); noiseBegin(); wakeNoiseAt = millis(); }
   afe_fetch_result_t *res;
   while ((res = afe->fetch_with_delay(afeData, 0)) != nullptr && res->ret_value != ESP_FAIL) {
     if (res->wakeup_state == WAKENET_DETECTED) {
@@ -2660,6 +2679,7 @@ void setup() {
     Log.println("Нет PSRAM: выберите PSRAM = OPI PSRAM в меню Tools");
     serviceMode("нет PSRAM");
   }
+  USE_WAKEWORD = prefs.getBool("wake", false);
   if (!setupAfe()) {
     Log.println("Обработка звука не запустилась, проверьте настройки платы (см. начало файла)");
     serviceMode("не запустилась обработка звука");
