@@ -3303,6 +3303,11 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         # «что мы уже заказали?» — всё, что в заказе стола в iiko (и от официанта, и от Кати)
         text = await table_items_text(table)
         if text:
+            # заказ через Катю, который официант ещё не внёс в iiko (тест Андрея 24.11.2026: настойки в ответе не было)
+            waiting = [it["name"] for r in open_requests if str(r["table"]) == str(table) and r["kind"] == "order"
+                       for it in r.get("items") or []]
+            if waiting:
+                text += " Ещё я передала официанту: " + ", ".join(dict.fromkeys(waiting)) + ", он скоро добавит в заказ."
             reply.text = text
     elif not dry and IIKO and reply.intent == "bill" and await table_sum_text(table):
         reply.text += " Хотите, скажу сумму вашего заказа?"
