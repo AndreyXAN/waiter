@@ -100,6 +100,7 @@ except ImportError:
         except OSError as err:
             log("Не удалось сохранить отзыв:", err)
 from llm import YandexLLM, GigaChatLLM, GoldExamples, spoken_limit, check_chat, trim_spoken
+from menu_logic import wine_stories
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
     TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY, action, portions
 try:
@@ -206,7 +207,8 @@ CHAT_ECO_ALWAYS = {"cart_order", "order", "order_cancel", "order_dup", "order_cl
                    "pay_help", "bye", "goodbye", "thanks", "decline", "review", "review_wait", "allergy",
                    "about", "sound_check", "tech", "venue", "no_drinks", "service",
                    "complaint", "relay_ask", "tips", "modify", "menu_overview", "choose",
-                   "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "wait_ask"}
+                   "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "wait_ask",
+                   "wine_story", "wine_story_no"}
 # про конкретное блюдо: уверенно, только если ответ про то блюдо, которое гость назвал в этой фразе
 CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cooking", "cook_time", "availability",
                  "wine_pairing", "compare", "contains"}
@@ -214,10 +216,12 @@ CHAT_ECO_DISH = {"price", "weight", "story", "dish_info", "composition", "cookin
 # эти ответы правил остаются как есть, модель не зовём
 FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "goodbye", "thanks", "decline", "review",
              "review_wait", "sound_check", "tech", "tips", "complaint", "relay_ask", "service", "repeat",
-             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "call_extra", "wait_ask"}
+             "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "call_extra", "wait_ask",
+             "wine_story", "wine_story_no"}     # история о вине — готовый текст (wine_stories.json), модель не пересказывает
 # шаги официанта, которые ведут правила (заходы Андрея 23.11.2026): «Всё верно?», «что подать первым?»,
 # «к стейку бокал вина?», «десерт перед счётом?» — ответ гостя на них разбирают правила, а не модель
-WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise", "call_extra", "call_ask", "advise_drink", "call_help"}
+WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise", "call_extra", "call_ask", "advise_drink", "call_help",
+                "wine_story"}
 # о блюде Катя рассказывает своими словами на основе «Подачи» и состава, а не дословно (просьба Андрея 23.11.2026)
 FREE_OWN_WORDS = {"story", "dish_info"}
 FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
@@ -1055,6 +1059,10 @@ def brain_for(rid):
             brain.venue["assistant"] = r["assistant"]
         brain.venue["name"] = brain.venue.get("menu_name") or r.get("name") or ""
         brain.venue["greeting"] = r.get("greeting") or ""
+        if wine_stories:
+            # истории о винах: правки ресторана из кабинета (Меню → «Истории о винах») главнее исходных
+            own = os.path.join(os.path.dirname(CABINET_DB), "restaurants", str(int(rid)), wine_stories.OWN_NAME)
+            brain.bot.wine_stories = wine_stories.texts(brain.bot.dishes, own)
     _brains[rid] = {"at": time.time(), "file": path, "mtime": mtime, "brain": brain}
     return brain
 

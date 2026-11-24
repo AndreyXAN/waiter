@@ -292,6 +292,7 @@ def run(port):
         check(rep["ok"] and rep["dishes"] > 50, "меню ресторана из репозитория проходит проверку")
     st, _ = owner.call("GET", "r/%d/menu/%d/file" % (rid2, res["id"]))
     check(st == 403, "чужое меню не скачать")
+    check_wine_stories(admin, owner, rid, real, res["id"])
 
     check_iiko(andrey, owner, rid)
     check_iiko_order()
@@ -377,6 +378,42 @@ class FakeStaff:
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self.url = "http://127.0.0.1:%d%s" % (self.srv.server_address[1], prefix)
+
+
+def check_wine_stories(admin, owner, rid, real, template_id):
+    """Истории о винах (Меню → «Истории о винах»): список вин включённого меню, своя правка, возврат исходной."""
+    try:
+        import wine_stories
+    except ImportError:
+        print("   (истории о винах: на сервере ещё нет wine_stories.py, проверка пропущена)")
+        return
+    print("Истории о винах")
+    if not os.path.exists(real):
+        return
+    with open(real, "rb") as f:
+        st, res = admin.call("POST", "r/%d/menu" % rid, raw=f.read(), headers={"X-File-Name": "dynasty.xlsx"})
+    st, _ = admin.call("POST", "r/%d/menu/%d/activate" % (rid, res["id"]))
+    st, w = owner.call("GET", "r/%d/menu/wines" % rid)
+    check(st == 200 and len(w["wines"]) >= 20, "список вин включённого меню")
+    lenz = next((x for x in w["wines"] if x["name"] == "Ленс Мозер"), None)
+    check(lenz and "Рорендорф" in lenz["default"] and not lenz["own"] and "Из нашего меню" in lenz["default"],
+          "исходная история вина с блюдами из меню")
+    check(any(x["basis"] == "регион и сорт" and x["check"] for x in w["wines"]), "вина без данных о производителе помечены")
+    st, w = owner.call("POST", "r/%d/menu/wines" % rid, {"name": "Ленс Мозер", "text": "Своя история о цвайгельте."})
+    lenz = next(x for x in w["wines"] if x["name"] == "Ленс Мозер")
+    check(st == 200 and lenz["own"] == "Своя история о цвайгельте.", "своя история сохраняется")
+    own = os.path.join(cabinet.restaurant_dir(rid), wine_stories.OWN_NAME)
+    import menu_logic
+    texts = wine_stories.texts(menu_logic.load_menu(real), own)
+    check(any(t == "Своя история о цвайгельте." for t in texts.values()), "Катя берёт свою историю ресторана")
+    st, _ = owner.call("POST", "r/%d/menu/wines" % rid, {"name": "Ленс Мозер", "text": "Бокал всего 650 рублей."})
+    check(st == 400, "цену в историю не записать")
+    st, _ = owner.call("POST", "r/%d/menu/wines" % rid, {"name": "Борщ", "text": "Текст"})
+    check(st == 400, "историю можно писать только вину из меню")
+    st, w = owner.call("POST", "r/%d/menu/wines" % rid, {"name": "Ленс Мозер", "text": ""})
+    check(st == 200 and not next(x for x in w["wines"] if x["name"] == "Ленс Мозер")["own"], "«Вернуть исходную»")
+    st, _ = admin.call("POST", "r/%d/menu/%d/activate" % (rid, template_id))
+    check(st == 200, "снова включено учебное меню")
 
 
 def check_staff_access(andrey, owner):

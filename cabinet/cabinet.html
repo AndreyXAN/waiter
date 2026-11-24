@@ -913,6 +913,9 @@ async function menu(pane) {
     <div class="card"><h2>Сейчас включено</h2>${active ? `<div><b>${esc(active.original_name || "меню")}</b> · ${active.dishes} блюд · ${dt(active.uploaded)}</div>
       <form id="ask" class="row"><label>Спросить Катю по меню<input name="question" placeholder="Например: что у вас без лактозы?" required maxlength="300"></label><button>Спросить</button></form><div id="ans"></div>`
       : `<p class="muted">Меню ещё не включено.</p>`}</div>
+    ${active ? `<div class="card"><h2>Истории о винах</h2>
+      <p class="muted">Когда гость заинтересовался вином, Катя предлагает: «Хотите, расскажу о нём?» и рассказывает готовую историю (20–30 секунд, без цены). Текст можно поправить: Катя возьмёт его через несколько секунд.</p>
+      <div id="wines"><button id="loadW">Показать истории</button></div></div>` : ""}
     ${ms.length ? `<div class="card"><h2>Загруженные файлы</h2><div class="list">${ms.map(m => `<div class="item"><div class="grow">
         <b>${esc(m.original_name || "меню")}</b> ${m.active ? `<span class="good">включено</span>` : m.ok ? "" : `<span class="bad">ошибки</span>`}
         <div class="muted">${dt(m.uploaded)} · ${m.dishes} блюд${m.by_name ? " · " + esc(m.by_name) : ""}</div></div>
@@ -935,12 +938,37 @@ async function menu(pane) {
   pane.querySelectorAll("[data-act]").forEach(b => b.onclick = async () => {
     try { await api("POST", R() + "/menu/" + b.dataset.act + "/activate"); toast("Меню включено"); reload(); } catch (e) { fail(e); }
   });
+  const loadW = document.getElementById("loadW");
+  if (loadW) loadW.onclick = () => wineStories(document.getElementById("wines"));
   const ask = document.getElementById("ask");
   if (ask) ask.onsubmit = async ev => {
     ev.preventDefault();
     try { const r = await api("POST", R() + "/menu/" + active.id + "/ask", fdata(ev.target));
           document.getElementById("ans").innerHTML = `<div class="qa"><b>${esc(r.q)}</b><div>${esc(r.a)}</div></div>`; } catch (e) { fail(e); }
   };
+}
+
+// истории о винах (wine_stories.json на сервере Кати + свои правки ресторана)
+async function wineStories(box, data) {
+  if (!data) { box.innerHTML = `<p class="muted">Загружаю…</p>`; try { data = await api("GET", R() + "/menu/wines"); } catch (e) { box.innerHTML = ""; return fail(e); } }
+  const ws = data.wines;
+  const region = ws.filter(w => w.basis === "регион и сорт" && !w.own).length, none = ws.filter(w => !w.default && !w.own).length;
+  box.innerHTML = `<p class="muted">Вин в меню: ${ws.length}.${region ? ` Про ${region} почти ничего не нашлось, история про регион и сорт — они отмечены «сверить с этикеткой».` : ""}${none ? ` Без истории: ${none}.` : ""}</p>
+    <div class="list">${ws.map((w, i) => `<div class="item" style="display:block">
+      <b>${esc(w.name)}</b> <span class="muted">${esc(w.about)}</span>
+      ${w.own ? `<span class="good">свой текст</span>` : w.basis === "регион и сорт" ? `<span class="warn">про регион и сорт</span>` : ""}
+      <div style="margin:6px 0">${w.own || w.default ? esc(w.own || w.default) : `<span class="muted">Истории нет: Катя только назовёт сорт и страну.</span>`}</div>
+      ${w.check && !w.own ? `<div class="muted">Сверить: ${esc(w.check)}</div>` : ""}
+      ${w.sources && w.sources.length && !w.own ? `<details><summary class="muted">Источники</summary><ul class="report">${w.sources.map(u => `<li><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace(/^https?:\/\//, "").slice(0, 60))}</a></li>`).join("")}</ul></details>` : ""}
+      <div class="row"><button class="small" data-wedit="${i}">Изменить</button>${w.own ? `<button class="small" data-wreset="${i}">Вернуть исходную</button>` : ""}</div></div>`).join("")}</div>`;
+  const save = async (w, text) => { const r = await api("POST", R() + "/menu/wines", { name: w.name, text }); toast(text ? "Сохранено" : "Вернула исходную"); wineStories(box, r); };
+  box.querySelectorAll("[data-wedit]").forEach(b => b.onclick = () => {
+    const w = ws[Number(b.dataset.wedit)];
+    dialog("История: " + w.name, `<label>Что скажет Катя<textarea name="text" maxlength="1200" style="min-height:180px">${esc(w.own || w.default)}</textarea></label>
+      <p class="muted">Коротко, на 20–30 секунд (50–70 слов). Только проверенные факты, без цены. Блюда из меню, к которым подходит вино, можно назвать в конце.</p>`,
+      async fd => { await save(w, (fd.text || "").trim()); });
+  });
+  box.querySelectorAll("[data-wreset]").forEach(b => b.onclick = async () => { try { await save(ws[Number(b.dataset.wreset)], ""); } catch (e) { fail(e); } });
 }
 
 // ---------- iiko (касса): только чтение из iiko
