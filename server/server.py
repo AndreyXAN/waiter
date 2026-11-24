@@ -296,6 +296,55 @@ def chat_usage_add(model_key, usage, error=""):
         log("Не удалось записать счётчик токенов:", err)
 
 
+# ---- автооценка ответов Кати (просьба Андрея 24.11.2026, «на недельку»): после каждого ответа лёгкая модель
+# сверяет его с правилами и пишет в журнал строку kind=grade (✅/❌ и причина). На гостя не влияет: оценка идёт
+# после ответа, в фоне. До даты GRADE_UNTIL (не включая её); GRADE_UNTIL=off — выключить сразу.
+GRADE_UNTIL = os.environ.get("GRADE_UNTIL", "2026-12-01").strip()
+GRADE_MODEL = os.environ.get("GRADE_MODEL", "").strip() or CHAT_LIGHT_MODEL
+GRADE_SYSTEM = """Ты проверяешь ответы Кати — голосового помощника официанта в ресторане. Катя стоит на столе в светильнике.
+Главная задача Кати — быстро позвать официанта и принять дозаказ, а не читать меню.
+Правила:
+1. Касание светильника: Катя спрашивает «Позвать официанта?». Официанта зовёт только после явного «да» или просьбы (счёт, заказ). На «нет» не зовёт.
+2. После вызова: «Пока он идёт, могу чем-то помочь?»; «да» — «Подсказать блюдо или напиток?».
+3. Советует как официант: сначала ОДИН наводящий вопрос (плотно или перекусить, блюдо или напиток, безалкогольное или покрепче), потом 1–2 блюда. Не называет блюда, если гость не сказал, чего хочет. Не повторяет уже советованное.
+4. Не больше трёх вариантов в одной фразе, без нумерованных списков.
+5. Заказ: повторяет и спрашивает «Всё верно?», только потом «Передала официанту». Не обещает «добавлено», если не оформила заказ.
+6. Цену и вес называет только если гость спросил. Про аллергию сама не отвечает — зовёт официанта.
+7. Тон вежливый, сдержанный, коротко; без панибратства, без слова «фирменный».
+8. Отвечает на то, что гость сказал, помнит контекст; не теряет нить разговора.
+Ответь ОДНОЙ строкой JSON: {"ok": true или false, "why": "до 15 слов: что не так и как надо; если хорошо — почему"}"""
+_grader = [None]
+
+
+def grade_on():
+    return bool(GRADE_UNTIL) and GRADE_UNTIL.lower() not in ("off", "0", "нет") and time.strftime("%Y-%m-%d") < GRADE_UNTIL
+
+
+async def grade_reply(table, guest, reply, prev, at):
+    """Фоновая оценка одного ответа Кати лёгкой моделью; результат — строка журнала kind=grade."""
+    if not (API_KEY and FOLDER_ID):
+        return
+    if _grader[0] is None:
+        _grader[0] = YandexLLM(API_KEY, FOLDER_ID, GRADE_MODEL)      # свой объект: счётчик токенов не путается с Катей
+    g = _grader[0]
+    user = (f"Прошлая реплика Кати: {prev or '(начало разговора)'}\nГость сказал: {guest}\nКатя ответила: {reply}\n"
+            "Оцени ответ Кати.")
+    out = await g.complete(GRADE_SYSTEM, user, max_tokens=80, temperature=0.0, log=lambda *a: None, timeout=15)
+    chat_usage_add("grade", g.last_usage if out else {}, "" if out else (g.last_error or "нет ответа"))
+    if not out:
+        return
+    m = re.search(r"\{.*\}", out, re.S)
+    try:
+        res = json.loads(m.group(0)) if m else {}
+    except ValueError:
+        res = {}
+    if "ok" not in res:
+        return
+    ok = res.get("ok") in (True, "true", "да", 1)
+    dialog_log(table, "grade", ok=ok, mark="✅" if ok else "❌", note=str(res.get("why") or "")[:200],
+               guest=guest, reply=reply, at=at)
+
+
 def tier_summary(u, key="free3"):
     """Сводка трёх ступеней для /logs?usage=1: сколько ответов дала каждая ступень и примерно во сколько рублей."""
     price = {"lite": RUB_PER_1K.get(CHAT_LIGHT_MODEL, 0.2), "pro": RUB_PER_1K.get(CHAT_MODELS.get(key, ""), 0.8)}
@@ -355,6 +404,11 @@ def logs_response(path, headers):
     if (q.get("format") or [""])[0] == "json":
         return HTTPStatus.OK, "application/json; charset=utf-8", json.dumps(rows, ensure_ascii=False).encode()
     out = [f"Журнал разговоров за {days} дн. (время сервера), строк: {len(rows)}"]
+    grades = [r for r in rows if r.get("kind") == "grade"]
+    if grades:
+        good = sum(1 for r in grades if r.get("ok"))
+        out.append(f"Автооценка ответов: ✅ {good}, ❌ {len(grades) - good}"
+                   + (f" (включена до {GRADE_UNTIL})" if grade_on() else " (сейчас выключена)"))
     day = ""
     for r in rows:
         if r["day"] != day:
@@ -366,6 +420,8 @@ def logs_response(path, headers):
             src = " (текстом)" if r.get("src") == "text" else ""
             out.append(f"{head}  гость{src}: {r.get('guest', '')}")
             out.append(f"{' ' * len(head)}  помощник [{how}]: {r.get('reply', '')}")
+        elif r["kind"] == "grade":
+            out.append(f"{' ' * len(head)}  оценка {r.get('mark', '')} (к ответу {r.get('at', '')}): {r.get('note', '')}")
         else:
             out.append(f"{head}  [{r['kind']}] {r.get('note', '')} {r.get('reply', '')}".rstrip())
     return HTTPStatus.OK, "text/plain; charset=utf-8", "\n".join(out).encode()
@@ -3362,6 +3418,9 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                orders=[a["text"] for a in reply.actions if a["type"] != "suggest_waiter"] or None,
                stt_ms=stt_ms or None, logic_ms=logic_ms,
                chat_tokens=(chat_info or {}).get("total_tokens"), chat_error=(chat_info or {}).get("error"))
+    if src in ("voice", "text") and reply.intent != "remark" and reply.text and grade_on():
+        prev = next((h.get("reply", "") for h in reversed(sess["history"][:-1]) if h.get("reply")), "")
+        asyncio.create_task(grade_reply(table, heard, reply.text, prev, time.strftime("%H:%M:%S")))
 
     will_speak = USE_TTS and yandex.enabled
     await send_json(ws, {
