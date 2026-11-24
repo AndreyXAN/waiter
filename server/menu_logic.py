@@ -2645,6 +2645,12 @@ class Assistant:
             state["offer"] = offer_id
             return None
         n = 2 if has_word(toks, "два", "две", "оба", "обоим") else 1
+        if d.category != WINE_CATEGORY:
+            # не вино («Настойка ром-специи. Принести?» — «да»): обычный заказ с «Всё верно?», без «бокала»
+            q = ("хочу две " if n == 2 else "хочу ") + d.name
+            r = self.request_reply(q, tokens(q), state)
+            if r and r.intent in ("order", "order_clarify"):
+                return r
         state["pending_order"] = {"items": [{"dish_id": d.id, "name": d.name, "qty": n,
                                              "notes": ["бутылка" if bottle else "бокал"]}], "queue": []}
         act, _ = self.finish_order(state)
@@ -3005,6 +3011,9 @@ class Assistant:
         if narrowed:        # после наводящего вопроса — как официант: «Тогда советую…»
             names = [f"«{d.name}»" for d in pick]
             text = "Тогда советую " + (", ".join(names[:-1]) + " или " + names[-1] if len(names) > 1 else names[0]) + "."
+            if len(pick) == 1:
+                # «Принести?» про один напиток: «да» — заказ (тест Андрея 24.11.2026: «да» было «не расслышала»)
+                state["pending"], state["offer"], state["last_dish"] = "offer", pick[0].id, pick[0].id
             return Reply("recommend", text + (" Что выберете?" if len(pick) > 1 else " Принести?"), [],
                          [d.id for d in pick])
         short = drop_lead_word(cat, pick)

@@ -3218,7 +3218,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 await dev_log_add(table, [f"— голос: {cmd}"])
             reply = type("R", (), {})()
             reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, [], False
-    if reply is None and re.search(r"(?<!\w)(?:ты\s+)?передал[аи]?(?!\w)", heard.lower()) and \
+    if reply is None and re.search(r"(?<!\w)(?:ты\s+)?передава?л[аи]?(?!\w)", heard.lower()) and \
             not re.search(r"(?<!\w)(?:не\s+)?передавай|передай", heard.lower()):
         # «а настойку ты передала официанту?» (тест Андрея 24.11.2026: Катя начинала выбор настойки заново)
         sent = [o.get("name") or (bot.by_id[o["dish_id"]].name if o.get("dish_id") in bot.by_id else "")
