@@ -3010,6 +3010,7 @@ class Assistant:
         None — гость назвал конкретную позицию или говорит не о напитках."""
         if not toks or len(toks) > 8 or "?" in text or \
                 (asks(toks) and not has_word(toks, "посовет", "подскаж", "подбер", "подобр", "помог") and
+                 not (pending == "advise_drink" and "нибудь" in toks) and     # «хочу что-нибудь фруктовое» — не вопрос
                  not ((pending == "advise_drink" or has_word(toks, "давай", "давайте", "хочу", "хотим", "налей", "принес")) and
                       has_word(toks, "легч", "полегч", "крепч", "покрепч"))):
             return None                 # вопрос «что выпить?», «есть безалкогольные?» — обзор бара, как раньше
