@@ -1132,7 +1132,7 @@ LIGHT_ALONE_RE = re.compile(r"(?<![а-яё])(ярче|поярче|темнее|
 LIGHT_OFF_RE = re.compile(r"(выключ|отключ|погас|потуш)\w*")
 LIGHT_ON_RE = re.compile(r"(?<![а-яё])(включ|зажг|зажечь)\w*")
 LIGHT_UP_RE = re.compile(r"(ярче|поярче|прибав\w*|посильнее|сильнее|побольше|больше|максимал\w*|на полную)")
-LIGHT_DOWN_RE = re.compile(r"(темнее|потемнее|тусклее|приглуш\w*|убав\w*|поменьше|меньше|слабее|послабее|минимал\w*|притуш\w*)")
+LIGHT_DOWN_RE = re.compile(r"(тише|потише|темнее|потемнее|тусклее|приглуш\w*|убав\w*|поменьше|меньше|слабее|послабее|минимал\w*|притуш\w*)")
 LIGHT_MAX_RE = re.compile(r"(максимум|максимал\w*|на полную|на всю|самый яркий|ярче некуда)")
 LIGHT_MIN_RE = re.compile(r"(минимум|минимал\w*|самый тусклый|самый слабый)")
 LIGHT_PCT_RE = re.compile(r"(\d{1,3})\s*(%|процент)")
@@ -1160,8 +1160,8 @@ def light_command(heard):
         return "/light off", "Хорошо, выключила свет."
     if LIGHT_MIN_RE.search(t):
         return "/light 10", "Хорошо, сделала свет совсем мягким."
-    if LIGHT_DOWN_RE.search(t):
-        return "/light down", "Хорошо, сделала свет потемнее."
+    if LIGHT_DOWN_RE.search(t):       # решение Андрея 24.11.2026: «свет тише / темнее» = 50%
+        return "/light 50", "Хорошо, сделала свет потише."
     if LIGHT_UP_RE.search(t):
         return "/light up", "Хорошо, сделала свет ярче."
     if LIGHT_ON_RE.search(t):

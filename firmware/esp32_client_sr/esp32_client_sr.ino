@@ -171,7 +171,7 @@ const bool CONVERSATION   = true;                 // после ответа с�
 // Возможности ESP-SR
 const bool BARGE_IN       = false;   // true: гость может перебить ответ голосом (включается AEC). Экспериментально:
                                      //       проверьте в зале, не срабатывает ли от музыки и соседей
-bool USE_WAKEWORD = true;   // прошивка 14 (просьба Андрея 24.11.2026): разговор и по фразе «Hi ESP» без касания; /wake off — выключить
+bool USE_WAKEWORD = false;  // /wake on — разговор и по фразе «Hi ESP» без касания (по умолчанию нет: Андрей 24.11.2026 — не слушать зал постоянно)
 const bool AFE_HIGH_PERF  = false;   // true: более качественная, но более тяжёлая обработка звука
 const int  MIC_COUNT      = 2;       // сколько микрофонов подключено: 1 или 2
                                      //   1: шумоподавление + детектор голоса (L/R микрофона на GND)
@@ -2679,7 +2679,7 @@ void setup() {
     Log.println("Нет PSRAM: выберите PSRAM = OPI PSRAM в меню Tools");
     serviceMode("нет PSRAM");
   }
-  USE_WAKEWORD = prefs.getBool("wake", true);
+  USE_WAKEWORD = prefs.getBool("wake", false);
   if (!setupAfe()) {
     Log.println("Обработка звука не запустилась, проверьте настройки платы (см. начало файла)");
     serviceMode("не запустилась обработка звука");
