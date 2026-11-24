@@ -3218,6 +3218,18 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 await dev_log_add(table, [f"— голос: {cmd}"])
             reply = type("R", (), {})()
             reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, [], False
+    if reply is None and re.search(r"(?<!\w)(?:ты\s+)?передал[аи]?(?!\w)", heard.lower()) and \
+            not re.search(r"(?<!\w)(?:не\s+)?передавай|передай", heard.lower()):
+        # «а настойку ты передала официанту?» (тест Андрея 24.11.2026: Катя начинала выбор настойки заново)
+        sent = [o.get("name") or (bot.by_id[o["dish_id"]].name if o.get("dish_id") in bot.by_id else "")
+                for o in state.get("orders", [])]
+        sent = [x for x in dict.fromkeys(sent) if x]
+        reply = type("R", (), {})()
+        reply.actions, reply.ask_review, reply.intent = [], False, "orders_sent"
+        reply.text = ("Да, передала официанту: " + ", ".join(sent) + ". Что-нибудь ещё?") if sent else \
+            "Пока я ничего не передавала официанту. Что вам принести?"
+        if sent:
+            state["pending"] = "more_help"
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
     if reply is None:
@@ -3226,7 +3238,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 
     usage = None
     chat_info = None
-    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark"):
+    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark", "orders_sent"):
         step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
         think = {"said": ""}
         filler = None
