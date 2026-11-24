@@ -2135,6 +2135,62 @@ def waiter_coming(table):
                  (r.get("touch") or r["kind"] == "call_waiter")), None)
 
 
+# Кнопки часов вместо «Принял» (просьба Андрея 24.11.2026): светильник стола сам, без касания, один раз говорит гостям,
+# что официант идёт. «Через пару минут», а не «через 3 минуты»: точное обещание подводит, если официант задержится.
+ETA_TEXT = {"now": "Официант уже идёт к вам.",
+            "soon": "Официант принял {what} и подойдёт к вам через пару минут."}
+ETA_WHAT = {"order": "ваш заказ", "bill": "вашу просьбу", "service": "вашу просьбу", "cancel": "вашу просьбу"}
+ETA_SKIP = {"review"}          # отзыв гостя — официанту не к столу
+ETA_WAIT_S = 120               # светильник занят разговором — ждём, пока договорит, не дольше
+ETA_GAP_S = 60                 # несколько заявок стола взяли разом — гостям говорим один раз
+_eta_said = {}                 # стол -> когда светильник последний раз сказал «официант идёт»
+
+
+def eta_text(r, eta):
+    if r["kind"] == "guests" and eta == "soon":      # «гости сели»: официанта не звали, «принял вызов» не к месту
+        return "Официант подойдёт к вам через пару минут."
+    return ETA_TEXT[eta].format(what=ETA_WHAT.get(r["kind"], "ваш вызов"))
+
+
+async def eta_announce(r, eta):
+    """Официант нажал «Иду» / «Через пару минут»: светильник стола говорит это гостям один раз. Идёт разговор
+    с Катей — ждём его конца (до ETA_WAIT_S); не дождались, заявку выполнили или стол не на связи — молчим."""
+    table = str(r["table"])
+    if r["kind"] in ETA_SKIP or table.startswith("тест-"):
+        return
+    text = eta_text(r, eta)
+    waited = 0
+    while True:
+        dev = devices.get(table)
+        if not dev:
+            log(f"Стол {table}: «{text}» не сказано — светильник не на связи")
+            return
+        if not dev["convo"].get("active"):
+            break
+        if waited >= ETA_WAIT_S:
+            log(f"Стол {table}: «{text}» не сказано — светильник {ETA_WAIT_S} с занят разговором")
+            return
+        await asyncio.sleep(1)
+        waited += 1
+    if waited and r not in open_requests and eta == "soon":
+        return                  # пока ждали, официант уже подошёл и закрыл заявку
+    if time.time() - _eta_said.get(table, 0) < ETA_GAP_S:
+        return
+    _eta_said[table] = time.time()
+    ws = dev["ws"]
+    try:
+        await send_json(ws, {"type": "announce", "text": text})
+        ok, _ = await speak(ws, text)
+        if not ok and USE_TTS and yandex.enabled:
+            await send_json(ws, {"type": "audio_end"})
+        await send_json(ws, {"type": "announce_end"})
+    except Exception as err:
+        log(f"Стол {table}: «{text}» не сказано — {err}")
+        return
+    log(f"Стол {table}: светильник сказал гостям «{text}»")
+    dialog_log(table, "eta", reply=text, note=f"официант {r.get('taken_by') or ''}, заявка {r['id']}")
+
+
 COMING_TEXT = "Официант уже идёт к вам."
 COMING_TOUCH = "Официант уже идёт к вам. Что ему передать?"
 
@@ -4018,12 +4074,17 @@ async def handle(ws, path=None):
                         await broadcast_waiters({"type": "request_done", "id": rid_req}, rest)
 
             elif kind == "request_take":
-                # официант нажал «Принял» (на часах): остальные видят, что заявка уже не их
+                # официант взял заявку («Иду» / «Через пару минут» на часах, «Принял» на телефоне): остальные видят, что она не их
                 rid = msg.get("id")
                 by = who or str(msg.get("name") or "официант").strip()[:40] or "официант"
+                eta = str(msg.get("eta") or "")
                 for r in [r for r in open_requests if r["id"] == rid and key_rid(r["table"]) == rest]:
+                    first = not r.get("taken_by")
                     r["taken_by"] = by
-                    log(f"Заявку {rid} (стол {r['table']}) принял: {by}")
+                    log(f"Заявку {rid} (стол {r['table']}) принял: {by}" +
+                        {"now": " («Иду»)", "soon": " («Через пару минут»)"}.get(eta, ""))
+                    if first and eta in ETA_TEXT:
+                        asyncio.create_task(eta_announce(r, eta))
                 await broadcast_waiters({"type": "request_taken", "id": rid, "by": by}, rest)
 
             elif kind == "watch_login":

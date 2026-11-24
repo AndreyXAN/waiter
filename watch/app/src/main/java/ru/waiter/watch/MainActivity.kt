@@ -1,23 +1,18 @@
 package ru.waiter.watch
 
 import android.Manifest
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.Gravity
-import android.view.KeyEvent
-import android.view.MotionEvent
-import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -26,11 +21,11 @@ import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 
-/** Список открытых заявок: новые сверху, у каждой «Принял» и «Выполнено». */
+/** Список открытых заявок: новые сверху, у каждой «Иду» / «Через пару минут» и «Выполнено». */
 class MainActivity : Activity() {
 
     private lateinit var list: LinearLayout
-    private val render: () -> Unit = { if (!holding) draw() }
+    private val render: () -> Unit = { draw() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,21 +40,18 @@ class MainActivity : Activity() {
             startActivity(Intent(this, SettingsActivity::class.java))
             return
         }
-        // уведомления и микрофон (рация) — одним запросом
+        // уведомления (рации больше нет — микрофон не нужен)
         val need = listOfNotNull(
             Manifest.permission.POST_NOTIFICATIONS.takeIf { Build.VERSION.SDK_INT >= 33 },
-            Manifest.permission.RECORD_AUDIO,
         ).filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
         if (need.isNotEmpty()) requestPermissions(need.toTypedArray(), 1) else askBatteryOnce(cfg)
-        // приложение на экране: служба поднимается с микрофоном, и кнопка наушника работает при погашенном экране
-        WaiterService.start(this, WaiterService.ACTION_MIC)
+        WaiterService.start(this)
         Store.listen(render)
         Updater.check(this)
         draw()
     }
 
     override fun onPause() {
-        pttUp()                                  // ушли с экрана с зажатой кнопкой — отправляем, что успели
         Store.unlisten(render)
         list.removeCallbacks(qrTick)
         pinMode = false
@@ -67,7 +59,6 @@ class MainActivity : Activity() {
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        WaiterService.start(this, WaiterService.ACTION_MIC)      // микрофон только что разрешили
         askBatteryOnce(Prefs(this))
     }
 
@@ -93,8 +84,6 @@ class MainActivity : Activity() {
         list.addView(Ui.text(this, (if (Store.online) "● " else "○ ") + Store.status, 13f,
             if (Store.online) Ui.GREEN else Ui.RED, center = true))
 
-        drawRadio()
-
         if (Store.requests.isEmpty()) {
             list.addView(Ui.text(this, "\nНовых заявок нет", 16f, Ui.MUTED, center = true))
         }
@@ -108,7 +97,11 @@ class MainActivity : Activity() {
             if (r.takenBy.isNotEmpty()) {
                 c.addView(Ui.text(this, "Принял: ${r.takenBy}", 13f, Ui.GREEN))
             } else {
-                c.addView(Ui.button(this, "Принял", Ui.ORANGE) { WaiterService.start(this, WaiterService.ACTION_TAKE, r.id) })
+                // вместо «Принял» (просьба Андрея 24.11.2026): светильник стола сам скажет гостям, что официант идёт
+                c.addView(Ui.button(this, "Иду", Ui.ORANGE) { WaiterService.start(this, WaiterService.ACTION_GO, r.id) })
+                c.addView(Ui.button(this, "Через пару минут", Ui.ORANGE) {
+                    WaiterService.start(this, WaiterService.ACTION_SOON, r.id)
+                })
             }
             c.addView(Ui.button(this, "Выполнено", Ui.GREEN) { WaiterService.start(this, WaiterService.ACTION_DONE, r.id) })
             list.addView(c)
@@ -130,109 +123,6 @@ class MainActivity : Activity() {
         list.addView(Ui.button(this, "Настройки", Ui.MUTED) {
             startActivity(Intent(this, SettingsActivity::class.java))
         })
-    }
-
-    // ---------- рация: держишь кнопку — говоришь, отпустил — отправилось ----------
-
-    private var holding = false                 // кнопку рации держат: экран не перерисовываем (иначе касание сорвётся)
-    private var holdBtn: Button? = null
-    private var backHold = false                // «Назад» на корпусе зажали надолго — это рация, а не «назад»
-
-    private fun pttDown() {
-        if (holding) return
-        holding = true
-        WaiterService.start(this, WaiterService.ACTION_PTT_DOWN)
-        holdBtn?.let { it.text = "Говорите… отпустите"; (it.background as? GradientDrawable)?.setColor(Ui.RED) }
-    }
-
-    private fun pttUp() {
-        if (!holding) return
-        holding = false
-        WaiterService.start(this, WaiterService.ACTION_PTT_UP)
-        draw()
-    }
-
-    @SuppressLint("ClickableViewAccessibility")
-    private fun holdButton(): Button = Ui.button(this, "● Держите и говорите", Ui.GREEN) {}.apply {
-        layoutParams.height = Ui.dp(this@MainActivity, 64)
-        setOnTouchListener { v, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    v.parent.requestDisallowInterceptTouchEvent(true)   // палец сдвинулся — не прокрутка, запись идёт
-                    pttDown()
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> pttUp()
-            }
-            true
-        }
-    }
-
-    // Кнопки на корпусе: многофункциональные (STEM) — сразу рация; «Назад» — рация при долгом нажатии,
-    // короткое нажатие остаётся «назад». Работают, пока приложение на экране.
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode in STEMS && Store.waiter.isNotEmpty()) {
-            if (event.repeatCount == 0) pttDown()
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_BACK && Store.waiter.isNotEmpty()) {
-            event.startTracking()
-            return true
-        }
-        return super.onKeyDown(keyCode, event)
-    }
-
-    override fun onKeyLongPress(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK && Store.waiter.isNotEmpty()) {
-            backHold = true
-            pttDown()
-            return true
-        }
-        return super.onKeyLongPress(keyCode, event)
-    }
-
-    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode in STEMS && holding) {
-            pttUp()
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_BACK && backHold) {
-            backHold = false
-            pttUp()
-            return true
-        }
-        return super.onKeyUp(keyCode, event)
-    }
-
-    private fun drawRadio() {
-        Store.choice?.let { c ->
-            val card = Ui.card(this)
-            card.addView(Ui.text(this, "Кому отправить?", 15f, Ui.ORANGE, bold = true))
-            card.addView(Ui.text(this, c.text, 13f))
-            for ((to, name) in c.candidates) {
-                card.addView(Ui.button(this, name, Ui.ORANGE) {
-                    WaiterService.start(this, WaiterService.ACTION_STAFF_ROUTE, c.id, to = to)
-                })
-            }
-            card.addView(Ui.button(this, "Всем в смене", Ui.MUTED) {
-                WaiterService.start(this, WaiterService.ACTION_STAFF_ROUTE, c.id, to = -1)
-            })
-            list.addView(card)
-        }
-        holdBtn = holdButton().also { list.addView(it) }
-        if (Store.radioMsg.isNotEmpty()) list.addView(Ui.text(this, Store.radioMsg, 12f, Ui.MUTED, center = true))
-        // только непрослушанные: прослушал — карточка исчезает сама (свои отправленные здесь не копятся)
-        for (s in Store.staff.asReversed()) {
-            val card = Ui.card(this)
-            card.addView(Ui.text(this, s.title + " · " + s.time, 13f, Ui.ORANGE, bold = true))
-            if (s.table.isNotEmpty()) card.addView(Ui.text(this, "Стол ${s.table}", 18f, bold = true))
-            card.addView(Ui.text(this, s.text.ifEmpty { "Голосовое сообщение" }, 14f))
-            if (s.audio) card.addView(Ui.button(this, "▶ Прослушать", Ui.GREEN) {
-                WaiterService.start(this, WaiterService.ACTION_STAFF_PLAY, s.id)
-            }) else card.addView(Ui.button(this, "✓ Прочитано", Ui.MUTED) {
-                WaiterService.start(this, WaiterService.ACTION_STAFF_READ, s.id)
-            })
-            list.addView(card)
-        }
     }
 
     // ---------- обновление: одна кнопка ----------
@@ -353,7 +243,6 @@ class MainActivity : Activity() {
     }
 
     companion object {
-        private val STEMS = setOf(KeyEvent.KEYCODE_STEM_1, KeyEvent.KEYCODE_STEM_2, KeyEvent.KEYCODE_STEM_3)
         private const val QR_REFRESH_MS = 120_000L     // новый QR через 2 минуты (код живёт 3)
         private const val QR_LIFE_MS = 170_000L
     }
