@@ -946,8 +946,9 @@ class Assistant:
         if pending == "more_help" and toks:
             # «Передала официанту. Что-нибудь ещё?» — «да» (тест Андрея 24.11.2026: модель сразу советовала соте)
             if all(t in YES_WORDS or t in ("ну", "можно", "еще", "хочу") for t in toks):
-                state["pending"] = "call_help"
-                return Reply("advise", "Подсказать блюдо или напиток?")
+                # «Что-нибудь ещё?» — «да»: слушаем, сами не предлагаем (схема Андрея 24.11.2026)
+                state["pending"] = "take_order"
+                return Reply("take_order", "Слушаю.")
             if all(t in NO_WORDS or t in ("ничего", "пока", "все", "всё", "больше", "нам", "мне", "хватит", "достаточно")
                    for t in toks):
                 return Reply("decline", "Хорошо. Если что-то понадобится, скажите «Катя» или коснитесь светильника.")
@@ -2675,7 +2676,7 @@ class Assistant:
                      [act], [d.id])
 
     CALL_ASK = "Позвать официанта?"
-    CALL_EXTRA = "Зову официанта. Пока он идёт, могу чем-то помочь?"
+    CALL_EXTRA = "Официант идёт. Что ему передать?"
 
     def call_ask_reply(self, text, toks, state):
         """Ответ на «Позвать официанта?» после касания. None — гость сразу сказал своё (заказ, счёт, вопрос)."""
@@ -2692,11 +2693,29 @@ class Assistant:
                 return self.call_with_request(" ".join(rest), state, said_no=True)
             state["pending"] = "take_order"
             return Reply("decline", "Хорошо. Чем могу помочь?")
+        if has_word(toks, "счет", "счета", "рассчит", "расчет"):
+            # схема Андрея 24.11.2026: после касания гость сказал, что нужно, — передаём, ничего не предлагая
+            state.setdefault("offered", []).append("bill")
         if all(t in yes for t in toks) and not self.best_dishes([t for t in toks if len(t) >= 4 and t not in yes]):
             state["pending"] = "call_extra"
             act = action("call_waiter", "вызов официанта (гость коснулся светильника)")
             act["touch"] = True
             return Reply("call_waiter", self.CALL_EXTRA, [act])
+        lead = 0
+        while lead < len(toks) and toks[lead] in ("да", "давай", "давайте", "ага", "угу", "конечно", "зови", "позови",
+                                                   "позовите", "зовите", "пожалуйста", "и"):
+            lead += 1
+        if lead and lead < len(toks):
+            # «да, бокал пива», «да, счёт»: вызов уходит сразу, просьба — как на «Что ему передать?» (схема 24.11.2026)
+            rest = " ".join(toks[lead:])
+            state["pending"] = "call_extra"
+            r = self.call_extra_reply(rest, toks[lead:], state) or self._answer(rest, state)
+            if r and not any(a["type"] == "call_waiter" for a in r.actions):
+                act = action("call_waiter", "вызов официанта (гость коснулся светильника)")
+                act["touch"] = True
+                r.actions = [act] + r.actions
+                r.text = "Зову официанта. " + r.text
+            return r
         if has_word(toks, "посовет", "подскаж", "помоги", "помогите", "совет") and \
                 not self.match_categories(toks) and self.wants_advice(toks, "take_order"):
             return self.advise_start(toks, state)
@@ -2735,12 +2754,15 @@ class Assistant:
         quiet = {"нет", "не", "неа", "ничего", "надо", "нужно", "просто", "спасибо", "пусть", "подойдет", "подойти",
                  "сам", "сами", "скажу", "скажем", "пока", "все", "сейчас", "хорошо", "ладно", "ок", "жду", "ждем",
                  "ему", "лично", "позови", "позовите", "официанта", "официант", "а", "я", "мы", "да", "его"}
+        if has_word(toks, "счет", "счета", "рассчит", "расчет"):
+            # «Что ему передать?» — «счёт»: передаём, десерт не предлагаем (схема Андрея 24.11.2026)
+            state.setdefault("offered", []).append("bill")
         if toks and all(t in ("да", "ага", "угу", "конечно", "давай", "пожалуйста") for t in toks):
-            # «Пока он идёт, могу чем-то помочь?» — «да»: это согласие, а не отказ (тест Андрея 24.11.2026)
-            state["pending"] = "call_help"
-            return Reply("advise", "Подсказать блюдо или напиток?")
+            # «Что ему передать?» — «да»: слушаем дальше, сами ничего не предлагаем (схема Андрея 24.11.2026)
+            state["pending"] = "call_extra"
+            return Reply("take_order", "Слушаю. Что передать официанту?")
         if all(t in quiet for t in toks) and not has_word(toks, "повтор", "счет"):
-            return Reply("decline", "Хорошо, официант скоро подойдёт.")
+            return Reply("decline", "Хорошо.")
         if has_word(toks, "повтор") or re.search(r"\b(еще|ещё) (раз|того же|по одной|по одному)|то же самое", joined):
             # «повторить напитки»: что пили через Катю — тем же заказом; иначе передаём просьбой
             drinks = {}
@@ -2759,9 +2781,9 @@ class Assistant:
                              [action("service", "повторить напитки")])
         if self.is_call_waiter(toks) and not has_word(toks, "счет", "передай", "скажи", "чтобы", "принес"):
             return Reply("call_waiter", "Официант уже идёт к вам.")
-        if all(t in YES_WORDS or starts(t, "можеш", "можно", "помоги", "помоч", "хочу", "давай", "конечн") or t in ("да", "ну", "ага")
-               for t in toks):
-            # «Пока он идёт, могу чем-то помочь?» — «можешь»: спросить, чем именно (журнал 24.11.2026)
+        if all(t in YES_WORDS or starts(t, "можеш", "помоги", "помоч", "посовет", "подскаж", "совет") or
+               t in ("да", "ну", "ага", "что", "нибудь", "мне", "нам") for t in toks):
+            # «посоветуй», «помоги»: гость просит совета — только тогда наводящий вопрос (схема Андрея 24.11.2026)
             state["pending"] = "call_help"
             return Reply("advise", "Подсказать блюдо или напиток?")
         bill = has_word(toks, "счет", "счета", "рассчит", "расчет")

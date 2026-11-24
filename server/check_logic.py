@@ -9,7 +9,7 @@
 import os
 import sys
 import openpyxl
-from menu_logic import load_menu, Assistant, WINE_CATEGORY
+from menu_logic import load_menu, Assistant, WINE_CATEGORY, has_word, tokens
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(HERE, "tests", "menu_test.xlsx")
@@ -497,7 +497,7 @@ REAL = [
     ("с пряностями", "recommend", ["Принести"], []),
     ("да", "order_clarify", ["Всё верно"], ["бокал"]),
     ("да", "order", ["Передала официанту", "Что-нибудь ещё"], []),
-    ("да", "advise", ["Подсказать блюдо или напиток"], ["Советую"]),
+    ("да", "take_order", ["Слушаю"], ["Советую", "Подсказать"]),
     ("---",),
     ("Давай напиток", "advise", ["безалкогольное или покрепче"], []),
     ("Что-то легче", "advise", ["Пиво, бокал вина или лёгкий коктейль"], ["Лимонад"]),
@@ -660,15 +660,35 @@ if os.path.exists(real_path):
             print("       !!", b)
     # касание открытого стола, «Позвать официанта?»: «хочу выбрать» / «посмотрю» — без вызова (журнал 24.11.2026)
     for q, intent, has in (("Хочу выбрать", "advise", ["плотно"]), ("Я ещё посмотрю меню", "decline", ["не тороплю"]),
-                           ("Да", "call_waiter", ["Зову официанта"])):
+                           ("Да", "call_waiter", ["Официант идёт", "Что ему передать"]),
+                           ("Да, два капучино", "order_clarify", ["Зову официанта", "Всё верно"]),
+                           ("Да, счёт", "bill_ask", ["Зову официанта", "общий или раздельный"])):
         reply = rbot.answer(q, {"pending": "call_ask"})
         calls = [a for a in reply.actions if a.get("type") == "call_waiter"]
         bad = ([f"намерение {reply.intent!r}"] if reply.intent != intent else []) + \
             [f"нет: {h!r}" for h in has if h.lower() not in reply.text.lower()] + \
-            (["лишний вызов официанта"] if calls and intent != "call_waiter" else [])
+            (["лишний вызов официанта"] if calls and not q.startswith("Да") else []) + \
+            (["нет вызова официанта"] if q.startswith("Да") and not calls else []) + \
+            (["предлагает лишнее"] if has_word(tokens(reply.text), "десерт", "советую", "подсказать") else [])
         real_total += 1
         real_ok += not bad
         print(f"{'OK ' if not bad else 'ОШИБКА'} «Позвать официанта?» → {q} -> {reply.text}")
+        for b in bad:
+            print("       !!", b)
+    # «Официант идёт. Что ему передать?» (схема Андрея 24.11.2026): конкретное — «Всё верно?» без советов,
+    # «посоветуй» — наводящий вопрос, «ничего» — «Хорошо»
+    for q, intent, has, no in (("Два капучино", "order_clarify", ["Всё верно"], ["Советую", "десерт"]),
+                               ("Счёт", "bill_ask", ["общий или раздельный"], ["десерт"]),
+                               ("Посоветуй", "advise", ["блюдо или напиток"], ["Советую"]),
+                               ("Ничего", "decline", ["Хорошо"], ["Подсказать", "Советую"]),
+                               ("Да", "take_order", ["Что передать"], ["Подсказать", "Советую"])):
+        reply = rbot.answer(q, {"pending": "call_extra"})
+        bad = ([f"намерение {reply.intent!r}"] if reply.intent != intent else []) + \
+            [f"нет: {h!r}" for h in has if h.lower() not in reply.text.lower()] + \
+            [f"лишнее: {n!r}" for n in no if n.lower() in reply.text.lower()]
+        real_total += 1
+        real_ok += not bad
+        print(f"{'OK ' if not bad else 'ОШИБКА'} «Что ему передать?» → {q} -> {reply.text}")
         for b in bad:
             print("       !!", b)
     print(f"\nНастоящее меню: пройдено {real_ok} из {real_total}")

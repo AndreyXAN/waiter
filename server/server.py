@@ -2136,7 +2136,7 @@ def waiter_coming(table):
 
 
 COMING_TEXT = "Официант уже идёт к вам."
-COMING_TOUCH = "Официант уже идёт к вам. Пока он идёт, могу чем-то помочь?"
+COMING_TOUCH = "Официант уже идёт к вам. Что ему передать?"
 
 
 def coming_reply(table, reply):
@@ -2145,7 +2145,7 @@ def coming_reply(table, reply):
         return
     reply.actions = [a for a in reply.actions if a["type"] != "call_waiter"]
     text = reply.text
-    if text.startswith("Зову официанта. Пока он идёт"):
+    if text.startswith("Зову официанта. Пока он идёт") or text == bot.CALL_EXTRA:
         reply.text = COMING_TOUCH
     elif text.startswith("Зову официанта. "):
         reply.text = "Официант уже идёт. " + text[len("Зову официанта. "):]
