@@ -3148,6 +3148,22 @@ async def flush_order(table, why):
     return phrase + " Детали уточнит официант."
 
 
+def unasked_dishes(heard, reply):
+    """Ответ модели называет блюда (не напитки), а гость не назвал ни блюда, ни раздела, ни продукта и ничего не заказал."""
+    if reply.intent != "chat" or reply.actions:
+        return False
+    low = reply.text.lower()
+    named = [d for d in bot.dishes if not bot.is_drink(d) and d.category != WINE_CATEGORY and
+             len(d.name) >= 6 and d.name.lower()[:14] in low]
+    if not named:
+        return False
+    toks = tokens(heard)
+    if bot.match_categories(toks) or bot.best_dishes([t for t in toks if len(t) >= 4]):
+        return False
+    return not has_word(toks, "мяс", "рыб", "кур", "птиц", "кревет", "морепрод", "салат", "суп", "паст", "пицц", "ролл",
+                        "десерт", "закус", "горяч", "овощ", "вегетар", "остр", "сладк", "сытн", "легк", "перекус")
+
+
 async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, chat=""):
     """dry: проверка (ключ журнала) — заявки официанту не создаются, вместо озвучки только замер её времени."""
     t = time.time()
@@ -3234,6 +3250,13 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if filler and think["said"]:
             # пометка после ступени: раньше via ступени её затирал, и в журнале фраза-пауза не была видна
             via = (via + "+" if via else "") + "think"
+        if usage is not None and unasked_dishes(heard, reply):
+            # модель сама советует блюда, о которых гость не спрашивал (тест Андрея 24.11.2026: соте и ризони
+            # на «да», «скажи», «продолжаем») — как официант: сначала вопрос
+            log(f"   модель советует блюда без запроса гостя: {reply.text!r} -> наводящий вопрос")
+            reply.text = "Подсказать блюдо или напиток?"
+            state["pending"] = "call_help"
+            via += "+ask"
     if usage is not None:
         pass    # разговорная схема уже ответила: старые шаги с моделью не нужны
     # языковая модель 1: непонятную фразу переписываем в простой вопрос, дальше отвечают обычные правила
