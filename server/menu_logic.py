@@ -645,6 +645,19 @@ def action(kind, text="", items=None):
     return {"type": kind, "text": text, "items": items or []}
 
 
+def drop_lead_word(lead, items):
+    """«Пиво у нас «Разливное пиво», «Бутылочное пиво»…» — слово три раза подряд (тест Андрея 24.11.2026).
+    Все названия содержат слово раздела — список без него: ["разливное", "бутылочное"]; иначе None."""
+    word = (lead.split() or [""])[0]
+    if len(items) < 2 or len(word) < 3:
+        return None
+    pat = re.compile(rf"(?i)(?<!\w){re.escape(word)}(?!\w)")
+    if not all(pat.search(d.name) for d in items):
+        return None
+    short = [re.sub(r"\s+", " ", pat.sub("", d.name)).strip(" ,-").lower() for d in items]
+    return short if all(short) else None
+
+
 class Assistant:
     def __init__(self, dishes):
         self.dishes = dishes
@@ -2865,7 +2878,7 @@ class Assistant:
                   "можно", "нибудь", "может", "будем", "буду", "закаж", "бокал", "стакан", "чашк", "чашеч", "порц", "чтоб")
     DRINK_ROOT = ("напит", "выпить", "выпьем", "попить", "пить", "попьем", "выпивк")
     DRINK_SOFT = ("безалког", "безалк")
-    DRINK_STRONG = ("покрепч", "крепк", "алкогол", "градус", "выпивк")
+    DRINK_STRONG = ("покрепч", "крепк", "крепч", "алкогол", "градус", "выпивк")
 
     def drink_words(self, toks):
         """Слова гостя без «хочу, давай, бокал…»: что осталось — то и просит."""
@@ -2985,6 +2998,10 @@ class Assistant:
             text = "Тогда советую " + (", ".join(names[:-1]) + " или " + names[-1] if len(names) > 1 else names[0]) + "."
             return Reply("recommend", text + (" Что выберете?" if len(pick) > 1 else " Принести?"), [],
                          [d.id for d in pick])
+        short = drop_lead_word(cat, pick)
+        if short:
+            return Reply("recommend", f"{lead} есть " + join_names(short) + more + "." + tail +
+                         " Что выберете?", [], [d.id for d in pick])
         return Reply("recommend", f"{lead} у нас " + join_names([f"«{d.name}»" for d in pick]) + more + "." +
                      tail + (" Что выберете?" if len(pick) > 1 else " Принести?"), [], [d.id for d in pick])
 
@@ -2992,7 +3009,8 @@ class Assistant:
         """Напиток без названия: «давай напиток», «что-нибудь безалкогольное», «хочу виски», «бокал вина».
         None — гость назвал конкретную позицию или говорит не о напитках."""
         if not toks or len(toks) > 8 or "?" in text or \
-                (asks(toks) and not has_word(toks, "посовет", "подскаж", "подбер", "подобр", "помог")):
+                (asks(toks) and not has_word(toks, "посовет", "подскаж", "подбер", "подобр", "помог") and
+                 not (pending == "advise_drink" and has_word(toks, "легч", "полегч", "крепч", "покрепч"))):
             return None                 # вопрос «что выпить?», «есть безалкогольные?» — обзор бара, как раньше
         stage = state.pop("drink", None) if pending == "advise_drink" else None
         if stage == "tree":
@@ -3068,12 +3086,21 @@ class Assistant:
                 state["order_list"] = True
                 return r
             return None
+        light = stage in ("root", "strong") and not soft and has_word(w, "легч", "полегч", "легк", "легон")
+        if light and all(starts(t, "легч", "полегч", "легк", "легон", "что", "нибудь", "так", "чего", "бы") for t in w):
+            # «что-то легче» на «безалкогольное или покрепче?» (тест Андрея 24.11.2026): лёгкий алкоголь, не лимонад
+            state["pending"], state["drink"] = "advise_drink", "strong"
+            return Reply("advise", "Пиво, бокал вина или лёгкий коктейль?")
         if soft and not rest:
             state["pending"], state["drink"] = "advise_drink", "soft"
             return Reply("advise", "Лимонад, свежевыжатый сок, чай или кофе? Есть и безалкогольные коктейли.")
         if strong and not rest:
+            # не больше трёх вариантов за раз (тест Андрея 24.11.2026: было шесть в одной фразе)
+            again = stage == "strong"
             state["pending"], state["drink"] = "advise_drink", "strong"
-            return Reply("advise", "Пиво, вино или коктейль? Из крепкого есть виски, коньяк и настойки.")
+            if again:
+                return Reply("advise", "Виски, коньяк или настойка?")
+            return Reply("advise", "Пиво, вино или что-то крепче?")
         if not rest and has_word(w, *self.DRINK_ROOT, "напиток"):
             state["pending"], state["drink"] = "advise_drink", "root"
             return Reply("advise", "С удовольствием. Вам что-нибудь безалкогольное или покрепче?")
@@ -3556,7 +3583,9 @@ class Assistant:
             if now[0].story:
                 t += " " + (now[0].story if now[0].category == WINE_CATEGORY else self.pitch(now[0]))
             return Reply("recommend", t, [], [now[0].id])
-        t = f"{lead} у нас " + join_names([quoted(d.name) for d in now]) + "."
+        short = drop_lead_word(lead, now)
+        t = (f"{lead} есть " + join_names(short) + ".") if short else \
+            (f"{lead} у нас " + join_names([quoted(d.name) for d in now]) + ".")
         hits = [d for d in now if d.hit]
         if len(hits) == 1:
             t += f" Гости чаще берут {quoted(hits[0].name)}."
