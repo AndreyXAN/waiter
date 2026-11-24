@@ -90,7 +90,7 @@ class WaiterService : Service() {
             ACTION_GO -> take(id, "now")
             ACTION_SOON -> take(id, "soon")
             ACTION_DONE -> done(id)
-            ACTION_RECONNECT -> { authFailed = false; reconnectNow() }
+            ACTION_RECONNECT -> { authFailed = false; Store.badKey = false; reconnectNow() }
             ACTION_LOGIN -> login(intent.getStringExtra(EXTRA_PIN) ?: "")
             ACTION_LOGOUT -> logout()
             ACTION_QR -> askQr()
@@ -122,7 +122,8 @@ class WaiterService : Service() {
         main.removeCallbacks(reconnect)
         val cfg = Prefs(this)
         if (cfg.key.isEmpty()) {
-            Store.setStatus(false, "Нужен пароль: откройте настройки")
+            Store.badKey = true
+            Store.setStatus(false, "Нужен пароль сервера")
             return
         }
         val my = ++gen
@@ -157,6 +158,7 @@ class WaiterService : Service() {
         ws = null
         if (code == 4001) {
             authFailed = true
+            Store.badKey = true
             Store.setStatus(false, "Пароль не подошёл")
             return
         }
@@ -267,6 +269,7 @@ class WaiterService : Service() {
             }
             "error" -> if (m.optString("where") == "auth") {
                 authFailed = true
+                Store.badKey = true
                 val msg = m.optString("message")
                 Store.setStatus(false, when {
                     msg.contains("попыток") -> "Много неверных паролей, подождите 15 минут"

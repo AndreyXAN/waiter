@@ -61,6 +61,8 @@ object Store {
     fun unlisten(l: () -> Unit) { listeners.remove(l) }
     fun changed() = main.post { listeners.toList().forEach { it() } }
 
+    var badKey = false       // пароль сервера не задан или не подошёл: только тогда видна кнопка «Пароль сервера»
+
     fun setStatus(online: Boolean, status: String) {
         this.online = online
         this.status = status
