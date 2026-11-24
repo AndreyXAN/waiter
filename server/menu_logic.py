@@ -890,6 +890,14 @@ class Assistant:
             r = self.call_extra_reply(text, toks, state)
             if r:
                 return r
+        if 2 <= len(toks) <= 12 and has_word(toks, "посытн", "поплотн", "сытн", "наесть") and \
+                not self.match_categories(toks) and \
+                not self.best_dishes([t for t in toks if len(t) >= 4 and t not in STOP and
+                                      not starts(t, "посытн", "поплотн", "сытн", "наесть", "нибудь", "съел", "съест", "хоч")]):
+            # «я б чего-нибудь съел посытнее» (журнал 23.11): не два блюда наугад, а вопрос, как у официанта
+            r = self.advise_reply(toks, {}, state)
+            if r:
+                return r
         # «не знаю, посоветуй что-нибудь»: как официант — сначала один вопрос, потом одно-два блюда (заход 1)
         adv = state.pop("advise", None)
         if pending == "advise" and adv is not None and toks:
@@ -2617,7 +2625,7 @@ class Assistant:
                 return r
         return None
 
-    ADVISE_MAIN = ("плотн", "сыт", "голод", "поесть", "горяч", "основн", "обед", "ужин", "наесть", "сытн")
+    ADVISE_MAIN = ("плотн", "сыт", "голод", "поесть", "горяч", "основн", "обед", "ужин", "наесть", "сытн", "посытн", "поплотн")
     ADVISE_LIGHT = ("перекус", "легк", "легон", "немного", "небольш", "закус", "салат", "чуть")
     ADVISE_KIND = (("мясо", ("мяс", "говяд", "свин", "стейк", "барани")), ("птица", ("птиц", "куриц", "курочк", "индейк")),
                    ("рыба", ("рыб", "лосос")), ("морепродукты", ("морепрод", "кревет", "кальмар", "мидии")),
@@ -2738,6 +2746,7 @@ class Assistant:
     # напитки как у официанта (просьба Андрея 23.11.2026, «давай напиток» → «передала: напиток» — ерунда):
     # общее слово — один наводящий вопрос, раздел из многих позиций — три названия и «какой вам?», без длинных списков
     DRINK_FILL = ("хочу", "хотим", "хотел", "хотела", "давай", "давайте", "принес", "принест", "дайт", "дай", "налей",
+                  "помог", "подобр", "подбер", "подбир", "посовет", "подскаж", "выбер", "выбр",
                   "можно", "нибудь", "может", "будем", "буду", "закаж", "бокал", "стакан", "чашк", "чашеч", "порц", "чтоб")
     DRINK_ROOT = ("напит", "выпить", "выпьем", "попить", "пить", "попьем", "выпивк")
     DRINK_SOFT = ("безалког", "безалк")
@@ -2776,7 +2785,8 @@ class Assistant:
     def drink_guide(self, text, toks, state, pending):
         """Напиток без названия: «давай напиток», «что-нибудь безалкогольное», «хочу виски», «бокал вина».
         None — гость назвал конкретную позицию или говорит не о напитках."""
-        if not toks or len(toks) > 8 or asks(toks) or "?" in text:
+        if not toks or len(toks) > 8 or "?" in text or \
+                (asks(toks) and not has_word(toks, "посовет", "подскаж", "подбер", "подобр", "помог")):
             return None                 # вопрос «что выпить?», «есть безалкогольные?» — обзор бара, как раньше
         stage = state.pop("drink", None) if pending == "advise_drink" else None
         if stage is None and (self.is_cancel(toks) or has_word(toks, "нет", "не")):
@@ -2793,7 +2803,7 @@ class Assistant:
                                                          for t in w)):
             color = next((v for k, v in self.WINE_COLORS.items() if has_word(w, k)), None)
             if color:
-                r = self.answer(f"Посоветуйте {color} вино", state)
+                r = self.answer(f"Посоветуйте {color} вино?", state)     # «?» — без повторного входа сюда
                 if r and r.intent == "recommend":
                     r.text = r.text.replace(" Скажите, к какому блюду, и я подберу вино к нему.", " Что выберете?")
                     state["pending"] = "take_order"
