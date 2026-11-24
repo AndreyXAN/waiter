@@ -33,6 +33,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import menu_check
+try:
+    import wine_stories           # истории о винах (папка сервера Кати); нет файла — раздела нет
+except ImportError:
+    wine_stories = None
 from store import Store, check_password, norm_email
 
 try:
@@ -811,6 +815,8 @@ class Handler(BaseHTTPRequestHandler):
                 mid = store.add_menu(rid, fname, original, rep["dishes"], rep["ok"], rep, user["id"])
                 log("Меню загружено: ресторан", rid, original, "блюд", rep["dishes"], "ok" if rep["ok"] else "ОШИБКИ")
                 return self.send(HTTPStatus.OK, {"id": mid, "report": rep})
+        if parts == ["wines"]:
+            return self.api_wines(method, rid)
         if parts and parts[0].isdigit():
             m = store.menu(rid, int(parts[0]))
             need(m, "Нет такого меню.", HTTPStatus.NOT_FOUND)
@@ -832,6 +838,27 @@ class Handler(BaseHTTPRequestHandler):
                                  [("Content-Disposition", "attachment; filename=\"menu-%d.xlsx\"" % m["id"])])
         raise ApiError(HTTPStatus.NOT_FOUND, "Нет такого действия.")
 
+
+    def api_wines(self, method, rid):
+        """Истории о винах включённого меню: GET — список (исходная история, своя, что сверить);
+        POST {name, text} — своя история ресторана (пустой текст — вернуть исходную). Катя берёт её через 5 с."""
+        need(wine_stories, "Истории о винах ещё не установлены на сервере.", HTTPStatus.NOT_FOUND)
+        active = next((m for m in store.menus(rid) if m["active"]), None)
+        need(active, "Сначала включите меню.")
+        dishes = menu_check.load_menu(os.path.join(restaurant_dir(rid), store.menu(rid, active["id"])["file"]))
+        own = os.path.join(restaurant_dir(rid), wine_stories.OWN_NAME)
+        if method == "GET":
+            return self.send(HTTPStatus.OK, {"wines": wine_stories.table(dishes, own)})
+        if method == "POST":
+            body = self.json_body()
+            name = text_field(body, "name", 200, required=True)
+            text = text_field(body, "text", wine_stories.MAX_TEXT)
+            need(any(d.name == name and d.category == "Вино" for d in dishes), "Такого вина нет в меню.")
+            need(not re.search(r"\d+\s*(руб|₽)", text), "Цену в историю не пишите: Катя называет её, только если гость спросит.")
+            wine_stories.save_own(own, name, text)
+            log("История вина:", "ресторан", rid, name, "своя" if text else "исходная")
+            return self.send(HTTPStatus.OK, {"wines": wine_stories.table(dishes, own)})
+        raise ApiError(HTTPStatus.METHOD_NOT_ALLOWED, "Нет такого действия.")
 
     def api_iiko(self, method, user, rid, parts):
         """Связь с кассой iiko. Из iiko только читаем; меняется лишь база кабинета (связь, столы, официанты)."""

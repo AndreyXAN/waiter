@@ -12,6 +12,11 @@ import re
 import time
 from dataclasses import dataclass, field
 
+try:
+    import wine_stories            # истории о винах (готовые тексты); нет файла — Катя работает без них
+except ImportError:
+    wine_stories = None
+
 import openpyxl
 
 DISCLAIMER = "Это справочная информация: при аллергии, пожалуйста, уточните у официанта."
@@ -463,6 +468,7 @@ PRONOUNS = {"он", "она", "оно", "его", "него", "нем", "нём"
 FEATURE_TERMS = [("остр", "остр", "острое"), ("вегетариан", "вегетариан", "вегетарианское"),
                  ("постн", "вегетариан", "вегетарианское")]
 
+WINE_STORY_ASK = "Хотите, расскажу о нём?"
 YES_WORDS = {"да", "давай", "давайте", "ага", "угу", "позови", "позовите", "пожалуйста", "конечно", "хорошо", "ок"}
 NO_WORDS = {"нет", "не", "неа", "спасибо", "отмена"}
 
@@ -656,6 +662,8 @@ class Assistant:
         self.by_name = {d.name.lower(): d for d in dishes}
         self.assistant_name = "помощник"   # имя из листа «Заведение», сервер ставит своё
         self.drink_cats = [c for c in self.categories if c != WINE_CATEGORY and self._drink_category(c)]
+        # истории о винах: {id вина: текст}; сервер подменяет на истории ресторана из кабинета
+        self.wine_stories = wine_stories.texts(dishes) if wine_stories else {}
 
     def _drink_category(self, c):
         if any(starts(t, *DRINK_CATEGORY_STEMS) for t in tokens(c)):
@@ -835,6 +843,12 @@ class Assistant:
             state["list_all"] = bool(more.get("all_mode"))     # «перечисли все…» — дальше тоже по номерам
             return self.say_list(more["lead"], [self.by_id[i] for i in more["ids"] if i in self.by_id], state,
                                  start=more["start"], tail=more.get("tail", ""), all_ids=more.get("all"))
+        offer = state.pop("wine_offer", None)
+        if pending == "wine_story" and offer in self.wine_stories and toks:
+            # «Хотите, расскажу о нём?» — «да», «расскажите», «конечно» / «нет, спасибо»
+            r = self.wine_story_answer(toks, offer, state)
+            if r:
+                return r
         if pending not in ("relay", "bill_upsell", "bill_pay") and toks:
             r = self.drink_guide(text, toks, state, pending)
             if r:
@@ -1515,7 +1529,8 @@ class Assistant:
             if r:
                 return r
             if dish.category == WINE_CATEGORY:
-                return self.remember(Reply("composition", f"Вино «{dish.name}»: {dish.composition}."), state, dish)
+                return self.offer_wine_story(self.remember(Reply("composition", f"Вино «{dish.name}»: {dish.composition}."),
+                                                           state, dish), dish, state)
             # «что в карбонаре и сколько она стоит?» — отвечаем на оба вопроса
             cost = f" Стоит {price_words(dish)}." if has_word(toks, "стоит", "стоим", "цена", "цену", "почем") else ""
             return self.remember(Reply("composition",
@@ -1537,6 +1552,8 @@ class Assistant:
             r = self.need_dish(dish, ambiguous, state, "рассказать")
             if r:
                 return r
+            if dish.id in self.wine_stories:
+                return self.tell_wine(dish, state)
             if dish.story:
                 text = dish.story if dish.category == WINE_CATEGORY else self.pitch(dish)
                 return self.remember(Reply("story", text, verbatim=True), state, dish)
@@ -1646,7 +1663,8 @@ class Assistant:
             t = f"{dish.name}: {dish.composition}. {rub(dish.price)} за {'бокал' if glass else 'бутылку'}."
             if dish.story:
                 t += " " + dish.story.strip()
-            return self.remember(Reply("dish_info", t + self.avail_suffix(dish)), state, dish)
+            return self.offer_wine_story(self.remember(Reply("dish_info", t + self.avail_suffix(dish)), state, dish),
+                                         dish, state)
         if dish:
             vol = f", {say_volume(dish.volume)}" if dish.volume else ""
             return self.remember(Reply("dish_info", f"{dish.name}: {price_words(dish)}{vol}. "
@@ -1680,6 +1698,45 @@ class Assistant:
         listed = [f"{n}, {portions(q)}" if q > 1 else n for n, q in total.items()]
         listed += [a for a in asked if a not in listed]
         return Reply("orders", f"Через меня вы передали официанту: {join_names(listed)}.")
+
+    # ---------- истории о винах (готовые тексты, wine_stories.py) ----------
+
+    def tell_wine(self, wine, state):
+        told = state.setdefault("wine_told", [])
+        if wine.id not in told:
+            told.append(wine.id)
+        return self.remember(Reply("wine_story", self.wine_stories[wine.id], verbatim=True), state, wine)
+
+    def offer_wine_story(self, reply, wine, state):
+        """Гость заинтересовался одним вином: «Хотите, расскажу о нём?» — один раз за визит на вино, не навязываем.
+        Не добавляем, если ответ уже с вопросом («Что выберете?», «Бокал или бутылку?») или Катя чего-то ждёт."""
+        if not wine or wine.id not in self.wine_stories or not wine.available or state.get("pending") or \
+                state.get("pending_order") or reply.text.rstrip().endswith("?") or \
+                wine.id in state.get("wine_told", []) or wine.id in state.get("wine_offered", []):
+            return reply
+        state.setdefault("wine_offered", []).append(wine.id)
+        state["pending"], state["wine_offer"] = "wine_story", wine.id
+        reply.text = reply.text.rstrip() + " " + WINE_STORY_ASK
+        return reply
+
+    def wine_story_answer(self, toks, wine_id, state):
+        wine = self.by_id.get(wine_id)
+        if not wine:
+            return None
+        # только чистое согласие: «хорошо, закажи бокальчик», «хочу мачете» — уже заказ, его разберут дальше
+        agree = YES_WORDS | THANKS_FILLER | {"расскажи", "расскажите", "рассказывай", "рассказывайте", "интересно",
+                                             "можно", "хочу", "хотим", "хотелось", "бы", "было", "послушаю", "послушаем",
+                                             "с", "удовольствием", "радостью", "конечно", "давай", "давайте", "ну",
+                                             "пожалуй", "о", "нем", "нём", "про", "него", "это", "мне", "нам"}
+        strong = (YES_WORDS - {"пожалуйста"}) | {"расскажи", "расскажите", "рассказывай", "рассказывайте", "интересно",
+                                                 "можно", "хочу", "хотим", "послушаю", "послушаем", "удовольствием"}
+        if len(toks) <= 6 and all(t in agree for t in toks) and any(t in strong for t in toks) and \
+                not any(t in ("нет", "не", "неа") for t in toks):
+            return self.tell_wine(wine, state)
+        if len(toks) <= 4 and all(t in NO_WORDS | THANKS_WORDS | THANKS_FILLER | {"пожалуйста", "надо", "нужно", "стоит"}
+                                  for t in toks) and (any(t in ("нет", "не", "неа") for t in toks) or toks == ["спасибо"]):
+            return Reply("wine_story_no", "Хорошо. Если что-то понадобится, я рядом.")
+        return None                 # гость спросил о другом: отвечаем как обычно
 
     def remember(self, reply, state, dish):
         if dish is not None:
@@ -3657,7 +3714,7 @@ class Assistant:
             t = f"Вино к блюду «{d.name}», {w.name}, сейчас закончилось. Официант подскажет замену."
         r = Reply("wine_pairing", t, [], [w.id, d.id])
         state["last_dish"] = w.id   # «а сколько бутылка?» — уже про вино
-        return r
+        return self.offer_wine_story(r, w, state)
 
     # ---------- рекомендации ----------
 
