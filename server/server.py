@@ -217,7 +217,7 @@ FREE_KEEP = {"orders", "call_waiter", "bill", "bill_offer", "pay_help", "bye", "
              "welcome", "take_order", "bill_upsell", "bill_ask", "order_fix", "advise", "call_extra", "wait_ask"}
 # шаги официанта, которые ведут правила (заходы Андрея 23.11.2026): «Всё верно?», «что подать первым?»,
 # «к стейку бокал вина?», «десерт перед счётом?» — ответ гостя на них разбирают правила, а не модель
-WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise", "call_extra", "call_ask", "advise_drink"}
+WAITER_STEPS = {"serve_first", "offer", "bill_upsell", "bill_pay", "welcome", "advise", "call_extra", "call_ask", "advise_drink", "call_help"}
 # о блюде Катя рассказывает своими словами на основе «Подачи» и состава, а не дословно (просьба Андрея 23.11.2026)
 FREE_OWN_WORDS = {"story", "dish_info"}
 FREE_ORDERISH = {"order", "order_clarify", "cart_order", "order_dup", "order_cancel", "modify"}
