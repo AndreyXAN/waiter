@@ -2652,6 +2652,15 @@ class Assistant:
         if has_word(toks, "посовет", "подскаж", "помоги", "помогите", "совет") and \
                 not self.match_categories(toks) and self.wants_advice(toks, "take_order"):
             return self.advise_start(toks, state)
+        if has_word(toks, "посмотр", "подума", "гляну") and not has_word(toks, "посовет", "подскаж", "помог") and \
+                not self.best_dishes([t for t in toks if len(t) >= 4 and not starts(t, "посмотр", "подума", "гляну")]):
+            state["pending"] = "take_order"
+            return Reply("decline", "Хорошо, не тороплю. Если захотите подсказку, просто скажите.")
+        if has_word(toks, "выбр", "выбир", "определ", "решит", "решу") and \
+                not self.best_dishes([t for t in toks if len(t) >= 4 and not starts(t, "выбр", "выбир", "посмотр",
+                                                                                    "подума", "хоч", "хотел")]):
+            # «хочу выбрать», «я ещё посмотрю» — гость выбирает сам: наводящие вопросы, официанта не зовём (журнал 24.11)
+            return self.advise_start(toks, state)
         return self.call_with_request(text, state)
 
     def call_with_request(self, text, state, said_no=False):
