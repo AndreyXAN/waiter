@@ -239,6 +239,9 @@ LOGS_MAX_LINES = 3000                                   # больше стро�
 _dialog_day = [""]
 
 
+REMARKS_DIR = os.path.join(DATA_DIR, "remarks")
+
+
 def dialog_log(table, kind, **fields):
     """Одна строка журнала: что сказал гость, что ответил помощник. Звук не пишется.
     Файлы старше DIALOG_DAYS дней удаляются сами."""
@@ -414,7 +417,8 @@ SILENCE_S = float(os.environ.get("SILENCE_S", "6"))          # сколько ж
 # сначала до неё доходит и проигрывается «Чем вам помочь?», а при слабом Wi-Fi звук ещё и опаздывает.
 # Поэтому для неё сервер ждёт дольше и не обрывает ход прощанием, пока плата ещё слушает гостя.
 VAD_EXTRA_S = float(os.environ.get("VAD_EXTRA_S", "10"))
-MAX_TURNS = int(os.environ.get("MAX_TURNS", "10"))           # максимум вопросов за одно нажатие
+MAX_TURNS = int(os.environ.get("MAX_TURNS", "30"))           # максимум вопросов за одно нажатие (просьба Андрея 24.11.2026: было 10)
+TURNS_LEFT_SAY = "Если нужно что-то ещё, коснитесь светильника."  # лимит кончился: не обрываем на вопросе молча
 GOODBYE_WORDS = {"нет", "неа", "спасибо", "ничего", "все", "всё", "хватит", "достаточно", "пока", "благодарю",
                  "стоп", "отбой", "свидания"}
 GOODBYE_FILLER = {"не", "надо", "нужно", "больше", "пожалуйста", "а", "ну", "вот", "уже", "так", "большое", "вам", "нам",
@@ -441,6 +445,39 @@ def is_goodbye(text):
 
 
 STOP_STEMS = ("стоп", "хватит", "замолч", "помолч", "отстан", "задолбал", "надоел", "заткн", "уймись")
+
+
+# «Катя, замечание: …» (просьба Андрея 24.11.2026): обучение на рабочем месте. Человек поправляет прошлый ответ Кати
+# голосом, сервер записывает замечание (REMARKS_DIR) вместе с этим ответом; Катя не заказывает, не советует и реплику не тратит.
+REMARK_RE = re.compile(r"^\W*(?:(?:ну|так|слушай)\s+)?(?:кат[яеюиь]|катенька)?\W*(?:замечани[еяй]|заметк[аиуе]|поправка)"
+                       r"(?:\s+(?:такое|такое\s+же|к\s+ответу|по\s+ответу))?(?=\W|$)\W*(.*)$", re.I | re.S)
+REMARK_SAVED = "Записала замечание. Продолжаем."
+REMARK_ASK = "Слушаю замечание."
+
+
+def remark_of(heard, state):
+    """Текст замечания или None. Пустая строка: сказали только «Катя, замечание» — само замечание будет следующей фразой."""
+    text = (heard or "").strip()
+    if state.get("remark_wait"):
+        return text
+    m = REMARK_RE.match(text)
+    if not m:
+        return None
+    return m.group(1).strip(" ,.:;—-")
+
+
+def save_remark(table, remark, sess, src):
+    """Замечание в REMARKS_DIR/ДАТА.jsonl: что сказал человек и к какому ответу Кати (последний в истории стола)."""
+    last = sess["history"][-1] if sess.get("history") else {}
+    rec = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "table": str(table), "remark": remark, "src": src,
+           "about_guest": last.get("guest", ""), "about_reply": last.get("reply", ""), "about_intent": last.get("intent", "")}
+    try:
+        os.makedirs(REMARKS_DIR, exist_ok=True)
+        with open(os.path.join(REMARKS_DIR, time.strftime("%Y-%m-%d") + ".jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError as err:
+        log("Не удалось записать замечание:", err)
+    return rec
 
 
 def is_stop(text):
@@ -3087,7 +3124,20 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     via = ""
     last_said = next((h["reply"] for h in reversed(sess["history"])
                       if h.get("intent") not in ("goodbye", "repeat", "decline", "thanks") and h.get("reply")), "")
-    if is_repeat(heard) and last_said:
+    remark = remark_of(heard, state)
+    if remark is not None:
+        # «Катя, замечание: …» — записать и продолжить; ни правил, ни модели, ни заявок
+        state.pop("remark_wait", None)
+        reply = type("R", (), {})()
+        reply.actions, reply.ask_review, reply.intent = [], False, "remark"
+        if remark:
+            rec = save_remark(table, remark, sess, src)
+            reply.text, reply.remark, reply.about = REMARK_SAVED, remark, rec["about_reply"]
+            log(f"Замечание (стол {table}): {remark!r} к ответу {rec['about_reply']!r}")
+        else:
+            state["remark_wait"] = 1
+            reply.text, reply.remark, reply.about = REMARK_ASK, "", ""
+    elif is_repeat(heard) and last_said:
         reply = type("R", (), {})()
         reply.intent, reply.text, reply.actions, reply.ask_review = "repeat", last_said, [], False
     else:
@@ -3128,7 +3178,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 
     usage = None
     chat_info = None
-    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest"):
+    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark"):
         step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
         think = {"said": ""}
         filler = None
@@ -3155,7 +3205,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     if usage is not None:
         pass    # разговорная схема уже ответила: старые шаги с моделью не нужны
     # языковая модель 1: непонятную фразу переписываем в простой вопрос, дальше отвечают обычные правила
-    elif llm and LLM_UNDERSTAND and reply.intent != "repeat" and (reply.intent in ("out_of_scope", "not_in_menu", "clarify") or
+    elif llm and LLM_UNDERSTAND and reply.intent not in ("repeat", "remark") and (reply.intent in ("out_of_scope", "not_in_menu", "clarify") or
                                    (reply.intent == "unclear" and len(heard.split()) >= 2)):
         last = bot.by_id.get(state.get("last_dish"))
         history = sess["history"][-HISTORY_FOR_LLM:] if HISTORY_FOR_LLM > 0 else []
@@ -3206,7 +3256,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         reply.text = await name_the_waiter(table, reply.text)     # «позову вашего официанта Аню»
 
     logic_ms = int((time.time() - t) * 1000)
-    sessions.add(table, heard, reply)
+    if reply.intent != "remark":       # замечание не часть разговора: модель его не видит, «прошлый ответ» остаётся прежним
+        sessions.add(table, heard, reply)
 
     for a in reply.actions:
         if a["type"] == "suggest_waiter":
@@ -3233,6 +3284,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     log(f"Гость (стол {table}): {heard!r}")
     log(f"Помощник [{reply.intent}]: {reply.text}")
     dialog_log(table, "reply", guest=heard, intent=reply.intent, via=via, reply=reply.text, src=src,
+               remark=getattr(reply, "remark", None), about=getattr(reply, "about", None),
                orders=[a["text"] for a in reply.actions if a["type"] != "suggest_waiter"] or None,
                stt_ms=stt_ms or None, logic_ms=logic_ms,
                chat_tokens=(chat_info or {}).get("total_tokens"), chat_error=(chat_info or {}).get("error"))
@@ -3503,6 +3555,14 @@ async def handle(ws, path=None):
             return
 
         st_now = sessions.get(table)["state"]
+        if remark_of(heard, st_now) is not None:
+            # замечание Андрея при обучении: записать, слушать дальше, реплику из лимита не тратить
+            convo["prompted"] = False
+            convo["silences"] = 0
+            convo["unheard"] = 0
+            await reply_to(ws, table, heard, stt_ms)
+            await end_turn("listen")
+            return
         # «нет» на «подсказать, как оплатить?» и «всё отлично, спасибо» на вопрос об отзыве — не прощание
         has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help", "call_ask", "call_extra") or \
             bool(st_now.get("cart"))
@@ -3539,7 +3599,12 @@ async def handle(ws, path=None):
         convo["unheard"] = 0
         convo["turns"] += 1
         await reply_to(ws, table, heard, stt_ms)
-        await end_turn("listen" if convo["turns"] < MAX_TURNS else "sleep")
+        if convo["turns"] < MAX_TURNS:
+            await end_turn("listen")
+        else:
+            # лимит реплик: раньше разговор молча обрывался сразу после вопроса Кати (тест Андрея 24.11.2026)
+            log(f"Стол {table}: {MAX_TURNS} реплик за касание, засыпаю")
+            await say_and_end(TURNS_LEFT_SAY, "sleep")
 
     try:
         async for message in ws:
