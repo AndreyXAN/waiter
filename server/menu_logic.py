@@ -3010,7 +3010,8 @@ class Assistant:
         None — гость назвал конкретную позицию или говорит не о напитках."""
         if not toks or len(toks) > 8 or "?" in text or \
                 (asks(toks) and not has_word(toks, "посовет", "подскаж", "подбер", "подобр", "помог") and
-                 not (pending == "advise_drink" and has_word(toks, "легч", "полегч", "крепч", "покрепч"))):
+                 not ((pending == "advise_drink" or has_word(toks, "давай", "давайте", "хочу", "хотим", "налей", "принес")) and
+                      has_word(toks, "легч", "полегч", "крепч", "покрепч"))):
             return None                 # вопрос «что выпить?», «есть безалкогольные?» — обзор бара, как раньше
         stage = state.pop("drink", None) if pending == "advise_drink" else None
         if stage in ("root", "strong", "soft", "wine", "cocktail") and \
@@ -3044,7 +3045,9 @@ class Assistant:
             if r:
                 return r
         if stage is None and (self.is_cancel(toks) or
-                              (has_word(toks, "нет", "не") and not re.search(r"\bне знаю|\bне решил", " ".join(toks)))):
+                              (has_word(toks, "нет", "не") and not re.search(r"\bне знаю|\bне решил", " ".join(toks)))) and \
+                not has_word(toks, "покрепч", "крепч", "полегч", "легч", "безалког"):
+            # «нет, не хочу, давай что-нибудь покрепче» (тест Андрея 24.11.2026) — не отказ, а новый выбор
             return None                 # «нет, кофе не надо»
         w = self.drink_words(toks)
         if not w:
