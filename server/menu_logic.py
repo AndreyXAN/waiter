@@ -929,6 +929,20 @@ class Assistant:
             r = self.advise_reply(toks, {}, state)
             if r:
                 return r
+        dup = state.pop("dup", None)
+        if pending == "order_dup" and dup and toks and \
+                all(t in YES_WORDS or t in ("и", "еще", "ещё", "1", "2", "один", "одну", "одна", "два", "две", "порцию",
+                                            "порция", "бокал", "давай", "давайте", "ну") for t in toks) and \
+                (has_word(toks, "еще", "ещё") or any(t in ("1", "2", "один", "одну", "два", "две") for t in toks)):
+            # «уже у официанта в заказе… скажите «ещё одну»» — «и ещё 1» (тест Андрея 24.11.2026: модель обещала,
+            # а заказа не было)
+            n = 2 if any(t in ("2", "два", "две") for t in toks) else 1
+            d = self.by_id.get(dup[0])
+            if d:
+                po = {"items": [{"dish_id": d.id, "name": d.name, "qty": n, "notes": []}], "queue": [], "confirm": True}
+                state["pending_order"] = po
+                return Reply("order_clarify", "Ещё " + self.confirm_question(po)[:1].lower() +
+                             self.confirm_question(po)[1:], [], [d.id])
         if pending == "more_help" and toks:
             # «Передала официанту. Что-нибудь ещё?» — «да» (тест Андрея 24.11.2026: модель сразу советовала соте)
             if all(t in YES_WORDS or t in ("ну", "можно", "еще", "хочу") for t in toks):
@@ -2419,6 +2433,7 @@ class Assistant:
             intent = "order_clarify"
             return Reply(intent, " ".join(phrases), actions, [d.id for d, _ in items] + [d.id for d, _ in held])
         if not actions and not missing and dup:
+            state["pending"], state["dup"] = "order_dup", [d.id for d in dup]
             return Reply("order_dup", " ".join(phrases), [], [d.id for d in dup])
         if not actions and not missing:
             if has_word(toks, "заказ"):
