@@ -1126,13 +1126,13 @@ fw_by_ws = {}        # соединение устройства -> версия
 lamp_by_ws = {}      # соединение устройства -> номер светильника (4 цифры, из hello)
 
 # Свет светильника голосом и автотест (22.11.2026). Команды плате: /light up|down|on|off|N (проценты),
-# /autotest. Гостю яркость меняется в пределах 10-100%: совсем выключить свет может только панель (/led 0).
+# /autotest. «Выключи свет» = 0%, «включи» = 100% (решение Андрея 24.11.2026), остальное 10-100%.
 LIGHT_NOUN_RE = re.compile(r"(?<![а-яё])(свет|света|свету|светом|подсветк\w*|освещени\w*|ламп\w*|светильник\w*)(?![а-яё])")
 LIGHT_ALONE_RE = re.compile(r"(?<![а-яё])(ярче|поярче|темнее|потемнее|тусклее)(?![а-яё])")
 LIGHT_OFF_RE = re.compile(r"(выключ|отключ|погас|потуш)\w*")
 LIGHT_ON_RE = re.compile(r"(?<![а-яё])(включ|зажг|зажечь)\w*")
 LIGHT_UP_RE = re.compile(r"(ярче|поярче|прибав\w*|посильнее|сильнее|побольше|больше|максимал\w*|на полную)")
-LIGHT_DOWN_RE = re.compile(r"(темнее|потемнее|тусклее|приглуш\w*|убав\w*|поменьше|меньше|слабее|послабее|минимал\w*|притуш\w*)")
+LIGHT_DOWN_RE = re.compile(r"(тише|потише|темнее|потемнее|тусклее|приглуш\w*|убав\w*|поменьше|меньше|слабее|послабее|минимал\w*|притуш\w*)")
 LIGHT_MAX_RE = re.compile(r"(максимум|максимал\w*|на полную|на всю|самый яркий|ярче некуда)")
 LIGHT_MIN_RE = re.compile(r"(минимум|минимал\w*|самый тусклый|самый слабый)")
 LIGHT_PCT_RE = re.compile(r"(\d{1,3})\s*(%|процент)")
@@ -1155,15 +1155,17 @@ def light_command(heard):
         return "/light 50", "Хорошо, свет на половину."
     if LIGHT_MAX_RE.search(t):
         return "/light 100", "Хорошо, свет на полную."
-    # гостю свет не выключаем совсем (10%): в темноте светильник не найти, а сенсор у тёмных светодиодов врёт
-    if LIGHT_OFF_RE.search(t) or LIGHT_MIN_RE.search(t):
+    # решение Андрея 24.11.2026: «выключи свет» — совсем (0%), «включи свет» — на полную (100%)
+    if LIGHT_OFF_RE.search(t):
+        return "/light off", "Хорошо, выключила свет."
+    if LIGHT_MIN_RE.search(t):
         return "/light 10", "Хорошо, сделала свет совсем мягким."
-    if LIGHT_DOWN_RE.search(t):
-        return "/light down", "Хорошо, сделала свет потемнее."
+    if LIGHT_DOWN_RE.search(t):       # решение Андрея 24.11.2026: «свет тише / темнее» = 50%
+        return "/light 50", "Хорошо, сделала свет потише."
     if LIGHT_UP_RE.search(t):
         return "/light up", "Хорошо, сделала свет ярче."
     if LIGHT_ON_RE.search(t):
-        return "/light on", "Хорошо, включила свет."
+        return "/light 100", "Хорошо, включила свет."
     return None
 
 
@@ -3263,7 +3265,7 @@ DEV_LOG_KEEP = 500                                     # столько посл
 DEV_CMD_RE = re.compile(r"^/(status|tone|touch|say|fw|ota|stop|reboot|mic( \d{1,3})?|vol \d{1,3}"
                         r"|sens \d(\.\d{1,3})?|micshift \d{1,2}|speechdb( \d{1,2}(\.\d)?)?|selftest|noise|autovol (on|off)|volmin \d{1,3}"
                         r"|touchcal|led( \d{1,3}( \d{1,3})?)?|micsd \d{1,2}|calib|autotest|fx (on|off)"
-                        r"|light( (up|down|on|off|\d{1,3}))?|knock( (on|off|1|2|step \d{1,2}|min \d{4,5}))?"
+                        r"|light( (up|down|on|off|\d{1,3}))?|knock( (on|off|1|2|step \d{1,2}|min \d{4,5}))?|wake( (on|off))?"
                         r"|noiseq -?\d{1,3}(\.\d)? -?\d{1,3}(\.\d)?)$")
 dev_info = {}        # номер стола -> {"online", "seen", "status", "status_at", "log": deque[(n, время, строка)], "n"}
 admins = set()       # открытые страницы «Платы»
