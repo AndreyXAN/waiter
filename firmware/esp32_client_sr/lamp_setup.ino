@@ -300,6 +300,7 @@ void lampApStart() {
   String ssid = String("Katya-") + lampNumber();
   WiFi.setAutoReconnect(false);        // Wi-Fi ресторана ищем сами и редко: поиск мешает телефону
   WiFi.mode(WIFI_AP_STA);
+  if (WiFi.status() != WL_CONNECTED) WiFi.disconnect(false);   // не искать прежнюю сеть в фоне (см. lampLoop)
   WiFi.softAP(ssid.c_str());
   lampDns.start(53, "*", WiFi.softAPIP());
   if (!lampRoutes) {
@@ -504,7 +505,10 @@ void lampLoop() {
   if (!lampOfflineSince) lampOfflineSince = now | 1;
   // разность со знаком: метка «now | 1» может быть на 1 мс впереди now (без знака это 4 млрд и «давно»)
   if (!lampApOn && (lampUnpaired() || gAuthBad || (int32_t)(now - lampOfflineSince) > (int32_t)LAMP_AP_AFTER_MS)) lampApStart();
-  if (lampApOn && WIFI_SSID[0] && WiFi.status() != WL_CONNECTED && (int32_t)(now - lampStaRetryAt) >= 0) {
+  // пока телефон подключён к своей сети, прежний Wi-Fi не ищем: поиск уводит радио по всем каналам, телефон
+  // теряет светильник, решает «интернета нет» и страницу настройки сам не открывает
+  if (lampApOn && WIFI_SSID[0] && WiFi.status() != WL_CONNECTED && WiFi.softAPgetStationNum() == 0 &&
+      (int32_t)(now - lampStaRetryAt) >= 0) {
     lampStaRetryAt = now + LAMP_STA_RETRY_MS;
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
