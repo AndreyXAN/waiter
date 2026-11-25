@@ -7,8 +7,15 @@
 // открывает страницу светильника http://192.168.4.1/pair?t=БИЛЕТ&s=СЕТЬ&p=ПАРОЛЬ&n=СТОЛ. Светильник
 // запоминает Wi-Fi ресторана и одноразовый билет, подключается к Wi-Fi, меняет билет на ключ стола
 // (POST /cabinet/api/lamp/claim) и перезапускается уже за столом. Сервер Кати говорит через него «Готово».
-// Ответы на проверки «есть ли интернет» (generate_204 и т. п.) — «есть»: иначе телефон сам уходит из сети
-// светильника или показывает окно входа поверх кабинета.
+// Ответы на проверки «есть ли интернет» (generate_204 и т. п.) у непривязанного светильника — «есть»: иначе
+// телефон сам уходит из сети светильника или показывает окно входа поверх кабинета.
+//
+// СМЕНА WI-FI БЕЗ КАБИНЕТА (просьба Андрея 25.11.2026, переезд в другое помещение). Привязанный светильник без
+// связи включает ту же сеть Katya-НОМЕР, но как «сеть с входом»: телефон, подключившись, сам открывает страницу
+// светильника (как в гостинице). На ней список сетей вокруг, имя и пароль. Светильник выключает свою сеть,
+// подключается и говорит «Я подключился к новой сети». Не вышло за 2 минуты — возвращает прежнюю сеть,
+// снова включает Katya-НОМЕР и говорит «Я не могу подключиться к сети, которую вы ввели». Новая сеть
+// запоминается, только когда к ней удалось подключиться. Ключ стола не меняется: стол остаётся тем же.
 
 DNSServer lampDns;
 bool lampApOn = false;
@@ -25,6 +32,11 @@ uint32_t lampOnlineSince = 0;
 uint32_t lampStaRetryAt = 0;         // своя сеть включена, а Wi-Fi ресторана нет: когда пробовать снова
 const uint32_t LAMP_AP_AFTER_MS = 120000;   // столько без связи — включаем свою сеть
 const uint32_t LAMP_JOIN_MS = 45000;        // столько ждём подключения к Wi-Fi ресторана после привязки
+char lampOldSsid[33] = "", lampOldPass[65] = "";   // прежняя сеть, пока пробуем новую
+uint32_t lampNetJoinAt = 0;          // когда подключаться к сети, введённой на странице светильника
+uint32_t lampNetSince = 0;           // с какого времени ждём связи с сервером через новую сеть
+bool lampNetTry = false;             // пробуем сеть, введённую на странице
+bool lampNetSaved = false;           // к новой сети подключились, она записана в память платы
 const uint32_t LAMP_STA_RETRY_MS = 60000;   // при включённой своей сети Wi-Fi ресторана ищем раз в минуту
                                             // (поиск сети мешает телефону, подключённому к светильнику)
 
@@ -159,13 +171,83 @@ static void lampPage(int code, const String &body) {
                "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Светильник</title>"
                "<style>body{font:17px/1.45 system-ui,sans-serif;margin:0;padding:20px;background:#f6f5f1;color:#1d1d1b}"
                "@media(prefers-color-scheme:dark){body{background:#151514;color:#efeee9}}"
-               "h1{font-size:22px;margin:0 0 12px}.ok{color:#1f6f5c}.bad{color:#b3261e}p{margin:0 0 12px}</style>"
+               "h1{font-size:22px;margin:0 0 12px}h2{font-size:18px;margin:18px 0 8px}.ok{color:#1f6f5c}.bad{color:#b3261e}"
+               "p{margin:0 0 12px}.muted{opacity:.7;font-size:15px}label{display:block;margin:0 0 12px}"
+               "input{display:block;box-sizing:border-box;width:100%;font:inherit;padding:10px;margin-top:4px;"
+               "border:1px solid #999;border-radius:8px}.chk input{display:inline;width:auto;margin:0 6px 0 0}"
+               "button{font:inherit;padding:12px;border-radius:8px;border:0;background:#E9A85C;color:#1E1B22;width:100%}"
+               "button.net{display:block;text-align:left;background:transparent;color:inherit;border:1px solid #999;"
+               "margin:0 0 8px;padding:10px}a{color:inherit}</style>"
                "</head><body>");
   h += "<h1>Светильник " + String(lampNumber()) + "</h1>" + body + "</body></html>";
   web.send(code, "text/html; charset=utf-8", h);
 }
 
+// страница смены Wi-Fi привязанного светильника: сети вокруг, имя, пароль
+static void lampWifiForm(const String &st) {
+  if (web.hasArg("scan")) {
+    WiFi.scanDelete();
+    WiFi.scanNetworks(true);
+    web.sendHeader("Refresh", "5; url=/");
+    lampPage(200, "<p>Ищу сети вокруг…</p>");
+    return;
+  }
+  String list;
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_FAILED) WiFi.scanNetworks(true);
+  for (int i = 0, shown = 0; i < n && shown < 12; i++) {
+    String name = WiFi.SSID(i);
+    if (!name.length() || name.startsWith("Katya-")) continue;
+    bool dup = false;
+    for (int j = 0; j < i; j++) if (WiFi.SSID(j) == name) dup = true;
+    if (dup) continue;
+    int bars = WiFi.RSSI(i) > -60 ? 3 : WiFi.RSSI(i) > -72 ? 2 : 1;
+    list += "<button type=\"button\" class=\"net\" onclick=\"s.value=this.dataset.n;p.focus()\" data-n=\"" +
+            htmlEsc(name) + "\">" + htmlEsc(name) + " <small>" + String("▂▄▆").substring(0, bars * 3) + "</small></button>";
+    shown++;
+  }
+  if (!list.length()) list = n < 0 ? "<p class=\"muted\">Ищу сети вокруг…</p>" : "<p class=\"muted\">Сетей не нашлось.</p>";
+  lampPage(200, "<p>" + st + "</p><h2>Новая сеть Wi‑Fi</h2>" + list +
+    "<p><a href=\"/?scan=1\">Обновить список</a></p>"
+    "<form method=\"post\" action=\"/wifi\">"
+    "<label>Имя сети<input id=\"s\" name=\"s\" maxlength=\"32\" autocomplete=\"off\" autocapitalize=\"none\" required></label>"
+    "<label>Пароль<input id=\"p\" name=\"p\" type=\"password\" maxlength=\"63\" autocomplete=\"off\"></label>"
+    "<label class=\"chk\"><input type=\"checkbox\" onclick=\"p.type=this.checked?'text':'password'\"> показать пароль</label>"
+    "<button>Сохранить и подключиться</button></form>"
+    "<p class=\"muted\">Нужна сеть 2,4 ГГц с интернетом. Если за 2 минуты подключиться не получится, светильник "
+    "вернёт прежнюю сеть, снова включит сеть Katya‑" + String(lampNumber()) + " и скажет об этом.</p>");
+}
+
+static void lampWifiSave() {
+  String s = web.arg("s"), p = web.arg("p");
+  s.trim();
+  if (!s.length() || s.length() >= sizeof(cfgSsid) || p.length() >= sizeof(cfgPass) || (p.length() && p.length() < 8)) {
+    lampPage(400, "<p class=\"bad\">Проверьте имя сети и пароль: пароль Wi‑Fi — от 8 знаков или пусто, "
+                  "если сеть без пароля.</p><p><a href=\"/\">Назад</a></p>");
+    return;
+  }
+  if (!lampNetTry && !lampNetJoinAt) {            // прежняя сеть: вернём её, если новая не подойдёт
+    strlcpy(lampOldSsid, WIFI_SSID, sizeof(lampOldSsid));
+    strlcpy(lampOldPass, WIFI_PASSWORD, sizeof(lampOldPass));
+  }
+  strlcpy(cfgSsid, s.c_str(), sizeof(cfgSsid));
+  strlcpy(cfgPass, p.c_str(), sizeof(cfgPass));
+  WIFI_SSID = cfgSsid;
+  WIFI_PASSWORD = cfgPass;
+  Log.printf("С телефона: новая сеть Wi-Fi «%s». Подключаюсь\n", cfgSsid);
+  lampPage(200, "<p class=\"ok\"><b>Сеть «" + htmlEsc(s) + "» получена.</b></p><p>Светильник выключит свою сеть и "
+                "подключится. Получится — скажет «Я подключился к новой сети». Не получится за 2 минуты — скажет "
+                "об этом и снова включит сеть Katya‑" + String(lampNumber()) + ".</p>");
+  lampNetJoinAt = millis() + 1500;     // сначала ответ дойдёт до телефона
+  if (!lampNetJoinAt) lampNetJoinAt = 1;
+}
+
 void lampHomePage() {
+  if (!lampUnpaired()) {
+    lampWifiForm(WiFi.status() == WL_CONNECTED ? "Светильник привязан к столу, Wi‑Fi «" + htmlEsc(WIFI_SSID) +
+                 "» на связи." : "Светильник привязан к столу. Нет связи с Wi‑Fi «" + htmlEsc(WIFI_SSID) + "».");
+    return;
+  }
   String st = lampUnpaired() ? "Пока не привязан к столу." :
               WiFi.status() == WL_CONNECTED ? "Привязан к столу, Wi-Fi «" + htmlEsc(WIFI_SSID) + "» на связи." :
               "Привязан к столу, но нет связи с Wi-Fi «" + htmlEsc(WIFI_SSID) + "».";
@@ -198,7 +280,17 @@ static void lampPairPage() {
   if (!lampJoinAt) lampJoinAt = 1;
 }
 
+// привязанный светильник — «сеть с входом»: телефон сам открывает страницу смены Wi-Fi
+static bool lampPortal() {
+  if (lampUnpaired()) return false;
+  web.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
+  web.sendHeader("Cache-Control", "no-store");
+  web.send(302, "text/plain", "");
+  return true;
+}
+
 static void lampSuccess() {
+  if (lampPortal()) return;
   web.send(200, "text/html", "<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>");
 }
 
@@ -208,15 +300,17 @@ void lampApStart() {
   WiFi.setAutoReconnect(false);        // Wi-Fi ресторана ищем сами и редко: поиск мешает телефону
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(ssid.c_str());
+  WiFi.scanNetworks(true);             // список сетей для страницы смены Wi-Fi
   lampDns.start(53, "*", WiFi.softAPIP());
   if (!lampRoutes) {
     web.on("/pair", lampPairPage);
-    web.on("/generate_204", []() { web.send(204); });         // Android: «интернет есть»
-    web.on("/gen_204", []() { web.send(204); });
+    web.on("/wifi", HTTP_POST, lampWifiSave);
+    web.on("/generate_204", []() { if (!lampPortal()) web.send(204); });   // Android: «интернет есть»
+    web.on("/gen_204", []() { if (!lampPortal()) web.send(204); });
     web.on("/hotspot-detect.html", lampSuccess);                // iPhone
     web.on("/library/test/success.html", lampSuccess);
-    web.on("/connecttest.txt", []() { web.send(200, "text/plain", "Microsoft Connect Test"); });
-    web.on("/ncsi.txt", []() { web.send(200, "text/plain", "Microsoft NCSI"); });
+    web.on("/connecttest.txt", []() { if (!lampPortal()) web.send(200, "text/plain", "Microsoft Connect Test"); });
+    web.on("/ncsi.txt", []() { if (!lampPortal()) web.send(200, "text/plain", "Microsoft NCSI"); });
     web.onNotFound([]() {
       if (lampFromAp()) lampHomePage();
       else web.send(404, "text/plain", "not found");
@@ -229,7 +323,7 @@ void lampApStart() {
   }
   lampApOn = true;
   lampStaRetryAt = millis() + LAMP_STA_RETRY_MS;
-  Log.printf("Своя сеть %s включена: привязка к столу с телефона (http://%s/)\n", ssid.c_str(),
+  Log.printf("Своя сеть %s включена: настройка с телефона (http://%s/)\n", ssid.c_str(),
              WiFi.softAPIP().toString().c_str());
 }
 
@@ -240,7 +334,7 @@ void lampApStop() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   lampApOn = false;
-  Log.println("Своя сеть светильника выключена: связь с сервером есть");
+  Log.println("Своя сеть светильника выключена");
 }
 
 // ---------- Обмен билета на ключ стола ----------
@@ -324,6 +418,49 @@ void lampLoop() {
     lampClaimSince = lampClaimNext = millis();
     return;
   }
+  // сеть, введённая на странице светильника
+  if (lampNetJoinAt && (int32_t)(now - lampNetJoinAt) >= 0) {
+    lampNetJoinAt = 0;
+    lampSay(VOICE_GOT);
+    lampApStop();
+    WiFi.disconnect(false);
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    lampNetTry = true;
+    lampNetSaved = false;
+    lampNetSince = millis();
+    return;
+  }
+  if (lampNetTry) {
+    if (WiFi.status() == WL_CONNECTED && !lampNetSaved) {   // сеть подошла: запоминаем
+      lampNetSaved = true;
+      prefs.putBool("phone", true);
+      prefs.putString("ssid", WIFI_SSID);
+      prefs.putString("pass", WIFI_PASSWORD);
+      Log.printf("Подключился к Wi-Fi «%s», запомнил. Жду сервер\n", WIFI_SSID);
+    }
+    if (wsOn && ws.isConnected()) {
+      lampNetTry = false;
+      lampOfflineSince = 0;
+      Log.println("Новая сеть: связь с сервером есть");
+      lampSay(VOICE_NET_OK);
+      return;
+    }
+    if (now - lampNetSince > LAMP_AP_AFTER_MS) {
+      lampNetTry = false;
+      if (!lampNetSaved && lampOldSsid[0]) {         // к сети не подключились: возвращаем прежнюю
+        Log.printf("Не подключился к Wi-Fi «%s». Возвращаю «%s»\n", WIFI_SSID, lampOldSsid);
+        strlcpy(cfgSsid, lampOldSsid, sizeof(cfgSsid));
+        strlcpy(cfgPass, lampOldPass, sizeof(cfgPass));
+        WIFI_SSID = cfgSsid;
+        WIFI_PASSWORD = cfgPass;
+      } else Log.printf("Wi-Fi «%s» есть, а сервера нет: нет интернета?\n", WIFI_SSID);
+      lampOfflineSince = now | 1;
+      lampApStart();
+      lampSayNumber(lampNetSaved ? VOICE_NET_NOINET : VOICE_NET_BAD);
+    }
+    return;
+  }
+
   if (lampClaimWait && cfgTicket[0]) {
     if (WiFi.status() == WL_CONNECTED) {
       if ((int32_t)(now - lampClaimNext) >= 0) {
