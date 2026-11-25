@@ -322,6 +322,9 @@ void lampApStart() {
     webOn = true;
   }
   lampApOn = true;
+  // своя сеть включена — связи с сервером нет: попытки соединиться (защищённые, по несколько секунд) делаем
+  // редко, иначе светильник занят ими и страница настройки на телефоне не открывается
+  if (wsOn) ws.setReconnectInterval(30000);
   lampStaRetryAt = millis() + LAMP_STA_RETRY_MS;
   Log.printf("Своя сеть %s включена: настройка с телефона (http://%s/)\n", ssid.c_str(),
              WiFi.softAPIP().toString().c_str());
@@ -334,6 +337,7 @@ void lampApStop() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
   lampApOn = false;
+  if (wsOn && !gAuthBad) ws.setReconnectInterval(3000);
   Log.println("Своя сеть светильника выключена");
 }
 

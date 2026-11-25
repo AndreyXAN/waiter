@@ -295,6 +295,7 @@ int otaFailedVer = 0;                  // версия, которая не пр
 char gRemoteCmd[80] = "";              // команда ждёт выполнения в loop (не в обработчике WebSocket)
 volatile bool gRemoteCmdNew = false;
 volatile bool gStopReq = false;        // /stop: прервать тест микрофона или сенсора
+extern bool lampApOn;                  // своя сеть Katya-НОМЕР включена (lamp_setup.ino)
 volatile bool gAuthBad = false;        // сервер не принял ключ (светильник отвязали в кабинете)
 bool wsOn = false;                     // связь с сервером запущена (без ключа не запускаем)
 const char *gResetWhy = "";
@@ -2701,7 +2702,8 @@ void setup() {
 }
 
 void loop() {
-  if (wsOn) ws.loop();
+  // своя сеть включена, а Wi-Fi нет: к серверу не пробиться, а попытка держит светильник и телефону не отвечают
+  if (wsOn && !(lampApOn && WiFi.status() != WL_CONNECTED)) ws.loop();
   fxTick();
   if (state == IDLE && !convoActive && fxMode != FX_IDLE && fxMode != FX_END) fxSet(FX_END);
   if (state == WAIT_REPLY && fxMode == FX_SPEAK && !gPlayReady) fxSet(FX_THINK);
