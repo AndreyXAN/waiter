@@ -2755,6 +2755,24 @@ def named_dishes(heard):
     return named
 
 
+def full_named_dishes(text):
+    """Блюда, названные в тексте целиком, по порядку упоминания. Ответ модели «салат с креветками и командорским
+    кальмаром… с авокадо» — это два салата, а не все блюда с редким словом «креветки», «крем», «авокадо» (журнал 25.11)."""
+    low = " " + " ".join(tokens(text)) + " "
+    found = []
+    for d in bot.dishes:
+        name = " " + " ".join(tokens(d.name)) + " "
+        i = low.find(name) if len(name.strip()) >= 4 else -1
+        if i >= 0:
+            found.append((i, -len(name), d.id))
+    found.sort()
+    out = []
+    for i, _, did in found:     # «Цезарь с курицей» внутри «Цезарь с курицей и беконом» — одно блюдо, длинное
+        if not any(j <= i < j + n for j, n in [(x[0], -x[1]) for x in found if x[2] in out]):
+            out.append(did)
+    return out
+
+
 def invented_items(heard, r2, before, sess):
     """Блюда из заказа модели, которых гость не называл и Катя не предлагала в последних ответах."""
     known = named_dishes(heard) | set(before.get("suggested") or []) | {before.get("last_dish")}
@@ -3169,7 +3187,7 @@ async def free_step(heard, reply, state, before, sess, model_key, model=None):
                       items=[it for a in orders for it in a.get("items") or []])
         actions = [a for a in actions if a["type"] != "order"] + [merged]
     r.actions = actions
-    named = list(named_dishes(say)) if say else []
+    named = (full_named_dishes(say) or list(named_dishes(say))) if say else []
     r.dish_ids = named or ids[:3]
     if numbered_ids:
         r.dish_ids = numbered_ids

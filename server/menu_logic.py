@@ -1087,6 +1087,14 @@ class Assistant:
             return Reply("tech", "Похоже, со мной что-то не так. Позвать официанта? Он поможет.",
                          [action("suggest_waiter", "")])
 
+        # «не зови официанта», «я сам позову» без другой просьбы — вызова нет
+        if self.no_call(toks) and all(t in {"нет", "не", "неа", "надо", "нужно", "пока", "спасибо", "я", "мы", "сам",
+                                            "сама", "сами", "его", "а", "пожалуйста", "же", "ведь", "просил", "просила",
+                                            "просили", "говорил", "говорила", "сказал", "сказала", "тебя", "вас"} or
+                                      starts(t, "зов", "позов", "зва", "позва", "вызыв", "вызов", "вызва", "официант")
+                                      for t in toks):
+            state["pending"] = "take_order"
+            return Reply("decline", "Хорошо, не зову. Чем могу помочь?")
         # «нет, не надо», «нет, спасибо»
         if toks and toks[0] in ("нет", "не", "неа") and len(toks) <= 4 and \
                 all(t in {"нет", "не", "неа", "надо", "нужно", "спасибо", "пока", "ничего", "все"} for t in toks):
@@ -2208,7 +2216,20 @@ class Assistant:
     # ---------- звонок официанта ----------
 
     @staticmethod
+    def no_call(toks):
+        """«не зови официанта», «не надо звать», «не вызывай» — гость отказывается от вызова (журнал 25.11.2026)."""
+        for i, t in enumerate(toks[:-1]):
+            if t == "не" and (starts(toks[i + 1], "зов", "позов", "зва", "позва", "вызыв", "вызов", "вызва", "приглаш",
+                                         "пригла") or toks[i + 1] in ("надо", "нужно") and i + 2 < len(toks) and
+                              starts(toks[i + 2], "зва", "позва", "вызыв", "вызва", "официант")):
+                return True
+        # «я сам позову», «сами позовём»
+        return has_word(toks, "сам", "сама", "сами") and has_word(toks, "позов", "зов", "позва", "вызов")
+
+    @staticmethod
     def is_call_waiter(toks):
+        if Assistant.no_call(toks):
+            return False
         verbs = has_word(toks, "позов", "вызов", "вызва", "вызыв", "подойд", "подойт", "пригласит", "зови")
         waiter = has_word(toks, "официант", "администратор")
         if verbs and (waiter or len(toks) <= 3):
@@ -2683,6 +2704,16 @@ class Assistant:
         yes = YES_WORDS | {"зови", "позови", "позовите", "зовите", "да", "давай", "надо", "нужно", "можно", "конечно",
                            "пожалуйста", "официанта", "официант", "его", "ага", "угу", "будь", "добра", "любезна"}
         rest = [t for t in toks if t not in NO_WORDS | {"нет", "не", "неа", "надо", "нужно", "пока", "спасибо"}]
+        if self.no_call(toks):
+            # «нет, не зови официанта» — вызова нет; осталась просьба («…, расскажи про вино») — отвечаем на неё
+            rest = [t for t in rest if not starts(t, "зов", "позов", "зва", "позва", "вызыв", "вызов", "вызва", "официант",
+                                                 "приглас", "приглаш") and t not in ("его", "ее", "пока", "сейчас", "я", "мы", "сам", "сама", "сами", "а")]
+            if rest:
+                r = self._answer(" ".join(rest), state)
+                if r and not any(a["type"] == "call_waiter" for a in r.actions):
+                    return r
+            state["pending"] = "take_order"
+            return Reply("decline", "Хорошо, не зову. Чем могу помочь?")
         if toks[0] in ("нет", "неа", "не") or (not rest and any(t in NO_WORDS for t in toks)):
             if rest and (self.wants_advice(rest, "take_order") or has_word(rest, "посовет", "подскаж", "помог",
                                                                             "совет", "выбр", "знаю")):
