@@ -463,6 +463,7 @@ class Scenario:
     def handle(self, bot, text, state, rules_peek):
         """Фраза гостя, когда сценарий ведёт разговор. rules_peek(text) → Reply правил на копии состояния.
         Возвращает Reply или None (тогда отвечают правила как обычно)."""
+        state["sc_on"] = 1        # пару после заказа предлагает сценарий (after_order), правила — только «Что-нибудь ещё?»
         toks0 = tokens(text)
         if state.get("pending") == "call_extra" and not self.active(state) and toks0 and \
                 not has_word(toks0, *ADVICE) and "не знаю" not in " ".join(toks0):
@@ -574,6 +575,8 @@ class Scenario:
             if any(len(t) >= 4 and any(starts(w, t[:max(4, len(t) - 2)]) for w in _norm(d.name).split())
                    for d in offered for t in toks):
                 return True
+            if step == "pair" and toks and all(t in YES_WORDS | {"да", "давай", "давайте", "принеси", "принесите", "неси", "можно", "хочу"} for t in toks):
+                return True       # «давай» на «Принести?» — это про предложенное, а не повтор заказа
             return bool(list_pick(toks, 3) is not None or has_word(toks, *AGAIN) and step == "pair" or any(p in joined for p in MORE + NOT_THAT + REPEAT + TELL))
         opts = OPTIONS.get(step, [])
         if not opts:
@@ -656,8 +659,8 @@ class Scenario:
     def after_order(self, bot, reply, state):
         """Правила передали заказ («Передала официанту. Что-нибудь ещё?»): одна пара к заказу вместо «Что-нибудь ещё?»."""
         items = [it for a in reply.actions if a.get("type") == "order" for it in a.get("items") or []]
-        if not items:
-            return reply
+        if not items or not reply.text.rstrip().endswith("Что-нибудь ещё?"):
+            return reply          # правила уже предложили своё (бокал вина к блюду) — второе предложение не добавляем
         paired = set(state.get("sc_paired", []))
         offer, opts = "", []
         for it in items:
@@ -665,6 +668,7 @@ class Scenario:
             if not d:
                 continue
             what = self.pair_cat.get(d.category)
+            what = what.lower() if isinstance(what, str) else what
             if what is None or d.category in paired:
                 continue
             if d.category == "Пиво":
@@ -682,7 +686,7 @@ class Scenario:
             elif "хлеб" in what:
                 bread = [b for b in (self._find(bot, x) for x in self.bread) if b and b.available]
                 if len(bread) >= 2:
-                    offer = f"К супу хлеб: «{bread[0].name}» или «{bread[1].name}»?"
+                    offer = ("К супу" if "суп" in d.category.lower() else "К блюду") + f" хлеб: «{bread[0].name}» или «{bread[1].name}»?"
                     opts = bread[:2]
             if offer:
                 paired.add(d.category)

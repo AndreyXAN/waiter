@@ -2577,6 +2577,9 @@ class Assistant:
 
     def next_offer(self, dishes, ordered, state):
         offered = state.setdefault("offered", [])
+        if state.get("sc_on"):              # сценарий сам предложит одно (dialog.after_order, правила Андрея 25.11)
+            state["pending"] = "more_help"
+            return " Что-нибудь ещё?"
         hot = [d for d in dishes if self.course(d) == "main"]
         has_wine = any(d.category == WINE_CATEGORY for d in ordered)
         for d in hot:
