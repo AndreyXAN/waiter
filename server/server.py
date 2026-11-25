@@ -101,6 +101,13 @@ except ImportError:
             log("Не удалось сохранить отзыв:", err)
 from llm import YandexLLM, GigaChatLLM, GoldExamples, spoken_limit, check_chat, trim_spoken
 from menu_logic import wine_stories
+try:
+    import dialog                    # сценарий разговора (решение Андрея 25.11.2026): шаг разговора держит сервер
+    SCEN = dialog.Scenario()
+except Exception as _err:            # нет файла (первая выкладка) или ошибка в стандарте — работаем по-старому
+    SCEN = None
+    print("Сценарий разговора не подключён:", _err)
+SCENARIO_ON = os.environ.get("SCENARIO", "on").lower() not in ("off", "0", "no")
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
     TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY, action, portions
 try:
@@ -3367,13 +3374,45 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
             state["pending"] = "more_help"
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
+    scen = False
+    if reply is None and SCEN and SCENARIO_ON:
+        # сценарий ведёт разговор: шаг (вопрос, раздел, что предложено) помнит сервер, модель тему не меняет
+        def peek(t):
+            st = copy.deepcopy(state)
+            st.pop("sc", None)
+            try:
+                return bot.answer(t, st)
+            except Exception:
+                return None
+        try:
+            r = SCEN.handle(bot, heard, state, peek)
+        except Exception as err:
+            log(f"   сценарий: ошибка {err!r}, отвечают правила")
+            r = None
+        if r is not None:
+            reply, via, scen = r, "scenario", True
     if reply is None:
         before = copy.deepcopy(state) if chat_key else None
+        snap = copy.deepcopy(state) if SCEN and SCENARIO_ON else None
         reply = bot.answer(heard, state)
+        if snap is not None and reply.intent == "advise" and not state.get("sc"):
+            # совет по правилам → дальше ведёт сценарий с этой же фразы («подскажи блюдо» → «плотно или перекусить?»)
+            st2 = snap
+            st2.pop("pending", None)
+            st2["pending"] = "call_help"
+            try:
+                r = SCEN.handle(bot, heard, st2, lambda t: None)
+            except Exception as err:
+                log(f"   сценарий: ошибка {err!r}")
+                r = None
+            if r is not None:
+                state.clear()
+                state.update(st2)
+                reply, via, scen = r, "scenario", True
 
     usage = None
     chat_info = None
-    if chat_key and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark", "orders_sent"):
+    if chat_key and not scen and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark", "orders_sent"):
         step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
         think = {"said": ""}
         filler = None
@@ -3407,6 +3446,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     if usage is not None:
         pass    # разговорная схема уже ответила: старые шаги с моделью не нужны
     # языковая модель 1: непонятную фразу переписываем в простой вопрос, дальше отвечают обычные правила
+    elif scen:
+        pass    # сценарий ответил сам
     elif llm and LLM_UNDERSTAND and reply.intent not in ("repeat", "remark") and (reply.intent in ("out_of_scope", "not_in_menu", "clarify") or
                                    (reply.intent == "unclear" and len(heard.split()) >= 2)):
         last = bot.by_id.get(state.get("last_dish"))
@@ -3432,6 +3473,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     # языковая модель 2: ответ о блюде рассказываем, как живой официант
     if usage is not None:
         pass    # разговорная схема: один вызов модели на фразу
+    elif scen:
+        pass
     elif getattr(reply, "numbered", False):
         pass    # перечисление по номерам и вопрос «с чем вам?»: модель сливает в строку, говорим как есть
     elif llm and LLM_WAITER and reply.intent in WAITER_INTENTS and getattr(reply, "dish_ids", None) and \
@@ -3446,6 +3489,10 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
             reply.text = nice
             via = (via + "+" if via else "") + "llm_rephrase"
 
+    if SCEN and SCENARIO_ON and not scen and state.get("sc"):
+        reply = SCEN.after_rules(reply, state)          # вопрос в сторону посреди выбора — вернуть к открытому вопросу
+    if SCEN and SCENARIO_ON and reply.intent == "order" and any(x["type"] == "order" for x in reply.actions):
+        reply = SCEN.after_order(bot, reply, state)     # одна пара к заказу по стандарту вместо «Что-нибудь ещё?»
     if not dry and IIKO and reply.intent == "orders":
         # «что мы уже заказали?» — всё, что в заказе стола в iiko (и от официанта, и от Кати)
         text = await table_items_text(table)

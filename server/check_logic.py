@@ -696,4 +696,13 @@ if os.path.exists(real_path):
 else:
     print(f"\nНастоящего меню {real_path} нет: вторая часть пропущена")
 
-sys.exit(0 if part1_ok and real_ok == real_total else 1)
+# часть 3: тестовые разговоры по сценарию (решение Андрея 25.11.2026) — главный путь без нейросети
+dialogs_ok = True
+if os.path.exists(os.path.join(HERE, "dialog.py")) and os.path.exists(real_path) and \
+        os.path.exists(os.path.join(HERE, "tests", "check_dialogs.py")):
+    sys.path.insert(0, os.path.join(HERE, "tests"))
+    import check_dialogs
+    print("\nТестовые разговоры (tests/dialogs.py):")
+    dialogs_ok = check_dialogs.main() == 0
+
+sys.exit(0 if part1_ok and real_ok == real_total and dialogs_ok else 1)
