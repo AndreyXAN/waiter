@@ -282,8 +282,18 @@ static void lampPairPage() {
 }
 
 // привязанный светильник — «сеть с входом»: телефон сам открывает страницу смены Wi-Fi
+// что спрашивает телефон в своей сети: разбор «страница сама не открывается» (Samsung, 25.11.2026)
+int lampReqLogged = 0;
+static void lampReqLog(const char *answer) {
+  if (lampReqLogged >= 40) return;
+  lampReqLogged++;
+  Log.printf("Телефон в своей сети: %s %s%s -> %s\n", web.method() == HTTP_POST ? "POST" : "GET",
+             web.hostHeader().c_str(), web.uri().c_str(), answer);
+}
+
 static bool lampPortal() {
-  if (lampUnpaired()) return false;
+  if (lampUnpaired()) { lampReqLog("«интернет есть»"); return false; }
+  lampReqLog("302 на страницу настройки");
   web.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/");
   web.sendHeader("Cache-Control", "no-store");
   web.send(302, "text/plain", "");
@@ -302,6 +312,14 @@ void lampApStart() {
   WiFi.mode(WIFI_AP_STA);
   if (WiFi.status() != WL_CONNECTED) WiFi.disconnect(false);   // не искать прежнюю сеть в фоне (см. lampLoop)
   WiFi.softAP(ssid.c_str());
+  // телефону по DHCP — адрес DNS (сам светильник) и ссылка «вход в сеть» (RFC 8910, Android 11+, iOS 14+).
+  // Без адреса DNS телефон не может спросить «есть ли интернет», молча решает «нет» и страницу сам не
+  // открывает (Samsung Андрея 25.11.2026), хотя по 192.168.4.1 она открывается
+  IPAddress apIp(192, 168, 4, 1);
+  WiFi.softAPConfig(apIp, apIp, IPAddress(255, 255, 255, 0), IPAddress(192, 168, 4, 2), apIp);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 2)
+  WiFi.AP.enableDhcpCaptivePortal();
+#endif
   lampDns.start(53, "*", WiFi.softAPIP());
   if (!lampRoutes) {
     web.on("/pair", lampPairPage);
@@ -313,6 +331,7 @@ void lampApStart() {
     web.on("/connecttest.txt", []() { if (!lampPortal()) web.send(200, "text/plain", "Microsoft Connect Test"); });
     web.on("/ncsi.txt", []() { if (!lampPortal()) web.send(200, "text/plain", "Microsoft NCSI"); });
     web.onNotFound([]() {
+      if (lampFromAp()) lampReqLog("страница светильника");
       if (lampFromAp()) lampHomePage();
       else web.send(404, "text/plain", "not found");
     });
@@ -412,6 +431,13 @@ void lampBoot() {
 void lampLoop() {
   if (lampApOn) lampDns.processNextRequest();
   uint32_t now = millis();
+  static int stations = 0;
+  int st = lampApOn ? WiFi.softAPgetStationNum() : 0;
+  if (st != stations) {
+    stations = st;
+    Log.printf("К своей сети подключено устройств: %d\n", st);
+    if (st) lampReqLogged = 0;
+  }
 
   if (lampJoinAt && (int32_t)(now - lampJoinAt) >= 0) {
     lampJoinAt = 0;
