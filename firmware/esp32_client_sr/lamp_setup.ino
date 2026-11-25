@@ -312,6 +312,14 @@ void lampApStart() {
   WiFi.mode(WIFI_AP_STA);
   if (WiFi.status() != WL_CONNECTED) WiFi.disconnect(false);   // не искать прежнюю сеть в фоне (см. lampLoop)
   WiFi.softAP(ssid.c_str());
+  // телефону по DHCP — адрес DNS (сам светильник) и ссылка «вход в сеть» (RFC 8910, Android 11+, iOS 14+).
+  // Без адреса DNS телефон не может спросить «есть ли интернет», молча решает «нет» и страницу сам не
+  // открывает (Samsung Андрея 25.11.2026), хотя по 192.168.4.1 она открывается
+  IPAddress apIp(192, 168, 4, 1);
+  WiFi.softAPConfig(apIp, apIp, IPAddress(255, 255, 255, 0), IPAddress(192, 168, 4, 2), apIp);
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 2)
+  WiFi.AP.enableDhcpCaptivePortal();
+#endif
   lampDns.start(53, "*", WiFi.softAPIP());
   if (!lampRoutes) {
     web.on("/pair", lampPairPage);
