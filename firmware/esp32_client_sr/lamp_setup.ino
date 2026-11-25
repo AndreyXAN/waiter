@@ -193,6 +193,7 @@ static void lampWifiForm(const String &st) {
     return;
   }
   String list;
+  // сети ищем, только когда страницу открыли: поиск уводит радио с канала и рвёт связь с сервером
   int n = WiFi.scanComplete();
   if (n == WIFI_SCAN_FAILED) WiFi.scanNetworks(true);
   for (int i = 0, shown = 0; i < n && shown < 12; i++) {
@@ -300,7 +301,6 @@ void lampApStart() {
   WiFi.setAutoReconnect(false);        // Wi-Fi ресторана ищем сами и редко: поиск мешает телефону
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(ssid.c_str());
-  WiFi.scanNetworks(true);             // список сетей для страницы смены Wi-Fi
   lampDns.start(53, "*", WiFi.softAPIP());
   if (!lampRoutes) {
     web.on("/pair", lampPairPage);
@@ -480,7 +480,7 @@ void lampLoop() {
   static bool slow = false;
   if (wsOn && ws.isConnected()) {
     if (!wsSince) wsSince = now | 1;
-    if (gAuthBad && now - wsSince > 20000) gAuthBad = false;
+    if (gAuthBad && (int32_t)(now - wsSince) > 20000) gAuthBad = false;
   } else wsSince = 0;
   if (wsOn && gAuthBad != slow) {
     slow = gAuthBad;
@@ -493,12 +493,13 @@ void lampLoop() {
   if (online) {
     lampOfflineSince = 0;
     if (!lampOnlineSince) lampOnlineSince = now | 1;
-    if (lampApOn && now - lampOnlineSince > 60000) lampApStop();
+    if (lampApOn && (int32_t)(now - lampOnlineSince) > 60000) lampApStop();
     return;
   }
   lampOnlineSince = 0;
   if (!lampOfflineSince) lampOfflineSince = now | 1;
-  if (!lampApOn && (lampUnpaired() || gAuthBad || now - lampOfflineSince > LAMP_AP_AFTER_MS)) lampApStart();
+  // разность со знаком: метка «now | 1» может быть на 1 мс впереди now (без знака это 4 млрд и «давно»)
+  if (!lampApOn && (lampUnpaired() || gAuthBad || (int32_t)(now - lampOfflineSince) > (int32_t)LAMP_AP_AFTER_MS)) lampApStart();
   if (lampApOn && WIFI_SSID[0] && WiFi.status() != WL_CONNECTED && (int32_t)(now - lampStaRetryAt) >= 0) {
     lampStaRetryAt = now + LAMP_STA_RETRY_MS;
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
