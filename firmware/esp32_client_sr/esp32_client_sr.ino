@@ -153,7 +153,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 19
+#define FW_VERSION 20
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -269,6 +269,8 @@ bool convoActive = false;
 
 volatile bool gReady = false, gFinal = false, gReplyGot = false, gDone = false, gPlayReady = false;
 volatile bool gTurnEnd = false, gNextListen = false, gError = false;
+// сервер сам спросил гостей (пречек в iiko: «Не хотите оставить отзыв?», прошивка 20): после фразы коротко слушаем
+volatile bool gAnnounceListen = false;
 
 uint8_t *rxBuf = nullptr;
 volatile size_t rxLen = 0;
@@ -1507,7 +1509,8 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
       } else if (msgIs(p, length, "silence")) {
         gFinal = true;
       } else if (msgIs(p, length, "announce")) {
-        Log.println("Официант посадил гостей: приветствие");
+        gAnnounceListen = findIn(p, length, "\"listen\": true") != nullptr || findIn(p, length, "\"listen\":true") != nullptr;
+        Log.println(gAnnounceListen ? "Сервер спрашивает гостей (пречек): после фразы слушаю ответ" : "Сообщение гостям от сервера");
       } else if (msgIs(p, length, "say")) {
         Log.printf("Помощник: %.*s\n", (int)(length > 200 ? 200 : length), p);
       } else if (msgIs(p, length, "final")) {
@@ -2730,14 +2733,30 @@ void loop() {
     dropAudioSince = 0;
   if (gPlayReady && dropAudioSince) {
     gPlayReady = false;
+    gAnnounceListen = false;
     Log.println("Ответ пришёл после выключения касанием: не проигрываю");
   }
   if (gPlayReady) {
     gPlayReady = false;
     bool inReply = (state == WAIT_REPLY && convoActive);
     bool inGreeting = (state == WAIT_READY && convoActive);
+    bool askListen = gAnnounceListen && state == IDLE && !convoActive;
+    gAnnounceListen = false;
     PlayResult r = playRx(inReply || inGreeting);
     stateSince = millis();   // время проигрывания не считаем ожиданием ответа: иначе длинный ответ = «не пришёл вовремя»
+    if (askListen && state == IDLE && !convoActive && ws.isConnected()) {
+      // вопрос сервера прозвучал (пречек): слушаем ответ, как после реплики в разговоре; молчат — сервер усыпит
+      Log.println("Слушаю ответ на вопрос сервера");
+      dropAudioSince = 0;
+      noiseIdleStop();
+      micStop();
+      resetFlags();
+      convoActive = true;
+      ws.sendTXT(String("{\"type\":\"start\",\"followup\":true,\"ask\":true,\"vad\":true,\"table\":") + TABLE_NUMBER +
+                 ",\"rate\":" + SAMPLE_RATE + "}");
+      setState(WAIT_READY);
+      return;
+    }
     if (r == PLAY_BUTTON || r == PLAY_VOICE) {
       if (inReply) {
         Log.println(r == PLAY_VOICE ? "Гость перебил голосом, слушаю" : "Ответ прерван кнопкой, слушаю");

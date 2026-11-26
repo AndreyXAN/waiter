@@ -545,6 +545,9 @@ REVIEW_QUESTION = tuple(" " + w for w in ("сколько", "какой", "ка�
                                           "почему", "когда", "как "))
 REVIEW_WANT = ("оставить отзыв", "оставлю отзыв", "написать отзыв", "сказать отзыв", "хочу отзыв", "есть отзыв",
                "пожаловаться", "жалоба", "похвалить")
+REVIEW_YES = {"да", "конечно", "давайте", "давай", "хочу", "хотим", "можно", "ага", "угу", "хорошо", "пожалуй",
+              "ладно", "ну", "оставлю", "оставим"}
+REVIEW_NO = {"нет", "неа", "не", "спасибо", "пожалуй", "наверное", "наверно", "пока", "ну", "а", "уже"}   # «нет, спасибо»
 REVIEW_SKIP = ("потом", "не сейчас", "не хочу", "некогда", "не буду", "отстань", "не надо", "нет времени")
 
 # вопросы о заведении, а не о меню: отвечает официант
@@ -1861,6 +1864,11 @@ class Assistant:
     def review_reply(self, text, toks, state):
         """Ответ гостя на вопрос об отзыве. None — гость спросил о другом, отвечаем как обычно."""
         low = " ".join(toks) + " "
+        precheck = state.get("review_source") == "precheck"
+        if precheck and toks and all(t in REVIEW_YES for t in toks):
+            # «Не хотите оставить отзыв?» (после пречека) — «да»: слушаем сам отзыв
+            state["pending"] = "review"
+            return Reply("review_wait", "Слушаю. Расскажите, пожалуйста, как вам у нас?")
         if self.review_wish_only(toks):
             state["pending"] = "review"
             state.setdefault("review_source", "spontaneous")
@@ -1871,7 +1879,11 @@ class Assistant:
             state["review_asked"] = False
             state.pop("review_source", None)
             return Reply("decline", "Тогда спрошу позже. Приятного аппетита!")
-        if any(w in low for w in REVIEW_SKIP) or (toks and all(t in ("нет", "неа", "не") for t in toks)):
+        if any(w in low for w in REVIEW_SKIP) or (toks and any(t in ("нет", "неа") for t in toks) and
+                                                  all(t in REVIEW_NO for t in toks)):
+            if precheck:
+                state.pop("review_source", None)
+                return Reply("decline", "Хорошо. Спасибо, что были у нас!")
             return Reply("decline", "Хорошо, не буду отвлекать. Приятного отдыха!")
         bad = any(w in low for w in REVIEW_BAD)
         good = any(w in low for w in REVIEW_GOOD) and not bad
