@@ -61,5 +61,10 @@ expect("не JSON, короткий текст — говорим", t == "Кон
 (t, i, a, info), _ = run([{"say": "Зову официанта.", "call_waiter": True, "waiter_note": "принести воды"}], "да, и пусть воды", {})
 expect("вызов с просьбой", a and a[0]["type"] == "call_waiter" and "воды" in a[0]["text"], a)
 expect("модель по имени стола", agent.model_for("тест-ии-flash") == "aliceai-llm-flash" and agent.model_for("Тест 1") is None)
+st = {}
+(t, i, a, info), _ = run([{"say": "Разливное пиво. Всё верно?", "propose": [{"name": "Разливное пиво", "qty": 1}]}], "разливное", st)
+expect("не выбран бокал → сервер спрашивает сам", "маленький или большой" in t.lower() and not st.get("ag_pending"), t)
+(t, i, a, info), _ = run([{"say": "", "propose": [{"name": "Вода Тбау", "qty": 2, "note": "без газа"}]}], "две воды без газа", st)
+expect("вариант выбран → Всё верно", "Всё верно" in t and st.get("ag_pending"), t)
 print(f"Катя-ИИ: {ok} из {ok + bad}")
 sys.exit(1 if bad else 0)
