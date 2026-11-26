@@ -2222,7 +2222,12 @@ def coming_reply(table, reply):
     """Официант уже идёт: «Зову официанта…» → «Официант уже идёт…», второй вызов не создаём (заказ и счёт уходят)."""
     if not any(a["type"] == "call_waiter" for a in reply.actions) or not waiter_coming(table):
         return
-    reply.actions = [a for a in reply.actions if a["type"] != "call_waiter"]
+    notes = [a for a in reply.actions if a["type"] == "call_waiter" and "просьба гостя:" in (a.get("text") or "")]
+    # просьба гостя («пусть принесёт пиво») уходит официанту и тогда, когда он уже идёт (журнал 26.11: терялась)
+    reply.actions = [a for a in reply.actions if a["type"] != "call_waiter"] + \
+        [action("service", a["text"].split("просьба гостя:", 1)[1].strip()) for a in notes]
+    if notes or str(getattr(reply, "via", "")).startswith("agent"):
+        return
     text = reply.text
     if text.startswith("Зову официанта. Пока он идёт") or text == bot.CALL_EXTRA:
         reply.text = COMING_TOUCH
@@ -3419,7 +3424,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if text:
             reply = type("R", (), {})()
             reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, acts, False
-            reply.dish_ids = []
+            reply.dish_ids, reply.via = [], "agent"
             via, scen = "agent:" + agent_info.get("model", ""), True
             chat_info = {"total_tokens": agent_info.get("total_tokens"), "error": agent_info.get("error"),
                          "calls": agent_info.get("calls"), "model": agent_info.get("model")}
