@@ -3399,6 +3399,10 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         except Exception as err:
             log(f"   Катя-ИИ: ошибка {err!r}, отвечают правила")
             text, intent, acts, agent_info = None, "agent_fail", [], {"error": repr(err)[:160]}
+        if text and pend == "call_ask" and not any(a["type"] in ("call_waiter", "bill") for a in acts) and \
+                re.match(r"\s*(да|ага|угу|конечно|давай|давайте|позови|позовите|зови|пожалуйста)(?!\w)", heard.lower()):
+            # «Позвать официанта?» — «да»: вызов уходит всегда, даже если модель забыла его отметить
+            acts = [action("call_waiter", "вызов официанта")] + list(acts)
         if text:
             reply = type("R", (), {})()
             reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, acts, False

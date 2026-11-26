@@ -211,6 +211,16 @@ class Agent:
                 bad.append(q)
         return bad
 
+    @staticmethod
+    def style_fix(heard, say):
+        """Жёсткие правила подачи, которые модель иногда нарушает: не больше трёх позиций, цена — только по вопросу."""
+        if len(re.findall(r"«[^»]{2,80}»", say or "")) > 3:
+            return "Назови не больше трёх позиций, остальные — «есть ещё, назвать?»."
+        if re.search(r"\d+\s*(руб|₽)", say or "") and not re.search(r"сколько|стои|цен|дорог|дешев|рубл|почём|почем",
+                                                                  (heard or "").lower()):
+            return "Цену не называй: гость о ней не спрашивал."
+        return ""
+
     def mentioned(self, bot, heard, last_reply):
         """Позиции меню, которые назвал гость или Катя в прошлом ответе (их карточки модель получает сразу)."""
         out = []
@@ -309,6 +319,11 @@ class Agent:
                 msgs.append({"role": "system", "content": "В меню нет: " + ", ".join(f"«{b}»" for b in bad) +
                              ". Называй только блюда из меню, точными названиями. Ответь заново."})
                 continue
+            fix = self.style_fix(heard, out.get("say", ""))
+            if fix and loop < MAX_LOOPS - 1:
+                msgs.append({"role": "assistant", "content": raw})
+                msgs.append({"role": "system", "content": fix + " Ответь заново."})
+                continue
             break
         if not out or not (out.get("say") or out.get("confirm") or out.get("propose") or out.get("call_waiter") or
                            out.get("bill") or yes_only):
@@ -353,6 +368,7 @@ class Agent:
         elif prop:
             state["ag_pending"] = prop
             intent = "order_clarify"
+            say = re.sub(r"^(Хорошо[,.]\s*)?Передала официанту[.:]?\s*", "", say)    # ещё не передано — ждём «да»
             if "верно" not in say.lower():
                 said = ", ".join((f"{p['name']}, {p['qty']} шт." if p["qty"] > 1 else p["name"]) +
                                  (f", {p['note']}" if p.get("note") else "") for p in prop)
