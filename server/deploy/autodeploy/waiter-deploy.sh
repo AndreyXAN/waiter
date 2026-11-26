@@ -28,7 +28,7 @@ PUB=$STATE/public
 BACKUPS=$STATE/backups
 KEY=/root/.ssh/waiter_deploy_key
 KNOWN=$STATE/known_hosts
-FILES="server.py staff_voice.py menu_logic.py dialog.py agent.py service_standard.json wine_stories.py wine_stories.json llm.py feedback.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html jsqr.js"
+FILES="server.py staff_voice.py menu_logic.py dialog.py agent.py dish_stories.json service_standard.json wine_stories.py wine_stories.json llm.py feedback.py check_logic.py test_client.py make_stories.py import_menu.py phone_test.html waiter.html jsqr.js"
 FORCE=0; [ "${1:-}" = "--force" ] && FORCE=1
 IIKO_CHANGED=0                # обновился cabinet/iiko.py, которым пользуется и Катя
 CAB_NOTE=""                   # итог обновления кабинета ресторанов (строка «cabinet:» в deploy-status.txt)
