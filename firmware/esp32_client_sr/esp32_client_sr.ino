@@ -153,7 +153,7 @@ extern "C" {
 }
 
 // Версия прошивки. УВЕЛИЧЬТЕ НА 1 при каждом изменении: плата берёт с сервера только более новую версию.
-#define FW_VERSION 18
+#define FW_VERSION 19
 
 // ======================= НАСТРОЙКИ: ЗАПОЛНИТЕ =======================
 // Wi-Fi, пароли и номер стола запоминаются в плате. При прошивке по USB или из Arduino IDE берутся отсюда,
@@ -274,11 +274,14 @@ uint8_t *rxBuf = nullptr;
 volatile size_t rxLen = 0;
 // Прошивка 13: ответ играем по мере прихода (раньше ждали audio_end: при слабом Wi-Fi 0,5–1,5 с тишины).
 // Набралось RX_PREBUF_BYTES — начинаем; буфер опустел раньше audio_end — ждём данных тишиной.
-const size_t RX_PREBUF_BYTES = 16000 * 2 * 35 / 100;   // 0,35 с звука (16 кГц, 16 бит)
+const size_t RX_PREBUF_BYTES = 16000 * 2 * 3 / 2;     // 1,5 с звука (16 кГц, 16 бит)
 volatile bool gRxOpen = false;        // audio_start пришёл, audio_end ещё нет
 volatile bool gRxEarly = false;       // проигрывание уже начато до audio_end
 volatile bool gRxSkip = false;        // проигрывание прервали: остаток этого ответа выбрасываем
 volatile size_t gRxExpect = 0;        // сколько байт обещал сервер (audio_start)
+// Прошивка 19 (просьба Андрея 26.11.2026: речь иногда прерывалась): по умолчанию снова ждём ответ целиком.
+// /stream on — играть по мере прихода (тогда старт после 1,5 с звука, а не 0,35)
+bool rxStream = false;
 
 // ---------- Обновление по Wi-Fi: общие переменные ----------
 #define STR_(x) #x
@@ -1492,7 +1495,7 @@ void onWsEvent(WStype_t type, uint8_t *payload, size_t length) {
         memcpy(rxBuf + rxLen, payload, length);
         rxLen += length;
       }
-      if (gRxOpen && !gRxEarly && !gPlayReady && rxLen >= RX_PREBUF_BYTES) { gRxEarly = true; gPlayReady = true; }
+      if (rxStream && gRxOpen && !gRxEarly && !gPlayReady && rxLen >= RX_PREBUF_BYTES) { gRxEarly = true; gPlayReady = true; }
       break;
     case WStype_TEXT: {
       const char *p = (const char *)payload;
@@ -1964,6 +1967,13 @@ bool handleCommand(String line) {
       ESP.restart();
     }
     Log.printf("Фраза «Hi ESP»: %s (/wake on|off)\n", USE_WAKEWORD ? "включена" : "выключена");
+    return true;
+  }
+  if (line.startsWith("/stream")) {
+    String a = line.substring(7);
+    a.trim();
+    if (a == "on" || a == "off") { rxStream = (a == "on"); prefs.putBool("stream", rxStream); }
+    Log.printf("Ответ Кати: %s (/stream on|off)\n", rxStream ? "играю по мере прихода, после 1,5 с звука" : "играю, когда пришёл целиком");
     return true;
   }
   if (line.startsWith("/knock")) {
@@ -2668,6 +2678,7 @@ void setup() {
   fxOn = prefs.getBool("fx", true);
   lightPrev = prefs.getInt("lprev", 25);
   knockOn = prefs.getBool("knock", true);
+  rxStream = prefs.getBool("stream", false);
   knockMode = prefs.getInt("kmode", 2);
   knockStep = prefs.getInt("kstep", 20);
   KNOCK_MIN = prefs.getInt("kmin", KNOCK_MIN);
