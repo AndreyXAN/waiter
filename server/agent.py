@@ -16,6 +16,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ENDPOINT = "https://ai.api.cloud.yandex.net/v1/chat/completions"
@@ -99,27 +100,64 @@ def _get_json(url):
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _geocode(name):
+    """Город по названию (как сказал гость, в любом падеже: «в Сочи», «в Казани»): open-meteo, без ключа."""
+    name = name.strip()
+    if name in _live_cache.get("geo", {}):
+        return _live_cache["geo"][name]
+    res = None
+    tries = [name] + ([name[:-1]] if name.endswith(("е", "и", "у")) else []) + \
+            ([name[:-1] + "а"] if name.endswith(("е", "и")) else []) + ([name[:-1] + "ь"] if name.endswith("и") else [])
+    for t in tries:
+        try:
+            d = _get_json("https://geocoding-api.open-meteo.com/v1/search?count=1&language=ru&name=" +
+                          urllib.parse.quote(t))
+            r = (d.get("results") or [None])[0]
+            if r and (r.get("population") or 0) >= 10000:
+                res = (r["latitude"], r["longitude"], r.get("name") or t)
+                break
+        except Exception:
+            break
+    _live_cache.setdefault("geo", {})[name] = res
+    return res
+
+
 def live_facts(heard):
     """Свежие данные для разговора: погода и курс ЦБ, если гость о них спросил. Нет сети — пусто."""
     low = (heard or "").lower()
     out = []
     now = time.time()
-    if re.search(r"погод|температур|дожд|снег|холодно|тепло на улице|на улице", low):
-        if now - _live_cache.get("w_t", 0) > 1800:
+    if re.search(r"погод|температур|дожд|снег|холодно|тепло на улице|на улице|градус", low):
+        # место — то, о котором спросил гость («погода в Сочи»); не назвал — город ресторана (WEATHER_PLACE)
+        place = None
+        for m in re.finditer(r"(?:\bв|\bво|\bна)\s+([а-яёa-z-]{3,}(?:\s+[а-яёa-z-]{3,})?)", low):
+            cand = m.group(1)
+            if re.match(r"(улиц|город|нашем|завтра|выходн|недел|сегодн|целом|данный)", cand):
+                continue
+            for name in (cand, cand.split()[0]):
+                geo = _geocode(name)
+                if geo:
+                    place = geo
+                    break
+            if place:
+                break
+        lat, lon, title = place or (WEATHER_LAT, WEATHER_LON, WEATHER_PLACE)
+        key = "w:" + title
+        if now - _live_cache.get(key + ":t", 0) > 1800:
             try:
-                d = _get_json(f"https://api.open-meteo.com/v1/forecast?latitude={WEATHER_LAT}&longitude={WEATHER_LON}"
+                d = _get_json(f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
                               "&current=temperature_2m,weather_code,wind_speed_10m&daily=temperature_2m_max,"
                               "temperature_2m_min,weather_code&forecast_days=2&timezone=auto")
                 c, dl = d["current"], d["daily"]
-                _live_cache["w"] = (f"Погода ({WEATHER_PLACE}) сейчас: {round(c['temperature_2m'])}°, "
+                _live_cache[key] = (f"Погода ({title}) сейчас: {round(c['temperature_2m'])}°, "
                                     f"{WMO.get(c['weather_code'], '')}, ветер {round(c['wind_speed_10m'] / 3.6)} м/с. "
                                     f"Завтра: от {round(dl['temperature_2m_min'][1])}° до {round(dl['temperature_2m_max'][1])}°, "
                                     f"{WMO.get(dl['weather_code'][1], '')}.")
-                _live_cache["w_t"] = now
+                _live_cache[key + ":t"] = now
             except Exception:
                 pass
-        if _live_cache.get("w"):
-            out.append(_live_cache["w"])
+        if _live_cache.get(key):
+            out.append(_live_cache[key])
     if re.search(r"курс|доллар|евро|юан|валют", low):
         if now - _live_cache.get("c_t", 0) > 1800:
             try:
