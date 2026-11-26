@@ -65,5 +65,10 @@ expect("модель по имени стола", agent.model_for("тест-ии
 expect("вызов: просьба как есть, без уточнений", a and a[0]["type"] == "call_waiter" and "пиво" in a[0]["text"] and "?" not in t, (t, a))
 (t, i, a, info), ag = run([{"say": "«Чизкейк» — 400 рублей, «Три шоколада» — 500 рублей."}, {"say": "Есть «Чизкейк» и «Три шоколада»."}], "какие десерты", {})
 expect("цена без вопроса → переспрос модели", "рубл" not in t and len(ag.seen) == 2, t)
+st = {"ag_pending": [{"dish_id": 38, "name": "Тальятелле с копчёной говядиной", "qty": 3, "note": ""}]}
+(t, i, a, info), ag = run([], "1", st)
+expect("«1» на «3 порции?» — количество 1, без отправки", st["ag_pending"][0]["qty"] == 1 and not a and "?" in t, (t, a))
+(t, i, a, info), ag = run([], "две порции", st)
+expect("«две порции» → 2", st["ag_pending"][0]["qty"] == 2 and "2 порции" in t, t)
 print(f"Катя-ИИ: {ok} из {ok + bad}")
 sys.exit(1 if bad else 0)
