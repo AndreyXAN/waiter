@@ -62,7 +62,7 @@ SYSTEM = """Ты Катя, голосовой помощник в светиль
 - Коротко: 1–2 предложения (в рассказе о блюде — до 4). Вежливо, сдержанно, без панибратства и без слова «фирменный». Не больше трёх названий за раз. Цену — только если спросили.
 - Названия блюд — только из меню ниже, точно, в «ёлочках». Чего нет в меню — так и скажи.
 - Про аллергию не отвечай — зови официанта.
-- Бессмысленное слово («носки», обрывок) — «Простите, не расслышала.» и повтори свой вопрос.
+- Бессмысленное слово («носки», обрывок) — «Простите, не расслышала.» и повтори свой вопрос. Если по смыслу понятно, о чём речь («отель из копчёной говядины» = «Тальятелле с копчёной говядиной»), не извиняйся — просто отвечай.
 - Гость закончил («ничего», «спасибо, всё») — end: true, «Хорошо. Если понадоблюсь, коснитесь светильника.»
 - Карточки блюд, о которых идёт речь, сервер присылает сам. Нужна карточка другого блюда — look без say.
 
@@ -206,6 +206,23 @@ def model_for(table):
     if "все" in AGENT_TABLES or "all" in AGENT_TABLES or low in AGENT_TABLES:
         return DEFAULT_MODEL
     return None
+
+
+def _qty_only(heard):
+    """Ответ — одно число («1», «одну», «две порции»): количество; иначе None."""
+    from menu_logic import NUM_WORDS
+    toks = [t for t in _norm(heard).split() if t not in ("порция", "порции", "порций", "штука", "штуки", "штук", "только",
+                                                          "давай", "давайте", "нет", "пусть", "будет", "хватит")]
+    if len(toks) != 1:
+        return None
+    t = toks[0]
+    if t.isdigit() and 0 < int(t) < 30:
+        return int(t)
+    return NUM_WORDS.get(t) if isinstance(NUM_WORDS.get(t), int) else None
+
+
+def _portions(n):
+    return f"{n} порции" if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14 else f"{n} порций"
 
 
 def _norm(s):
@@ -374,6 +391,16 @@ class Agent:
             state.pop("ag_pending", None)
             actions.append(action("call_waiter", f"вызов официанта: вопрос об аллергии — «{heard}»"))
             return ALLERGY_TEXT, "allergy", actions, info
+
+        # «Передать официанту: …, 3 порции?» — «одну»/«1»: поправить количество без модели (журнал 26.11:
+        # модель приняла «1» за «да» и передала 3 порции)
+        pend0 = state.get("ag_pending")
+        n = _qty_only(heard)
+        if pend0 and len(pend0) == 1 and n:
+            pend0[0]["qty"] = n
+            p = pend0[0]
+            return f"Передать официанту: «{p['name']}»" + (f", {_portions(n)}" if n > 1 else "") + \
+                (f", {p['note']}" if p.get("note") else "") + "?", "order_clarify", [], info
 
         sys_text = SYSTEM.format(venue=venue or "ресторан", now=time.strftime("%H:%M"), table_note=table_note,
                                  menu=self.menu_text(bot))
