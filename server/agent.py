@@ -58,13 +58,25 @@ SYSTEM = """Ты Катя, голосовой помощник в светиль
 - Цену называй, только если спросили; состав — только из карточки. Про аллергию не отвечай — зови официанта.
 - Названия позиций — ТОЛЬКО из меню ниже, точно, в «ёлочках». Чего нет в меню — так и скажи.
 
+Важно:
+- Гость выбрал позицию («давай его», «красное, первое», «чизкейк») — это заказ: propose (с уточнением, если нужно), а не вызов.
+- Слово без смысла («носки», «цвет», обрывок фразы) — это ошибка распознавания: переспроси «Простите, не расслышала. Что передать официанту?». Не передавай его официанту.
+- Карточки блюд, о которых идёт речь, сервер присылает сам — состав и цену бери оттуда. Нет карточки — запроси look.
+
+Примеры:
+Гость: позови официанта, пусть принесёт воды → {{"say": "Воду с газом или без?"}}
+Гость: без газа → {{"say": "", "propose": [{{"name": "Вода Тбау", "qty": 1, "note": "без газа"}}]}}
+Гость: да → {{"say": "Передала официанту.", "confirm": true, "call_waiter": true}}
+Гость: сколько стоит чизкейк → {{"say": "«Чизкейк» — 450 рублей. Принести?"}}
+Гость: какое вино посоветуешь → {{"say": "Вам красное, белое, розовое или игристое?"}}
+
 Ответ — ТОЛЬКО JSON одной строкой:
 {{"say": "что сказать", "look": ["позиции, карточки которых нужны"], "propose": [{{"name": "точное название", "qty": 1, "note": "большой бокал"}}], "confirm": false, "call_waiter": false, "waiter_note": "", "bill": false, "light": null, "end": false}}
 Ненужные поля можно не писать. look — без say: сервер пришлёт карточки, потом ответишь. light: 100 — включить свет, 0 — выключить, 50 — приглушить.
 
 Сейчас: {now}. {table_note}
 
-Меню (раздел: названия; [нет] — сейчас нет в наличии):
+Меню (раздел: название цена в рублях; [нет] — сейчас нет в наличии; цену за 100 г и объём смотри в карточке):
 {menu}"""
 
 
@@ -102,7 +114,8 @@ class Agent:
         cats = {}
         for d in bot.dishes:
             mark = "" if d.available else " [нет]"
-            cats.setdefault(d.category, []).append(d.name + mark)
+            price = f" {d.price}" if d.price else ""
+            cats.setdefault(d.category, []).append(d.name + price + mark)
         text = "\n".join(f"{c}: " + "; ".join(names) for c, names in cats.items())
         self._menu_cache = (key, text)
         return text
@@ -198,6 +211,21 @@ class Agent:
                 bad.append(q)
         return bad
 
+    def mentioned(self, bot, heard, last_reply):
+        """Позиции меню, которые назвал гость или Катя в прошлом ответе (их карточки модель получает сразу)."""
+        out = []
+        for q in re.findall(r"«([^»]{2,80})»", last_reply):
+            d = self.find(bot, q, strict=True)
+            if d:
+                out.append(d)
+        try:
+            toks = [t for t in _norm(heard).split() if len(t) >= 4]
+            for d in (bot.best_dishes(toks) if toks else [])[:3]:
+                out.append(d)
+        except Exception:
+            pass
+        return out
+
     @staticmethod
     def missing_option(bot, prop):
         """Первая позиция заказа, у которой не выбран обязательный вариант (бокал, прожарка, с газом/без)."""
@@ -235,9 +263,14 @@ class Agent:
                          ", ".join(f"{p['name']} × {p['qty']}" + (f" ({p['note']})" if p.get("note") else "")
                                    for p in pend)})
         seen_cards = state.get("ag_cards", [])
+        for d in self.mentioned(bot, heard, (history[-1].get("reply") if history else "") or ""):
+            if d.id not in seen_cards:
+                seen_cards.append(d.id)
+        seen_cards = seen_cards[-12:]
+        state["ag_cards"] = seen_cards
         if seen_cards:
             msgs.append({"role": "system", "content": "Карточки блюд из этого разговора:\n" +
-                         "\n".join(self.card(bot.by_id[i]) for i in seen_cards[-6:] if i in bot.by_id)})
+                         "\n".join(self.card(bot.by_id[i]) for i in seen_cards[-4:] if i in bot.by_id)})
         msgs.append({"role": "user", "content": heard})
 
         out = None
