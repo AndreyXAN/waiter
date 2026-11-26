@@ -114,6 +114,11 @@ except Exception as _err:
     agent_mod = None
     print("Катя на нейросети не подключена:", _err)
 AGENT = None
+
+
+def agent_on(table):
+    """За этим столом разговор ведёт нейросеть (есть файл, ключ Яндекса и стол в AGENT_TABLES / тест-стол «ии»)."""
+    return bool(agent_mod and os.environ.get("YC_API_KEY") and os.environ.get("YC_FOLDER_ID") and agent_mod.model_for(table))
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
     TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY, action, portions
 try:
@@ -2237,6 +2242,13 @@ async def touch_call(table, dry=False):
         sess["last_ts"] = time.time()
         sessions.save()
         return COMING_TOUCH
+    if agent_on(table):
+        # Катя на нейросети (решение Андрея 26.11.2026): открытый вопрос, режим (вызов или разговор) понимает нейросеть;
+        # молчание — вызова нет
+        sess["state"]["pending"] = "agent_open"
+        sess["last_ts"] = time.time()
+        sessions.save()
+        return agent_mod.OPEN_TEXT
     sess["state"]["pending"] = "call_ask"
     sess["last_ts"] = time.time()
     sessions.save()
@@ -2250,7 +2262,7 @@ async def touch_silence(table):
     """После «Позвать официанта?» гость промолчал: вызов НЕ уходит — касание могло быть случайным (решение Андрея
     23.11.2026: официанта зовём только по явному «да» или просьбе)."""
     st = sessions.get(table)["state"]
-    if st.get("pending") == "call_ask":
+    if st.get("pending") in ("call_ask", "agent_open"):
         st.pop("pending", None)
         sessions.save()
     return ""
@@ -3383,13 +3395,14 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     scen = False
     agent_info = None
     chat_info = None
-    if reply is None and agent_mod and API_KEY and FOLDER_ID and agent_mod.model_for(table):
+    if reply is None and agent_on(table):
         # разговор ведёт нейросеть: вся история стола, меню по названиям, карточки по запросу; сервер — запреты и заявки
         global AGENT
         if AGENT is None:
             AGENT = agent_mod.Agent(API_KEY, FOLDER_ID, log)
         pend = state.pop("pending", None)
-        note = {"call_ask": "Гость только что коснулся светильника, и ты спросила «Позвать официанта?».",
+        note = {"agent_open": "Гость только что коснулся светильника, и ты спросила «Чем вам помочь?».",
+                "call_ask": "Гость только что коснулся светильника, и ты спросила «Позвать официанта?».",
                 "call_extra": "Официант уже вызван и идёт к столу; ты спросила «Что ему передать?»."}.get(pend, "")
         if waiter_coming(table) and not note:
             note = "Официант уже вызван и идёт к столу."
