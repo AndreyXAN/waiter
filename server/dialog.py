@@ -27,6 +27,8 @@ RULES_KEEP = {"order", "order_clarify", "order_dup", "order_fix", "cancel", "bil
               "sound_check", "tech", "no_data", "wine_pair", "wine_story", "hello", "thanks"}
 
 NO = {"нет", "неа", "не", "ничего", "нисколько", "никакой", "никакое", "никакую"}
+REFUSE = ("не хочу", "не надо", "не нужно", "отстань", "передумал", "передумала", "стоп", "замолч", "хватит", "не буду",
+          "никакой", "никакое", "никакую", "отмена", "отмени")
 ENOUGH = ("ничего", "хватит", "не надо", "не нужно", "всё", "все спасибо", "пока ничего", "больше ничего", "достаточно")
 MORE = ("еще", "ещё", "другие", "другое", "другой", "другую", "остальн", "кроме", "иное", "иначе", "что еще", "варианты")
 NOT_THAT = ("не то", "не хочу", "не нравит", "не люблю", "другое", "что-то другое", "не это", "не такое", "не подходит")
@@ -92,7 +94,7 @@ LIGHTER = [("пиво", ("пив",)), ("вино", ("вин", "бокал", "и�
            ("лёгкий коктейль", ("коктейл", "шприц", "апероль", "лёгк"))]
 COFFEE = [("с молоком", ("молок", "сливк", "капуч", "латте", "раф", "флэт")), ("без молока", ("без", "черн", "эспрес", "американ"))]
 TEA = [("классический", ("класс", "обычн", "черн", "зелен", "простой", "ассам", "сенча", "эрл")),
-       ("авторский", ("автор", "фрукт", "ягод", "облеп", "малин", "необычн", "особ"))]
+       ("авторский", ("автор", "фрукт", "ягод", "облеп", "малин", "необычн", "особ", "трав", "троян", "ромаш", "мят"))]
 BEER = [("разливное", ("разлив", "кран")), ("в бутылке", ("бутыл",)), ("безалкогольное", ("безалког",))]
 WINE = [("красное", ("красн",)), ("белое", ("бел",)), ("игристое", ("игрист", "шампан", "брют", "просекк", "кава")),
         ("розовое", ("розов", "розе"))]
@@ -472,7 +474,7 @@ class Scenario:
                 # «Что ему передать?» — непонятная фраза (шум, ошибка распознавания): переспросить, советов не давать
                 return Reply("sc_reask", "Простите, не расслышала. Что передать официанту?")
             return None
-        start = self.wants_start(state, toks0)
+        start = not self.active(state) and self.wants_start(state, toks0)
         if not self.active(state) and not start:
             return None
         if start:
@@ -486,7 +488,7 @@ class Scenario:
                     return rules_peek(t)
                 finally:
                     state.pop("pending", None)
-            r = self._handle(bot, text, state, peek_as_was, True)
+            r = self.escape(bot, text, state, peek_as_was, self._handle(bot, text, state, peek_as_was, True))
             if r is None:
                 # конкретная просьба («и чизкейк») — правилам с тем же шагом, что был
                 state.pop("sc", None)
@@ -502,12 +504,49 @@ class Scenario:
                     return rules_peek(t)
                 finally:
                     state.pop("pending", None)
-            r = self._handle(bot, text, state, peek_help, False)
+            r = self.escape(bot, text, state, peek_help, self._handle(bot, text, state, peek_help, False))
             if r is None:
                 state.pop("sc", None)
                 state["pending"] = "call_help"
             return r
-        return self._handle(bot, text, state, rules_peek, False)
+        return self.escape(bot, text, state, rules_peek, self._handle(bot, text, state, rules_peek, False))
+
+    def escape(self, bot, text, state, rules_peek, r):
+        """Сценарий не понял ответ («Простите, не расслышала…»). Не крутим вопрос по кругу (журнал 26.11: 9 раз
+        «Классический чай или авторский?»): отказ — отпускаем; другая тема, которую поняли правила, — к правилам;
+        «посоветуй» — выбираем сами; второй раз не поняли — выбираем сами (вопрос) или отпускаем (предложение)."""
+        if r is None or r.intent != "sc_reask" or not self.active(state):
+            return r
+        sc = state["sc"]
+        step = sc["step"]
+        toks = tokens(text)
+        joined = " ".join(toks)
+        if any(p in joined for p in REFUSE) or (toks and toks[0] in NO):
+            state.pop("sc", None)
+            return Reply("sc_end", "Хорошо. Если понадоблюсь, коснитесь светильника.")
+        peek = rules_peek(text) if toks else None
+        if peek is not None and peek.intent not in MODEL_INTENTS | {"greeting", "goodbye", "thanks"} and \
+                not peek.intent.startswith("sc_"):
+            state.pop("sc", None)          # гость сменил тему («какие есть десерты?») — отвечают правила
+            return None
+        offered = [bot.by_id[i] for i in sc.get("offered", []) if i in bot.by_id]
+        if has_word(toks, *ADVICE) or "не знаю" in joined or "на ваш вкус" in joined or "любой" in toks or "любое" in toks:
+            if step in ("offer", "focus", "pair") and offered:
+                d = offered[0]
+                sc.update(step="focus", focus=d.id, q="Принести?", miss=0)
+                return Reply("sc_offer", f"Тогда советую «{d.name}». Принести?", dish_ids=[d.id])
+            opts = OPTIONS.get(step) if step != "product" else [(lab, ()) for lab in sc.get("popts", [])]
+            if opts:
+                sc["miss"] = 0
+                r2 = self.route(bot, state, step, opts[0][0])
+                if r2 is not None:
+                    r2.text = "Подскажу сама. " + r2.text
+                    return r2
+        if sc.get("miss", 0) >= 3:
+            # два переспроса не помогли — отпускаем гостя (официанта сама не зовём, решение Андрея 25.11)
+            state.pop("sc", None)
+            return Reply("sc_end", "Хорошо. Если понадоблюсь, коснитесь светильника.")
+        return r
 
     def _handle(self, bot, text, state, rules_peek, start):
         sc = state["sc"]
@@ -517,7 +556,26 @@ class Scenario:
         if not toks:
             return self.reask(state)
 
+        hard = [p for p in REFUSE if p in joined and p != "не хочу"]
+        refuse_all = joined.endswith("не хочу") or re.search(r"не хочу .*\bхочу ", joined)
+        if step in ("pair", "offer", "focus") and ("зачем" in toks or hard or refuse_all):
+            # «зачем мне закуски к пиву», «не хочу пиво, хочу чай» (журнал 26.11): не повторяем предложение
+            state.pop("sc", None)
+            tail = joined.rsplit("хочу ", 1)[1] if "хочу " in joined and not joined.endswith("не хочу") else ""
+            tail = "" if tail.startswith(("пив", "закус")) else tail
+            j = self.jump(bot, state, tail) if tail else None
+            if j:
+                j.text = "Хорошо. " + j.text
+                return j
+            return Reply("sc_end", "Хорошо, не буду. Если что-то понадобится, скажите.")
         peek = rules_peek(text)
+        if step in ("offer", "focus") and has_word(toks, *ADVICE) and sc.get("offered") and \
+                not any(p in joined for p in MORE + NOT_THAT):
+            # «что порекомендуешь?» на «Что выберете?» — выбираем из предложенного сами, а не начинаем заново
+            d = bot.by_id.get(sc["offered"][0])
+            if d:
+                sc.update(step="focus", focus=d.id, q="Принести?", miss=0)
+                return Reply("sc_offer", f"Тогда советую «{d.name}». Принести?", dish_ids=[d.id])
         # конкретное (заказ, счёт, состав, аллергия…) — отвечают правила; шаг сценария остаётся
         if peek is not None and peek.intent in RULES_KEEP and not self._is_our_answer(bot, step, text, toks, joined, sc):
             return None

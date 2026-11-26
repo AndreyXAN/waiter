@@ -530,6 +530,7 @@ CARD_WORDS = {"карта", "карты", "карту", "картой", "кар�
 BOTTLE_WORDS = {"бутылка", "бутылки", "бутылку", "бутылкой", "бутылке", "бутылочку", "бутылочка", "бутылок"}
 
 # отзыв: один короткий вопрос в конце (после счёта или вызова официанта, если уже заказывали)
+DUP_WINDOW = 180       # секунд: повтор того же блюда раньше — переспрос «уже в заказе», позже — новый заказ
 REVIEW_ASK = "Пока ждёте, можно один короткий вопрос: как вам у нас, всё понравилось?"
 REVIEW_GOOD = ("отлич", "хорош", "понрав", "вкусн", "супер", "класс", "замечат", "прекрасн", "здоров", "молод",
                "великолеп", "нормальн", "норм", "все хорошо", "доволь", "спасибо", "приятн", "уютн", "быстр",
@@ -1148,6 +1149,22 @@ class Assistant:
             # «позови официанта, пусть принесёт счёт»: гость сам выбрал официанта, метку не предлагаем
             return self.with_review(Reply("bill", PAY_WAITER, [action("bill", "запрос счёта")], ask_review=True), state)
         note = self.relay_note(toks)
+        if (self.is_call_waiter(toks) or note) and self.order_inside(toks) and not state.get("_call_order"):
+            # «позови официанта и закажи бокал пива», «передай, что я хочу пиво»: вызов + заказ с «Всё верно?»
+            # (журнал 26.11: пиво терялось, уходил только вызов)
+            rest = [t for t in toks if not (starts(t, "позов", "позв", "офиц", "зов", "переда", "закаж", "пуст", "попрос")
+                                            or t in ("и", "что", "чтобы", "ему", "его", "я", "мы", "хочу", "хотим",
+                                                     "пожалуйста", "мне", "нам", "бы"))]
+            if rest:
+                state["_call_order"] = True
+                try:
+                    r = self.answer("давай " + " ".join(rest), state)
+                finally:
+                    state.pop("_call_order", None)
+                if r.intent in ("order", "order_clarify"):
+                    r.text = "Зову официанта. " + r.text
+                    r.actions = [action("call_waiter", "вызов официанта")] + list(r.actions)
+                    return r
         if note is not None:
             # «позови официанта и передай, что я хочу вина», «попроси, чтобы принёс пива» — передаём и саму просьбу;
             # «передай, что я хочу» без продолжения — переспрашиваем, что передать
@@ -1802,6 +1819,8 @@ class Assistant:
     def with_review(self, reply, state, after_order=False, waiting=True):
         """Ненавязчиво спросить отзыв: один раз за посадку; при вызове официанта — только если уже что-то заказали
         (в начале ужина спрашивать «всё ли понравилось» рано)."""
+        if reply.intent == "call_waiter":
+            return reply      # гость позвал официанта — не время спрашивать «как вам у нас» (журнал 26.11)
         if state.get("review_asked") or (after_order and not state.get("orders")):
             return reply
         state["review_asked"] = True
@@ -2348,7 +2367,9 @@ class Assistant:
         services = []    # бытовые просьбы
         missing = []     # блюда, которых нет в наличии
         seen_dishes = set()
-        already = {o["dish_id"] for o in state.get("orders", [])}
+        # «уже в заказе» — только если то же блюдо заказали минуты назад (повтор фразы); через 15 минут «разливное» —
+        # это новый бокал (журнал 26.11). Старые записи без времени считаем давними.
+        already = {o["dish_id"] for o in state.get("orders", []) if time.time() - o.get("t", 0) < DUP_WINDOW}
         dup = []         # уже заказано через меня
         vague = []       # «кофе» при барной карте: какой именно, спросим перечнем раздела
         for part in parts:
@@ -2506,7 +2527,7 @@ class Assistant:
         orders = state.setdefault("orders", [])
         parts, spoken = [], []
         for it in po["items"]:
-            orders.append({"dish_id": it["dish_id"], "name": it["name"], "qty": it["qty"]})
+            orders.append({"dish_id": it["dish_id"], "name": it["name"], "qty": it["qty"], "t": round(time.time())})
             note = f" ({'; '.join(it['notes'])})" if it["notes"] else ""
             parts.append(f"{it['name']} × {it['qty']}{note}")
             spoken.append((f"{it['name']}, {portions(it['qty'])}" if it["qty"] > 1 else it["name"]) +
@@ -2782,6 +2803,11 @@ class Assistant:
         r.text = "Зову официанта. " + r.text
         return r
 
+    def order_inside(self, toks):
+        """«Позови официанта и закажи бокал пива»: кроме вызова есть заказ (журнал 26.11: пиво терялось)."""
+        rest = [t for t in toks if len(t) >= 4 and not starts(t, "позов", "позв", "офиц", "зов", "пуст", "подой")]
+        return has_word(toks, "закаж", "хочу", "хотим", "хотел", "принес", "бокал") or bool(rest and self.best_dishes(rest))
+
     def call_extra_reply(self, text, toks, state):
         """Ответ на «Официант уже идёт. Могу что-то ему передать?». None — разбираем как обычно (заказ, счёт…)."""
         joined = " ".join(toks)
@@ -2795,7 +2821,8 @@ class Assistant:
             # «Что ему передать?» — «да»: слушаем дальше, сами ничего не предлагаем (схема Андрея 24.11.2026)
             state["pending"] = "call_extra"
             return Reply("take_order", "Слушаю. Что передать официанту?")
-        if self.is_call_waiter(toks) and not has_word(toks, "счет", "передай", "скажи", "чтобы", "принес"):
+        if self.is_call_waiter(toks) and not has_word(toks, "счет", "передай", "скажи", "чтобы", "принес") and \
+                not self.order_inside(toks):
             return Reply("call_waiter", "Официант уже идёт к вам.")
         if toks and all(t in ("скажи", "скажешь", "слушай", "можешь", "могу", "ну", "так", "а", "вот", "это", "значит")
                         for t in toks):
@@ -2820,7 +2847,8 @@ class Assistant:
             if not self.best_dishes([t for t in toks if len(t) >= 4 and not starts(t, "повтор", "напит")]):
                 return Reply("service", "Хорошо, передала официанту: повторить напитки. Он уже идёт.",
                              [action("service", "повторить напитки")])
-        if self.is_call_waiter(toks) and not has_word(toks, "счет", "передай", "скажи", "чтобы", "принес"):
+        if self.is_call_waiter(toks) and not has_word(toks, "счет", "передай", "скажи", "чтобы", "принес") and \
+                not self.order_inside(toks):
             return Reply("call_waiter", "Официант уже идёт к вам.")
         if all(t in YES_WORDS or starts(t, "можеш", "помоги", "помоч", "посовет", "подскаж", "совет") or
                t in ("да", "ну", "ага", "что", "нибудь", "мне", "нам") for t in toks):
