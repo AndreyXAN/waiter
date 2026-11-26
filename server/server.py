@@ -1862,8 +1862,9 @@ def rubles(x):
     return f"{n:,}".replace(",", " ") + " " + w
 
 
-SUM_RE = re.compile(r"(сколько|какая|какую).{0,25}(счет|сумм|набрал|наел|должн)|сколько (у нас|мы|с нас) \w*"
-                    r"(вышло|выходит|наели|набрали)|сумм\w* (счет|заказ)")
+SUM_RE = re.compile(r"(сколько|какой|какая|какую|каков).{0,25}(счет|сумм|набрал|наел|должн)|сколько (у нас|мы|с нас) \w*"
+                    r"(вышло|выходит|наели|набрали)|сумм\w* (счет|заказ)|сколько с (нас|меня)(?!\w)")
+SUM_UNKNOWN = "Сумму заказа я сейчас не вижу. Точно её назовёт официант, когда принесёт счёт."
 
 
 def iiko_table_items(rid, number):
@@ -2214,6 +2215,54 @@ async def eta_announce(r, eta):
     dialog_log(table, "eta", reply=text, note=f"официант {r.get('taken_by') or ''}, заявка {r['id']}")
 
 
+async def precheck_review(table):
+    """Пречек напечатан: «Не хотите оставить отзыв?» и коротко слушать. Идёт разговор — ждём его конца (до ETA_WAIT_S)."""
+    table = str(table)
+    if not PRECHECK_REVIEW or table.startswith("тест-"):
+        return
+    st = sessions.get(table)["state"]
+    if st.get("review_asked"):
+        log(f"Стол {table}: пречек, отзыв уже спрашивали — не спрашиваю")
+        return
+    waited = 0
+    while True:
+        dev = devices.get(table)
+        if not dev:
+            log(f"Стол {table}: пречек, об отзыве не спросила — светильник не на связи")
+            return
+        if not dev["convo"].get("active"):
+            break
+        if waited >= ETA_WAIT_S:
+            log(f"Стол {table}: пречек, об отзыве не спросила — светильник {ETA_WAIT_S} с занят разговором")
+            return
+        await asyncio.sleep(1)
+        waited += 1
+    ws = dev["ws"]
+    if fw_by_ws.get(ws, 0) < PRECHECK_FW:
+        log(f"Стол {table}: пречек, об отзыве не спросила — прошивка {fw_by_ws.get(ws, 0)} не умеет слушать "
+            f"после вопроса (нужна {PRECHECK_FW})")
+        return
+    st = sessions.get(table)["state"]
+    if st.get("review_asked"):
+        return
+    st["review_asked"] = True
+    st["pending"] = "review"
+    st["review_source"] = "precheck"
+    sessions.save()
+    try:
+        await send_json(ws, {"type": "announce", "text": PRECHECK_ASK, "listen": True})
+        ok, _ = await speak(ws, PRECHECK_ASK)
+        if not ok and USE_TTS and yandex.enabled:
+            await send_json(ws, {"type": "audio_end"})
+        await send_json(ws, {"type": "announce_end"})
+    except Exception as err:
+        log(f"Стол {table}: пречек, вопрос об отзыве не сказан — {err}")
+        return
+    log(f"Стол {table}: пречек, светильник спросил об отзыве")
+    sessions.add(table, "", type("R", (), {"intent": "review_ask", "text": PRECHECK_ASK})())
+    dialog_log(table, "precheck", reply=PRECHECK_ASK, note="пречек в iiko: вопрос об отзыве, слушаю ответ")
+
+
 COMING_TEXT = "Официант уже идёт к вам."
 COMING_TOUCH = "Официант уже идёт к вам. Что ему передать?"
 
@@ -2303,6 +2352,14 @@ async def guests_arrived(table):
 
 
 _iiko_was_open = set()     # столы (ключи), которые сервер видел открытыми в iiko
+_iiko_status = {}          # стол -> статус его заказа в iiko при прошлой проверке («New», «Bill» — напечатан пречек)
+
+# Отзыв после пречека (просьба Андрея 26.11.2026, фраза утверждена им): официант напечатал пречек в iiko — светильник сам,
+# спрашивает гостей об отзыве и коротко слушает ответ. Молчат — ничего не делаем. Один раз за посадку и не после того,
+# как об отзыве уже спрашивали (после просьбы о счёте). Нужна прошивка с PRECHECK_FW: она слушает после такой фразы.
+PRECHECK_REVIEW = os.environ.get("PRECHECK_REVIEW", "on").lower() not in ("off", "0", "нет", "no")
+PRECHECK_ASK = "Ваш официант подготовил счёт. Будем благодарны, если вы оставите отзыв о визите к нам."
+PRECHECK_FW = 20
 
 
 async def guests_watch():
@@ -2333,21 +2390,30 @@ def iiko_open_tables(rid):
     except iiko.IikoError as err:
         log(f"iiko: не прочитаны столы ресторана {rid}: {err}")
         return None
-    return {labels[o["table_id"]]: o["waiter"] for o in orders if o["table_id"] in labels}
+    return {labels[o["table_id"]]: {"waiter": o["waiter"], "status": o.get("status") or ""}
+            for o in orders if o["table_id"] in labels}
 
 
 async def iiko_watch_restaurant(rid):
     opened = await asyncio.to_thread(iiko_open_tables, rid)
     if opened is None:
         return
-    for number, waiter in opened.items():
+    for number, info in opened.items():
         key = table_key(rid, number)
+        waiter, status = info["waiter"], info["status"]
         _iiko_was_open.add(key)
+        before = _iiko_status.get(key)
+        _iiko_status[key] = status
+        if status == "Bill" and before == "New":
+            # официант напечатал пречек (заказ iiko перешёл в «Bill»): Катя предлагает гостям оставить отзыв
+            log(f"Стол {number}: в iiko напечатан пречек")
+            asyncio.create_task(precheck_review(key))
         for r in [r for r in open_requests if r["kind"] == "guests" and str(r["table"]) == key]:
             log(f"Стол {number}: официант {waiter or '?'} открыл заказ в iiko, вызов «гости сели» снят")
             await close_request(r, "стол открыт в iiko", waiter or "")
     for key in [k for k in _iiko_was_open if key_rid(k) == rid and key_number(k) not in opened]:
         _iiko_was_open.discard(key)
+        _iiko_status.pop(key, None)
         sessions.reset(key)
         for r in [r for r in open_requests if str(r["table"]) == key and r["kind"] != "guests"]:
             await close_request(r, "заказ стола закрыт в iiko")
@@ -3366,7 +3432,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         said = " ".join(words(heard))
         text, intent = None, ""
         if (offered and is_yes_only(heard)) or SUM_RE.search(said):
-            text, intent = await table_sum_text(table), "bill_sum"
+            # сумма — в любой момент визита, по открытому заказу стола в iiko; нет данных — не придумываем
+            text, intent = (await table_sum_text(table)) or SUM_UNKNOWN, "bill_sum"
         elif WAIT_RE.search(said):
             text, intent = await table_wait_text(table), "wait_time"
         if text:
@@ -3397,6 +3464,12 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
             state["pending"] = "more_help"
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
+    if reply is None and state.get("pending") == "review" and (agent_on(table) or (SCEN and SCENARIO_ON)):
+        # ответ на вопрос об отзыве (после счёта или пречека): правила отзыва, нейросеть и сценарий его не теряют
+        state.pop("pending", None)
+        reply = bot.review_reply(heard, tokens(heard), state)
+        if reply is None and state.get("review_source"):
+            state.pop("review_source", None)     # гость спросил о другом: отвечаем как обычно
     scen = False
     agent_info = None
     chat_info = None
@@ -3855,6 +3928,20 @@ async def handle(ws, path=None):
             else:
                 await say_and_end(NOT_HEARD, "listen")
             return
+        if not heard and convo.get("ask"):
+            # светильник спросил сам (пречек), гости молчат: ничего не делаем и засыпаем молча
+            await send_json(ws, {"type": "silence"})
+            st_ask = sessions.get(table)["state"]
+            if st_ask.get("pending") == "review":
+                st_ask.pop("pending", None)
+                st_ask.pop("review_source", None)
+                sessions.save()
+            log(f"Стол {table}: на вопрос об отзыве промолчали, засыпаю")
+            if convo["turns"]:
+                await say_and_end(FAREWELL, "sleep")
+            else:
+                await end_turn("sleep")
+            return
         if not heard:
             convo["silences"] += 1
             await send_json(ws, {"type": "silence"})
@@ -3916,7 +4003,13 @@ async def handle(ws, path=None):
         convo["unheard"] = 0
         convo["turns"] += 1
         await reply_to(ws, table, heard, stt_ms)
-        if convo["turns"] < MAX_TURNS:
+        hist = sessions.get(table)["history"]
+        if convo.get("ask") and hist and hist[-1].get("intent") in ("review", "decline") and \
+                sessions.get(table)["state"].get("pending") != "review":
+            # отзыв после пречека принят (или гости отказались): разговор окончен, светильник не дёргает гостей дальше
+            convo["ask"] = False
+            await end_turn("sleep")
+        elif convo["turns"] < MAX_TURNS:
             await end_turn("listen")
         else:
             # лимит реплик: раньше разговор молча обрывался сразу после вопроса Кати (тест Андрея 24.11.2026)
@@ -4006,7 +4099,11 @@ async def handle(ws, path=None):
                 await register_device(table)
                 if not msg.get("followup"):
                     # новое нажатие кнопки
-                    convo.update(on=bool(msg.get("conversation")), turns=0, silences=0, prompted=False, unheard=0)
+                    convo.update(on=bool(msg.get("conversation")), turns=0, silences=0, prompted=False, unheard=0,
+                                 ask=False)
+                elif msg.get("ask"):
+                    # светильник сам спросил (пречек: «Не хотите оставить отзыв?») и слушает ответ без касания
+                    convo.update(on=True, turns=0, silences=0, prompted=False, unheard=0, ask=True)
                 convo["active"] = True
                 new_guests = False
                 greet_text = ""
