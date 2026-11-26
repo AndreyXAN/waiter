@@ -108,6 +108,12 @@ except Exception as _err:            # нет файла (первая выкл�
     SCEN = None
     print("Сценарий разговора не подключён:", _err)
 SCENARIO_ON = os.environ.get("SCENARIO", "on").lower() not in ("off", "0", "no")
+try:
+    import agent as agent_mod        # Катя на нейросети (решение Андрея 26.11.2026), пока только тест-столы / AGENT_TABLES
+except Exception as _err:
+    agent_mod = None
+    print("Катя на нейросети не подключена:", _err)
+AGENT = None
 from menu_logic import Assistant, load_menu, load_venue, welcome_text, tokens, has_word, REQUEST_VERBS, tts_markup, \
     TTS_PAUSE, APPROVE_WORDS, WINE_CATEGORY, action, portions
 try:
@@ -3375,6 +3381,37 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
     if reply is None and state.get("cart") and is_cart_done(heard):
         reply = cart_reply(state)
     scen = False
+    agent_info = None
+    chat_info = None
+    if reply is None and agent_mod and API_KEY and FOLDER_ID and agent_mod.model_for(table):
+        # разговор ведёт нейросеть: вся история стола, меню по названиям, карточки по запросу; сервер — запреты и заявки
+        global AGENT
+        if AGENT is None:
+            AGENT = agent_mod.Agent(API_KEY, FOLDER_ID, log)
+        pend = state.pop("pending", None)
+        note = {"call_ask": "Гость только что коснулся светильника, и ты спросила «Позвать официанта?».",
+                "call_extra": "Официант уже вызван и идёт к столу; ты спросила «Что ему передать?»."}.get(pend, "")
+        if waiter_coming(table) and not note:
+            note = "Официант уже вызван и идёт к столу."
+        try:
+            text, intent, acts, agent_info = await AGENT.reply(bot, table, heard, state, sess["history"], action,
+                                                               table_note=note)
+        except Exception as err:
+            log(f"   Катя-ИИ: ошибка {err!r}, отвечают правила")
+            text, intent, acts, agent_info = None, "agent_fail", [], {"error": repr(err)[:160]}
+        if text:
+            reply = type("R", (), {})()
+            reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, acts, False
+            reply.dish_ids = []
+            via, scen = "agent:" + agent_info.get("model", ""), True
+            chat_info = {"total_tokens": agent_info.get("total_tokens"), "error": agent_info.get("error"),
+                         "calls": agent_info.get("calls"), "model": agent_info.get("model")}
+            if agent_info.get("light") is not None and ws in fw_by_ws and not dry:
+                cmd = light_command({100: "включи свет", 0: "выключи свет", 50: "темнее"}[agent_info["light"]])
+                if cmd and cmd[0]:
+                    await send_json(ws, {"type": "cmd", "cmd": cmd[0]})
+        elif pend:
+            state["pending"] = pend
     if reply is None and SCEN and SCENARIO_ON:
         # сценарий ведёт разговор: шаг (вопрос, раздел, что предложено) помнит сервер, модель тему не меняет
         def peek(t):
@@ -3411,7 +3448,6 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 reply, via, scen = r, "scenario", True
 
     usage = None
-    chat_info = None
     if chat_key and not scen and reply.intent not in ("repeat", "bill_sum", "wait_time", "light", "autotest", "remark", "orders_sent"):
         step = tier_step if chat_key == "free3" else free_step if chat_key.startswith("free") else chat_step
         think = {"said": ""}
@@ -3491,7 +3527,7 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
 
     if SCEN and SCENARIO_ON and not scen and state.get("sc"):
         reply = SCEN.after_rules(reply, state)          # вопрос в сторону посреди выбора — вернуть к открытому вопросу
-    if SCEN and SCENARIO_ON and reply.intent == "order" and any(x["type"] == "order" for x in reply.actions):
+    if SCEN and SCENARIO_ON and not agent_info and reply.intent == "order" and any(x["type"] == "order" for x in reply.actions):
         reply = SCEN.after_order(bot, reply, state)     # одна пара к заказу по стандарту вместо «Что-нибудь ещё?»
     if not dry and IIKO and reply.intent == "orders":
         # «что мы уже заказали?» — всё, что в заказе стола в iiko (и от официанта, и от Кати)
