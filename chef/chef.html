@@ -448,7 +448,9 @@ const qn = x => x == null ? "—" : Number(x).toLocaleString("ru-RU", { maximumF
 const dmy = d => d && d.length >= 10 ? `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}` : "";
 const STATES = { reading: "читается", draft: "черновик", ready: "готова", error: "не прочитана" };
 const FLAGS = { digits: "таких цифр на листе не видно: проверьте", math: "количество × цена не даёт суммы: проверьте цифры",
-                empty: "нет количества или суммы", unit: "единицы разные: проверьте, сколько это в iiko" };
+                empty: "нет количества или суммы", vat: "сумма с НДС не сходится с суммой без НДС: проверьте цифры",
+                net: "сумма с НДС не прочитана, стоит сумма без НДС: проверьте по листу",
+                vat_calc: "сумма с НДС не прочитана: досчитана по ставке НДС других строк, проверьте", unit: "единицы разные: проверьте, сколько это в iiko" };
 function invFrame(title, body) {
   if (!inv.on) history.pushState(null, "", "#invoice");
   inv.on = true;
@@ -688,7 +690,10 @@ function drawInvoice(r) {
     <datalist id="cat">${(inv.catalog || []).map(p => `<option value="${esc(p.name)}">`).join("")}</datalist>
     <div>${v.rows.map(x => rowHtml(x, ro)).join("")}</div>
     <div class="sum big"><span>Итого с НДС</span><span>${rub(v.total)}</span></div>
-    ${v.total_doc != null && Math.abs(v.total_doc - v.total) > 0.1 ? `<span class="muted">На листе итог ${rub(v.total_doc)}</span>` : ""}
+    ${ro ? (v.total_doc != null && Math.abs(v.total_doc - v.total) > 0.1 ? `<span class="muted">На листе итог ${rub(v.total_doc)}</span>` : "") : `
+    <div class="row" style="align-items:flex-end"><label style="flex:1 1 160px">Итог на листе, ₽<input id="itotal" type="number" min="0" step="any" inputmode="decimal" value="${v.total_doc ?? ""}" placeholder="впишите с бумаги"></label>
+      ${v.gap != null ? `<span class="${v.total_ok ? "muted" : "bad"}" style="flex:1 1 160px">${v.gap > 0 ? "Строки больше итога" : "Строки меньше итога"} на ${rub(Math.abs(v.gap))}</span>` : (v.total_doc != null ? `<span class="good" style="flex:1 1 160px">Сходится с листом</span>` : "")}</div>
+    ${v.gap != null ? `<label class="row" style="gap:8px;align-items:center"><input id="itotalok" type="checkbox" ${v.total_ok ? "checked" : ""} style="width:auto">Сверил с бумагой: суммы строк верные</label>` : ""}`}
     ${ro ? `<div class="row">${iikoCan(r) ? `<button class="primary" id="toiiko">${r.iiko_doc && r.iiko_doc.unclear ? "В iikoOffice её нет, отправить ещё раз" : "Отправить в iiko без проведения"}</button>` : ""}${iikoLocked(r) ? "" : `<button id="reopen">Вернуть на правку</button>`}</div>` : `
     <form id="iadd" style="display:grid;gap:8px;min-width:0"><h2>Добавить строку</h2>
       <input name="name" placeholder="Название, как на листе" maxlength="200" required>
@@ -712,6 +717,9 @@ function drawInvoice(r) {
     invSend("invoice/edit", { supplier: s });
   };
   document.getElementById("inum").onchange = ev => invSend("invoice/edit", { number: ev.target.value });
+  document.getElementById("itotal").onchange = ev => invSend("invoice/edit", { total: ev.target.value === "" ? null : Number(ev.target.value) });
+  const tok = document.getElementById("itotalok");
+  if (tok) tok.onchange = ev => invSend("invoice/edit", { total_ok: ev.target.checked });
   document.getElementById("idate").onchange = ev => { if (ev.target.value) invSend("invoice/edit", { date: ev.target.value }); };
   box.querySelectorAll("[data-row]").forEach(d => d.onclick = ev => {
     if (ev.target.closest(".ied")) return;
