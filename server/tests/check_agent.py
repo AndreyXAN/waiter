@@ -70,5 +70,9 @@ st = {"ag_pending": [{"dish_id": 38, "name": "Тальятелле с копчё
 expect("«1» на «3 порции?» — количество 1, без отправки", st["ag_pending"][0]["qty"] == 1 and not a and "?" in t, (t, a))
 (t, i, a, info), ag = run([], "две порции", st)
 expect("«две порции» → 2", st["ag_pending"][0]["qty"] == 2 and "2 порции" in t, t)
+cr = agent.CANCEL_RE.search
+expect("тихий вызов: «не надо», «случайно» — отмена; просьба — нет",
+       cr("не надо") and cr("Ой, случайно") and cr("отмена, спасибо") and not cr("надо счёт") and
+       not cr("не надо пиво, принесите лучше воды и счёт пожалуйста"))
 print(f"Катя-ИИ: {ok} из {ok + bad}")
 sys.exit(1 if bad else 0)

@@ -2290,19 +2290,25 @@ async def touch_call(table, dry=False):
     """Гость коснулся светильника (решение Андрея 23.11.2026): «Позвать официанта?». Ответ разбирают правила
     (pending call_ask): «да» — вызов сразу и «пока он идёт, могу помочь?»; «нет, подскажи» — наводящие вопросы."""
     sess = sessions.get(table)
+    if agent_on(table):
+        # тихий вызов (решение Андрея 30.11.2026): касание и есть вызов — заявка уходит сразу, Катя только
+        # «Что передать официанту?»; молчание — вызов остаётся; официант ещё не выполнил прошлый — «уже идёт»
+        sess["state"]["pending"] = "agent_call"
+        sess["last_ts"] = time.time()
+        sessions.save()
+        if not dry and waiter_coming(table):
+            return COMING_TEXT
+        if not dry:
+            log(f"*** ЗАЯВКА официанту: стол {table}: call_waiter вызов официанта (касание светильника)")
+            req = await new_request(table, "call_waiter", "вызов официанта", "касание светильника")
+            req["touch"] = True
+        return agent_mod.QUIET_OPEN
     if not dry and waiter_coming(table):
         # вызов уже ушёл, официант ещё не выполнил: не спрашиваем «Позвать?», а говорим, что он идёт
         sess["state"]["pending"] = "call_extra"
         sess["last_ts"] = time.time()
         sessions.save()
         return COMING_TOUCH
-    if agent_on(table):
-        # Катя на нейросети (решение Андрея 26.11.2026): открытый вопрос, режим (вызов или разговор) понимает нейросеть;
-        # молчание — вызова нет
-        sess["state"]["pending"] = "agent_open"
-        sess["last_ts"] = time.time()
-        sessions.save()
-        return agent_mod.OPEN_TEXT
     sess["state"]["pending"] = "call_ask"
     sess["last_ts"] = time.time()
     sessions.save()
@@ -2316,7 +2322,7 @@ async def touch_silence(table):
     """После «Позвать официанта?» гость промолчал: вызов НЕ уходит — касание могло быть случайным (решение Андрея
     23.11.2026: официанта зовём только по явному «да» или просьбе)."""
     st = sessions.get(table)["state"]
-    if st.get("pending") in ("call_ask", "agent_open"):
+    if st.get("pending") in ("call_ask", "agent_open", "agent_call"):     # agent_call: вызов уже ушёл и остаётся
         st.pop("pending", None)
         sessions.save()
     return ""
@@ -3479,17 +3485,30 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if AGENT is None:
             AGENT = agent_mod.Agent(API_KEY, FOLDER_ID, log)
         pend = state.pop("pending", None)
-        note = {"agent_open": "Гость только что коснулся светильника, и ты спросила «Чем вам помочь?».",
-                "call_ask": "Гость только что коснулся светильника, и ты спросила «Позвать официанта?».",
-                "call_extra": "Официант уже вызван и идёт к столу; ты спросила «Что ему передать?»."}.get(pend, "")
-        if waiter_coming(table) and not note:
-            note = "Официант уже вызван и идёт к столу."
-        try:
-            text, intent, acts, agent_info = await AGENT.reply(bot, table, heard, state, sess["history"], action,
-                                                               table_note=note)
-        except Exception as err:
-            log(f"   Катя-ИИ: ошибка {err!r}, отвечают правила")
-            text, intent, acts, agent_info = None, "agent_fail", [], {"error": repr(err)[:160]}
+        quiet = pend == "agent_call" or (not dry and waiter_coming(table))
+        note = agent_mod.QUIET_NOTE if quiet else \
+            {"agent_open": "Гость только что коснулся светильника, и ты спросила «Чем вам помочь?».",
+             "call_ask": "Гость только что коснулся светильника, и ты спросила «Позвать официанта?».",
+             "call_extra": "Официант уже вызван и идёт к столу; ты спросила «Что ему передать?»."}.get(pend, "")
+        if quiet and agent_mod.CANCEL_RE.search(heard or ""):
+            # «не надо», «случайно», «отмена»: касание было случайным — вызов с часов снимаем, без модели
+            call = None if dry else touch_open_call(table)
+            if call and call["kind"] == "call_waiter":
+                await close_request(call, "гость отменил вызов")
+            text, intent, acts, agent_info = "Хорошо.", "call_cancel", [], {"model": "", "calls": 0}
+        else:
+            try:
+                text, intent, acts, agent_info = await AGENT.reply(bot, table, heard, state, sess["history"], action,
+                                                                   table_note=note)
+            except Exception as err:
+                log(f"   Катя-ИИ: ошибка {err!r}, отвечают правила")
+                text, intent, acts, agent_info = None, "agent_fail", [], {"error": repr(err)[:160]}
+        if text and quiet:
+            # тихий вызов (Андрей 30.11.2026): официант уже идёт — просьбу передали, говорим одно слово
+            if intent in ("call_waiter", "bill", "order") and any(a["type"] != "suggest_waiter" for a in acts):
+                text = "Передала."
+            elif intent == "goodbye":
+                text = "Хорошо."
         if text and pend == "call_ask" and not any(a["type"] in ("call_waiter", "bill") for a in acts) and \
                 re.match(r"\s*(да|ага|угу|конечно|давай|давайте|позови|позовите|зови|пожалуйста)(?!\w)", heard.lower()):
             # «Позвать официанта?» — «да»: вызов уходит всегда, даже если модель забыла его отметить
@@ -3666,8 +3685,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
             text = "вызов + " + text
         log(f"*** ЗАЯВКА официанту: стол {table}: {a['type']} {text}")
         req = await new_request(table, a["type"], text, heard, a.get("items") if a["type"] == "order" else None)
-        if a.get("touch"):
-            req["touch"] = True     # к этому вызову прицепится дозаказ
+        if a.get("touch") or (call and agent_on(table)):
+            req["touch"] = True     # к этому вызову прицепится дозаказ; тихий вызов: повторное касание — «уже идёт»
     log(f"Гость (стол {table}): {heard!r}")
     log(f"Помощник [{reply.intent}]: {reply.text}")
     dialog_log(table, "reply", guest=heard, intent=reply.intent, via=via, reply=reply.text, src=src,
@@ -3949,6 +3968,11 @@ async def handle(ws, path=None):
             if sent:
                 await say_and_end(sent + " " + FAREWELL, "sleep")
                 return
+            if agent_on(table):
+                # тихий вызов (Андрей 30.11.2026): молчат — больше ничего не говорим, засыпаем
+                log(f"Стол {table}: тишина, засыпаю молча")
+                await end_turn("sleep")
+                return
             if convo["turns"] > 0 and convo["silences"] == 1:
                 log(f"Стол {table}: тишина, переспрашиваю")
                 convo["prompted"] = True
@@ -3968,7 +3992,7 @@ async def handle(ws, path=None):
             await end_turn("listen")
             return
         # «нет» на «подсказать, как оплатить?» и «всё отлично, спасибо» на вопрос об отзыве — не прощание
-        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help", "call_ask", "call_extra") or \
+        has_pending_order = bool(st_now.get("pending_order")) or st_now.get("pending") in ("review", "pay_help", "call_ask", "call_extra", "agent_call") or \
             bool(st_now.get("cart"))
         if is_stop(heard) and not has_pending_order:
             # «твою ж мать, стоп» (журнал 09.11): не «Чем могу помочь с меню?», а замолчать до касания
@@ -3978,10 +4002,11 @@ async def handle(ws, path=None):
             await say_and_end(STOP_REPLY, "sleep")
             return
         if convo["turns"] > 0 and is_goodbye(heard) and not has_pending_order:
+            bye = "Хорошо." if agent_on(table) else FAREWELL      # тихий вызов: без лишних слов
             log(f"Гость (стол {table}): {heard!r} -> прощание, засыпаю")
-            sessions.add(table, heard, type("R", (), {"intent": "goodbye", "text": FAREWELL})())
-            dialog_log(table, "reply", guest=heard, intent="goodbye", reply=FAREWELL)
-            await say_and_end(FAREWELL, "sleep")
+            sessions.add(table, heard, type("R", (), {"intent": "goodbye", "text": bye})())
+            dialog_log(table, "reply", guest=heard, intent="goodbye", reply=bye)
+            await say_and_end(bye, "sleep")
             return
 
         if prev_say == NOT_HEARD and is_repeat(heard):
