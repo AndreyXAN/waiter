@@ -70,6 +70,8 @@ st = {"ag_pending": [{"dish_id": 38, "name": "Тальятелле с копчё
 expect("«1» на «3 порции?» — количество 1, без отправки", st["ag_pending"][0]["qty"] == 1 and not a and "?" in t, (t, a))
 (t, i, a, info), ag = run([], "две порции", st)
 expect("«две порции» → 2", st["ag_pending"][0]["qty"] == 2 and "2 порции" in t, t)
+(t, i, a, info), _ = run([{"ignore": True}], "да я вчера вообще не выспался", {})
+expect("разговор гостей между собой — молчим, ничего не передаём", i == "ignore" and t == "" and not a, (t, i, a))
 cr = agent.CANCEL_RE.search
 expect("тихий вызов: «не надо», «случайно» — отмена; просьба — нет",
        cr("не надо") and cr("Ой, случайно") and cr("отмена, спасибо") and not cr("надо счёт") and
