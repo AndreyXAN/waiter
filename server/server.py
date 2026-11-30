@@ -3503,6 +3503,21 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
             except Exception as err:
                 log(f"   Катя-ИИ: ошибка {err!r}, отвечают правила")
                 text, intent, acts, agent_info = None, "agent_fail", [], {"error": repr(err)[:160]}
+        if intent == "ignore":
+            # фраза не к Кате (гости говорят между собой): молчим, ничего не передаём, светильник засыпает
+            log(f"Гость (стол {table}): {heard!r} -> не к Кате, молчу")
+            dialog_log(table, "reply", guest=heard, intent="ignore", via="agent:" + agent_info.get("model", ""),
+                       reply="", src=src, chat_tokens=agent_info.get("total_tokens"))
+            await send_json(ws, {"type": "silence"})
+            if dry:
+                await send_json(ws, {"type": "reply", "heard": heard, "intent": "ignore", "text": "", "actions": [],
+                                     "via": "agent"})
+                await send_json(ws, {"type": "test_done", "via": "agent", "usage": {"total_tokens": agent_info.get("total_tokens"),
+                                                                                    "calls": agent_info.get("calls")}})
+            if quiet:
+                state["pending"] = "agent_call"     # вызов остаётся, следующая фраза — снова «что передать»
+            sessions.save()
+            return "ignore"
         if text and quiet:
             # тихий вызов (Андрей 30.11.2026): официант уже идёт — просьбу передали, говорим одно слово
             if intent in ("call_waiter", "bill", "order") and any(a["type"] != "suggest_waiter" for a in acts):
@@ -3941,7 +3956,9 @@ async def handle(ws, path=None):
             dialog_log(table, "unheard", note=f"речь {rx['bytes'] / 32000:.1f} с, слов не распознано"
                        + (", похоже на шум" if short else ", переспросил"))
             await send_json(ws, {"type": "silence"})
-            if short:
+            if agent_on(table):
+                await end_turn("sleep")     # тихий вызов: не «не расслышала», а молча засыпаем (вызов остаётся)
+            elif short:
                 # короткий звук без слов (стук, эхо, шум зала): не перебиваем гостя «не расслышал»
                 await end_turn("listen")
             else:
@@ -4027,7 +4044,9 @@ async def handle(ws, path=None):
         convo["silences"] = 0
         convo["unheard"] = 0
         convo["turns"] += 1
-        await reply_to(ws, table, heard, stt_ms)
+        if await reply_to(ws, table, heard, stt_ms) == "ignore":
+            await end_turn("sleep")          # гости говорят между собой: Катя молчит и засыпает
+            return
         hist = sessions.get(table)["history"]
         if convo.get("ask") and hist and hist[-1].get("intent") in ("review", "decline") and \
                 sessions.get(table)["state"].get("pending") != "review":
