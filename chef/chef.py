@@ -1416,6 +1416,16 @@ class Handler(BaseHTTPRequestHandler):
             d = invoice.iso_date(str(body["date"] or "")[:20])
             need(d, "Дата: день, месяц, год.")
             edits["date"] = d
+        if "total" in body:                       # итог с листа: шеф вписал или поправил прочитанный
+            t = body["total"]
+            need(t is None or t == "" or amount(t) is not None, "Итог на листе: число.")
+            if t is None or t == "":
+                edits.pop("total", None)
+            else:
+                edits["total"] = round(float(t), 2)
+            edits.pop("total_ok", None)
+        if "total_ok" in body:                    # шеф сверил с бумагой: сумма строк верная, хотя с итогом не сходится
+            edits["total_ok"] = bool(body["total_ok"])
         if isinstance(body.get("add"), dict):
             a = body["add"]
             name, qty, gross = str(a.get("name") or "").strip()[:200], amount(a.get("qty")), amount(a.get("gross"))

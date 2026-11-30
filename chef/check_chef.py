@@ -1058,6 +1058,48 @@ def check_invoices(boss, stranger, fake):
     check(bill_only and len(bill_only["rows"]) == len(invoice.parse_sheet(BILL, BILL)["rows"]), "лист-«счёт» без УПД: строки в накладной")
     check(invoice.merge([]) is None, "без листов накладной нет")
 
+    print("Накладные по фото: суммы сходятся с листом")
+    sub = UPD.replace("СТРОКИ:\n", "СТРОКИ:\n").rstrip() + "\nВсего НДС 10% |  |  |  |  |  | 4 054,55 | 4 460,00 |\n | Итого по листу |  |  |  |  | 4 054,55 | 4 460,00 |"
+    sh = invoice.parse_sheet(sub, sub)
+    check(len(sh["rows"]) == 3 and round(sum(r["gross"] for r in sh["rows"]), 2) == 4460.0, "строки «Всего НДС 10%», «Итого по листу» товаром не считаются")
+    swap = UPD.replace("| 2 500,00 | 2 750,00 |", "| 2 500,00 | 250,00 |")
+    sh = invoice.parse_sheet(swap, swap)
+    check(sh["rows"][0]["gross"] == 2750.0 and not sh["rows"][0]["flags"], "в «с НДС» попала сумма налога: 2 500 + 250 = 2 750")
+    odd = UPD.replace("| 2 500,00 | 2 750,00 |", "| 2 500,00 | 2 950,00 |")
+    check("vat" in invoice.parse_sheet(odd, odd)["rows"][0]["flags"], "с НДС больше без НДС не на ставку: строка помечена")
+    lost = UPD.replace("| 2 500,00 | 2 750,00 |", "| 2 500,00 |  |")
+    one = invoice.merge([invoice.parse_sheet(lost, lost)])
+    check(one["rows"][0]["gross"] == 2750.0 and "vat_calc" in one["rows"][0]["flags"],
+          "«с НДС» не прочитана: досчитана по ставке других строк (а не сумма без НДС молча)")
+    mixed = lost.replace("| 872,73 | 960,00 |", "| 872,73 | 1 064,73 |").replace("ИТОГО: 4 460,00", "ИТОГО: 4 564,73")
+    one = invoice.merge([invoice.parse_sheet(mixed, mixed)])
+    check(one["rows"][0]["gross"] == 2500.0 and "net" in one["rows"][0]["flags"], "ставки в листе разные (10% и 22%): строка без «с НДС» — вопрос шефу")
+    ocr = UPD.replace("ИТОГО: 4 460,00", "ИТОГО: 4 054,55") + "\nВсего к оплате (9) | 4 054,55 | Х | 405,45 | 4 460,00"
+    one = invoice.merge([invoice.parse_sheet(ocr, ocr)])
+    check(one["total"] == 4460.0, "модель взяла итог без НДС: берём итог с листа, равный сумме строк")
+    noit = UPD.replace("ИТОГО: 4 460,00", "ИТОГО:")
+    check(invoice.merge([invoice.parse_sheet(noit, noit + "\nИтого: 4 460,00\nВ том числе НДС: 405,45")])["total"] == 4460.0,
+          "модель не дала итог: он есть в тексте листа («В том числе НДС» не итог)")
+    check(invoice.table_sheet(grid)["total"] == 3710.0, "без модели: итог из строки «Всего к оплате», а не пусто")
+    check(invoice.totals_in("Всего НДС 22% | 6 101,34 | 1 342,29 | 7 443,63\nВсего к оплате (9) | 33 073,24 | 4 039,48 | 37 112,72") == [37112.72],
+          "итог УПД: самое большое число строки «Всего к оплате», «Всего НДС 22%» не итог")
+    data = {"doc": invoice.merge([invoice.parse_sheet(UPD, UPD)]), "edits": {"supplier": "ООО Выдумка"}}
+    data["doc"]["rows"].append(dict(data["doc"]["rows"][2], n="4", flags=[]))      # строку прочитали дважды
+    sv = invoice.screen(data, [], {}, {}, {})
+    check(sv["gap"] == 750.0 and any("Соус неведомый" in w and "лишняя" in w for w in sv["warns"])
+          and any("не сходится с итогом" in b for b in sv["blockers"]), "строк больше итога: подсказка, какая лишняя, и передать нельзя")
+    data["edits"]["total_ok"] = True
+    check(not any("итогом" in b for b in invoice.screen(data, [], {}, {}, {})["blockers"]), "шеф сверил с бумагой: можно передать")
+    data["edits"] = {"supplier": "ООО Выдумка", "total": 5210.0}
+    sv = invoice.screen(data, [], {}, {}, {})
+    check(sv["gap"] is None and sv["total_doc"] == 5210.0, "шеф вписал итог с листа сам: сверяется с ним")
+    data["doc"]["rows"].pop()
+    data["doc"]["total"] = None
+    data["edits"] = {}
+    check(any("Итог на листе не прочитан" in w for w in invoice.screen(data, [], {}, {}, {})["warns"]), "итог не прочитан: шеф видит предупреждение")
+    net = [dict(r, gross=r["net"]) for r in invoice.merge([invoice.parse_sheet(UPD, UPD)])["rows"]]
+    check("без НДС" in invoice.why_gap(net, 4054.55, 4460.0), "строки без НДС против итога с НДС: так и сказано")
+
     print("Накладные по фото: экран шефа")
     ocr, model = FakeOcr(), FakeInvoiceLLM()
     chef.READER = invoice.Reader([("модель", model, "m")], env={"YC_API_KEY": "ключ", "YC_FOLDER_ID": "папка"},

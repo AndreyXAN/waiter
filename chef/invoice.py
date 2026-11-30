@@ -45,6 +45,13 @@ DOC_KINDS = ("упд", "торг-12", "накладная")
 KIND_NAMES = {"упд": "УПД", "торг-12": "ТОРГ-12", "накладная": "Накладная", "счёт": "Счёт на оплату", "": "Документ"}
 MONTHS = {"январ": 1, "феврал": 2, "март": 3, "апрел": 4, "ма": 5, "июн": 6, "июл": 7, "август": 8, "сентябр": 9,
           "октябр": 10, "ноябр": 11, "декабр": 12}
+VAT_RATES = (0.05, 0.07, 0.10, 0.20, 0.22)   # ставки НДС: доля налога от суммы без НДС (с 2026 года основная 22%)
+# строки итогов, а не товара: «Итого», «Всего к оплате», «Всего НДС 10%», «В том числе НДС», «Итого по листу»
+SUMMARY_RE = re.compile(r"^\W*(итог|всего|в\s*том\s*числе|в\s*т\.?\s*ч|сумма\s+ндс|ндс\b|к\s+оплате|total)")
+# итог документа в тексте листа: «Всего к оплате», «Итого», но не «Всего НДС 10%» и не «в том числе НДС»
+TOTAL_RE = re.compile(r"(всего\s+к\s+оплате|итого|к\s+оплате|всего\s+по\s+(?:накладн|документ|счет))")
+NOT_TOTAL_RE = re.compile(r"(в\s*том\s*числе|в\s*т\.?\s*ч|всего\s+ндс|ндс\s*\d|сумма\s+ндс|по\s+листу|по\s+странице)")
+MONEY_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:[ \u00a0]\d{3})*[.,]\d{2}(?![\d.,])|(?<![\d.,])\d+[.,]\d{2}(?![\d.,])")
 PACKS = {"шт", "уп", "кор", "блок", "бут", "бан", "пач", "ведро", "меш", "ящ", "рул", "пак"}
 FORMS = {"ооо", "ип", "ао", "зао", "пао", "оао", "общество", "ограниченной", "ответственностью", "индивидуальный",
          "предприниматель", "торговый", "дом", "торговая", "сеть", "компания", "тд", "тс"}
@@ -158,6 +165,25 @@ def seen(value, tokens):
     return value is None or tokens is None or round(value, 3) in tokens
 
 
+def totals_in(text):
+    """Итоги документа, напечатанные на листе («Всего к оплате», «Итого»): суммы с копейками из этих строк текста и таблиц.
+    В строке «Всего к оплате» УПД три числа (без НДС, НДС, с НДС): итог с НДС из них самый большой."""
+    found = []
+    for line in (text or "").splitlines():
+        low = norm(line)
+        if not TOTAL_RE.search(low) or NOT_TOTAL_RE.search(low):
+            continue
+        sums = [number(m) for m in MONEY_RE.findall(line)]
+        sums = [x for x in sums if x]
+        if sums:
+            found.append(max(sums))
+    return found
+
+
+def summary_row(name):
+    return bool(SUMMARY_RE.match(norm(name)))
+
+
 HEAD_KEYS = (("ВИД", ("вид", "тип")), ("ПОСТАВЩИК", ("поставщик", "продавец", "supplier", "seller", "vendor")),
              ("ИНН", ("инн", "inn")), ("НОМЕР", ("номер", "№", "number")), ("ДАТА", ("дата", "date")),
              ("ИТОГО", ("итого", "всего", "total")), ("СТРОКИ", ("строки", "товары", "позиции", "rows", "items", "lines")))
@@ -237,6 +263,8 @@ def parse_sheet(out, source=None):
         c = (c + [""] * 9)[:9]
         if norm(c[2]) in ("название", "наименование", "товар") or not c[2]:
             continue                       # модель повторила заголовок таблицы
+        if summary_row(c[2]) or summary_row(c[0]):
+            continue                       # «Всего НДС 10%», «Итого по листу»: это итог, а не товар — иначе сумма задвоится
         qty, price, net, gross = number(c[3]), number(c[5]), number(c[6]), number(c[7])
         if qty is None and gross is None and net is None:
             continue
@@ -249,7 +277,8 @@ def parse_sheet(out, source=None):
     inn = re.sub(r"\D", "", head.get("ИНН", ""))
     return {"kind": kind, "supplier": re.sub(r"\s+", " ", head.get("ПОСТАВЩИК", ""))[:200],
             "inn": inn if len(inn) in (10, 12) else "", "number": re.sub(r"^№\s*", "", head.get("НОМЕР", ""))[:40],
-            "date": iso_date(head.get("ДАТА", "")), "total": number(head.get("ИТОГО", "")), "rows": rows}
+            "date": iso_date(head.get("ДАТА", "")), "total": number(head.get("ИТОГО", "")), "rows": rows,
+            "totals": totals_in(source)}
 
 
 COLS = (("name", ("наименован", "назван", "товар")), ("qty", ("кол",)), ("unit", ("ед",)), ("price", ("цена",)),
@@ -315,7 +344,7 @@ def table_sheet(text, hint=None):
         for r in grid[top + 1:]:
             get = lambda key: r[cols[key]] if key in cols and cols[key] < len(r) else ""
             name, qty = get("name"), number(get("qty"))
-            if not re.search(r"[А-Яа-яA-Za-z]{3}", name) or qty is None or norm(name).startswith(("итого", "всего")):
+            if not re.search(r"[А-Яа-яA-Za-z]{3}", name) or qty is None or summary_row(name):
                 continue
             rows.append(check_row({"n": get("n")[:8], "code": re.sub(r"\s+", "", get("code"))[:40], "name": name[:200], "qty": qty,
                                    "unit": unit_of(get("unit")), "price": number(get("price")), "net": number(get("net")),
@@ -330,15 +359,33 @@ def table_sheet(text, hint=None):
     low = norm(full[:600])
     kind = ("упд" if "универсальн" in low or "фактур" in low else "торг-12" if "торг-12" in low or "товарная накладная" in low else
             "счёт" if "счет на оплату" in low or "счет №" in low else "накладная")
+    totals = totals_in(text)
     return {"kind": kind, "supplier": "", "inn": inn.group(1) if inn and len(inn.group(1)) in (10, 12) else "",
-            "number": m.group(1) if m else "", "date": iso_date(m.group(2)) if m else "", "total": None, "rows": best}
+            "number": m.group(1) if m else "", "date": iso_date(m.group(2)) if m else "",
+            "total": max(totals) if totals else None, "rows": best, "totals": totals}
+
+
+def vat_rate(share):
+    """Доля налога от суммы без НДС -> ставка из VAT_RATES (допуск на копейки) или None."""
+    return next((r for r in VAT_RATES if abs(share - r) <= 0.004), None)
 
 
 def check_row(row):
     """Сумма строки с НДС и сверка «количество × цена». Цена на листе бывает без НДС (УПД) или с НДС (счёт)."""
     qty, price, net, gross = row["qty"], row["price"], row["net"], row["gross"]
-    if gross is None:
-        gross = net if net is not None else (qty * price if qty is not None and price is not None else None)
+    if net and gross is not None and gross < net - 0.01:
+        rate = vat_rate(gross / net)
+        if rate:                                   # в «с НДС» попала колонка «сумма налога»: 331,44 при 1 506,56 без НДС
+            gross = row["gross"] = net + gross
+        else:
+            row["flags"].append("vat")             # с НДС меньше, чем без НДС: колонки перепутаны
+    elif net and gross and vat_rate(gross / net - 1) is None and not close(gross, net, 0.02):
+        row["flags"].append("vat")                 # с НДС больше, чем без НДС, не на ставку НДС: цифра прочитана неверно
+    if gross is None and net is not None:
+        gross = net
+        row["flags"].append("net")                 # «с НДС» не прочитана: пока стоит сумма без НДС (pack досчитает по ставке)
+    elif gross is None and qty is not None and price is not None:
+        gross = qty * price                        # колонки суммы на листе нет (накладная от руки): количество × цена
     row["gross"] = money(gross) if gross is not None else None
     if qty and price is not None:
         tol = max(0.06, abs(qty) * 0.006)          # цена округлена до копейки
@@ -351,6 +398,21 @@ def check_row(row):
 
 
 # ---------------------------------------------------------------- склейка листов одной поставки
+def fill_vat(rows):
+    """Строки, где не прочиталась сумма с НДС (стоит сумма без НДС): если у остальных строк ставка одна, досчитываем по ней.
+    Ставки разные (10% и 22% в одном УПД) — оставляем шефу: строка помечена."""
+    rates = {vat_rate(r["gross"] / r["net"] - 1) for r in rows if r["net"] and r["gross"] and "net" not in r["flags"] and "vat" not in r["flags"]}
+    rates.discard(None)
+    if len(rates) != 1 or not any("net" in r["flags"] for r in rows):
+        return
+    rate = rates.pop()
+    for r in rows:
+        if "net" in r["flags"] and r["net"]:
+            r["gross"] = money(r["net"] * (1 + rate))
+            r["flags"].remove("net")
+            r["flags"].append("vat_calc")
+
+
 def pack(sheets):
     rows, keys = [], set()
     for s in sheets:
@@ -362,7 +424,19 @@ def pack(sheets):
             rows.append(dict(r, flags=list(r["flags"])))
     first = lambda k: next((s[k] for s in sheets if s[k]), "")       # noqa: E731
     total = next((s["total"] for s in reversed(sheets) if s["total"]), None)
+    fill_vat(rows)
     rows_sum = money(sum(r["gross"] or 0 for r in rows))
+    tol = max(0.1, 0.02 * len(rows))
+    printed = [t for s in sheets for t in s.get("totals") or ()]
+    if rows and (total is None or not close(rows_sum, total, tol)):
+        # модель взяла не то число итога (без НДС, «Всего НДС 22%») или не нашла его: на листе есть итог, равный сумме строк
+        total = next((t for t in printed if close(rows_sum, t, tol)), total)
+    if total is None and printed:
+        total = max(printed)
+    if total is not None and close(rows_sum, total, tol):
+        for r in rows:                              # сумма сошлась с итогом: без НДС и было верно (поставщик без НДС)
+            if "net" in r["flags"]:
+                r["flags"].remove("net")
     return {"kind": first("kind"), "supplier": first("supplier"), "inn": first("inn"), "number": first("number"),
             "date": first("date"), "total": total, "rows": rows, "rows_sum": rows_sum,
             "complete": bool(rows) and total is not None and close(rows_sum, total, max(0.1, 0.02 * len(rows)))}
@@ -568,7 +642,8 @@ def screen(data, catalog, links, vendor_links, hist):
         skip = bool(e.get("skip"))
         iqty = round(qty * factor, 3) if qty is not None else None
         price = gross / iqty if gross is not None and iqty else None
-        flags = [f for f in r["flags"] if not (f in ("math", "digits", "empty") and ("qty" in e or "gross" in e))]
+        flags = [f for f in r["flags"] if not (f in ("math", "digits", "empty") and ("qty" in e or "gross" in e))
+                 and not (f in ("vat", "net", "vat_calc") and "gross" in e)]
         if r.get("note") and "qty" not in e:
             flags.append("note")               # шеф что-то дописал ручкой рядом со строкой: спросим, сколько пришло
         if prod and not sure and "factor" not in e:
@@ -590,11 +665,16 @@ def screen(data, catalog, links, vendor_links, hist):
     live = [r for r in rows if not r["skip"]]
     notes = list(doc.get("notes") or [])
     touched = any(k in e for e in (edits.get("rows") or {}).values() for k in ("qty", "gross", "skip"))
-    if doc.get("total") is not None and live and touched and not close(total, doc["total"], 0.1):
-        notes.append("По строкам %s, на листе итог %s: вы поправили количество или убрали строку." % (rub(total), rub(doc["total"])))
-    elif doc.get("total") is not None and live and not close(total, doc["total"], max(0.1, 0.02 * len(live))):
-        warns.append("Сумма строк %s не равна итогу на листе %s. Проверьте строки: цифра могла прочитаться неверно."
-                     % (rub(total), rub(doc["total"])))
+    total_doc = edits.get("total", doc.get("total"))
+    gap = None                                  # сумма строк не равна итогу на листе: передать можно, только когда шеф сверил
+    if total_doc is not None and live and touched and not close(total, total_doc, 0.1):
+        notes.append("По строкам %s, на листе итог %s: вы поправили количество или убрали строку." % (rub(total), rub(total_doc)))
+    elif total_doc is not None and live and not close(total, total_doc, max(0.1, 0.02 * len(live))):
+        gap = money(total - total_doc)
+        warns.append("Сумма строк %s не равна итогу на листе %s (%s %s). %s"
+                     % (rub(total), rub(total_doc), "больше на" if gap > 0 else "меньше на", rub(abs(gap)), why_gap(live, total, total_doc)))
+    elif total_doc is None and live:
+        warns.append("Итог на листе не прочитан: сверьте сумму по строкам %s с бумагой и впишите итог с листа." % rub(total))
     dup = in_iiko(vendor, number_, hist)
     if dup:
         warns.append("Накладная № %s от этого поставщика уже есть в iiko (%s.%s)." % (number_, dup[8:10], dup[5:7]))
@@ -611,11 +691,34 @@ def screen(data, catalog, links, vendor_links, hist):
     units = [r for r in live if r not in bad and "unit" in r["flags"]]
     if units:
         blockers.append("строк, где непонятно, сколько это в единицах iiko: %d" % len(units))
+    if gap is not None and not edits.get("total_ok"):
+        blockers.append("сумма строк не сходится с итогом на листе: исправьте строку или подтвердите, что сверили с бумагой")
     return {"kind": KIND_NAMES.get(doc.get("kind", ""), "Документ"), "supplier_doc": doc.get("supplier", ""), "inn": doc.get("inn", ""),
             "supplier": vendor, "supplier_how": vendor_how if vendor else "", "vendors": vendors,
-            "number": number_, "date": date, "total": money(total), "total_doc": doc.get("total"), "rows": rows,
+            "number": number_, "date": date, "total": money(total), "total_doc": total_doc, "gap": gap,
+            "total_ok": bool(edits.get("total_ok")), "rows": rows,
             "notes": notes, "warns": warns, "todo": todo, "blockers": blockers,
             "red": sum(1 for r in live if r["cmp"] and r["cmp"]["level"] == "red")}
+
+
+def why_gap(rows, total, total_doc):
+    """Почему сумма строк не сходится с итогом листа — подсказка шефу, где искать."""
+    diff = total - total_doc
+    tips = []
+    for r in rows:                              # разница ровно в одну строку: она лишняя (повтор, строка итога) или не прочитана
+        if r["gross"] and close(abs(diff), r["gross"], 0.05):
+            tips.append("Разница равна строке «%s»: %s." % (r["name"][:60], "она лишняя (повтор или строка итога?)" if diff > 0
+                                                             else "проверьте, нет ли ещё такой же строки на листе"))
+            break
+    rate = next((x for x in VAT_RATES if close(total * (1 + x), total_doc, max(0.1, 0.02 * len(rows)))), None)
+    if rate:
+        tips.append("Похоже, в строках суммы без НДС, а итог с НДС %d%%." % round(rate * 100))
+    elif diff < 0 and not tips:
+        tips.append("Возможно, не прочиталась строка: сравните число строк с листом (на экране %d)." % len(rows))
+    bad = [r for r in rows if set(r["flags"]) & {"math", "digits", "vat", "net"}]
+    if bad:
+        tips.append("Проверьте строки со значком ⚠: %d." % len(bad))
+    return " ".join(tips) or "Проверьте суммы строк по бумаге: цифра могла прочитаться неверно."
 
 
 def for_iiko(view, store):
