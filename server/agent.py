@@ -380,14 +380,19 @@ class Agent:
         except Exception:
             pass
         if not out:
-            # распознавание приклеивает лишнее к началу: «Эльдорадо» вместо «Дорадо» (журнал 30.11)
-            for t in (t for t in _norm(heard).split() if len(t) >= 6):
-                for d in bot.dishes:
-                    if any(len(w) >= 5 and t != w and t.endswith(w) and len(t) - len(w) <= 3
-                           for w in _norm(d.name).split()):
-                        out.append(d)
-            out = out[:3]
+            out = self.misheard(bot, heard)
         return out
+
+    @staticmethod
+    def misheard(bot, heard):
+        """Распознавание приклеивает лишнее к началу: «Эльдорадо» вместо «Дорадо» (журнал 30.11)."""
+        out = []
+        for t in (t for t in _norm(heard).split() if len(t) >= 6):
+            for d in bot.dishes:
+                if d not in out and any(len(w) >= 5 and t != w and t.endswith(w) and len(t) - len(w) <= 3
+                                        for w in _norm(d.name).split()):
+                    out.append(d)
+        return out[:3]
 
     @staticmethod
     def missing_option(bot, prop):
@@ -444,6 +449,10 @@ class Agent:
         if seen_cards:
             msgs.append({"role": "system", "content": "Карточки блюд из этого разговора:\n" +
                          "\n".join(self.card(bot.by_id[i]) for i in seen_cards[-4:] if i in bot.by_id)})
+        guess = self.misheard(bot, heard)
+        if guess and not bot.best_dishes([t for t in _norm(heard).split() if len(t) >= 4]):
+            msgs.append({"role": "system", "content": "Речь распознана с ошибкой: гость, скорее всего, сказал " +
+                         " или ".join(f"«{d.name}»" for d in guess) + ". Отвечай про это блюдо, не говори, что его нет."})
         live = await asyncio.to_thread(live_facts, heard)
         if live:
             msgs.append({"role": "system", "content": "Свежие данные (можно назвать гостю): " + " ".join(live)})
