@@ -379,6 +379,14 @@ class Agent:
                 out.append(d)
         except Exception:
             pass
+        if not out:
+            # распознавание приклеивает лишнее к началу: «Эльдорадо» вместо «Дорадо» (журнал 30.11)
+            for t in (t for t in _norm(heard).split() if len(t) >= 6):
+                for d in bot.dishes:
+                    if any(len(w) >= 5 and t != w and t.endswith(w) and len(t) - len(w) <= 3
+                           for w in _norm(d.name).split()):
+                        out.append(d)
+            out = out[:3]
         return out
 
     @staticmethod
@@ -506,6 +514,13 @@ class Agent:
                 except (TypeError, ValueError):
                     qty = 1
                 prop.append({"dish_id": d.id, "name": d.name, "qty": qty, "note": str(p.get("note") or "")[:80]})
+        if prop and yes_only is False and not pend and YES_RE.fullmatch(_norm(heard)):
+            # «да» на «Чем ещё могу помочь?» — модель сама придумала блюдо (журнал 30.11: «да» → «Рибай?»).
+            # Предлагать можно только то, что Катя назвала в прошлом ответе.
+            last = (history[-1].get("reply") if history else "") or ""
+            prop = [p for p in prop if _norm(p["name"]) in _norm(last)]
+            if not prop:
+                say = "Что передать официанту?"
         if pend and (out.get("confirm") or yes_only):
             items = [{"dish_id": p["dish_id"], "name": p["name"], "qty": p["qty"],
                       "notes": [p["note"]] if p.get("note") else []} for p in pend]
