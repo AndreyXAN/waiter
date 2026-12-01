@@ -2263,6 +2263,22 @@ async def precheck_review(table):
     dialog_log(table, "precheck", reply=PRECHECK_ASK, note="пречек в iiko: вопрос об отзыве, слушаю ответ")
 
 
+def quiet_passed(acts):
+    """Тихий вызов: «Передала: разливное пиво, счёт.» — гость слышит, что именно ушло (итог автооценки 01.12:
+    одно «Передала.» на заказ — непонятно, что передано). Не вышло назвать — просто «Передала.»"""
+    what = []
+    for a in acts:
+        if a["type"] == "order":
+            what += [(it["name"] if it.get("qty", 1) == 1 else f"{it['name']} {it['qty']} шт.") for it in a.get("items") or []]
+        elif a["type"] == "bill":
+            what.append("счёт")
+        elif "просьба гостя:" in (a.get("text") or ""):
+            what.append(a["text"].split("просьба гостя:", 1)[1].strip())
+    what = [w for w in dict.fromkeys(w.strip(" .") for w in what) if w]
+    text = "Передала: " + (", ".join(what[:-1]) + " и " + what[-1] if len(what) > 1 else what[0]) + "." if what else "Передала."
+    return text if len(text) <= 120 else "Передала."
+
+
 COMING_TEXT = "Официант уже идёт к вам."
 COMING_TOUCH = "Официант уже идёт к вам. Что ему передать?"
 
@@ -3518,10 +3534,16 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 state["pending"] = "agent_call"     # вызов остаётся, следующая фраза — снова «что передать»
             sessions.save()
             return "ignore"
+        if text and quiet and re.search(r"\b(побыстрее|быстрее|поскорее|поторопи\w*|скорей)\b", heard.lower()) and \
+                not any("просьба гостя:" in (x.get("text") or "") for x in acts):
+            # «пусть побыстрее придёт»: просьба поторопиться — на часы, даже если модель не записала её словами
+            acts = [x for x in acts if x["type"] != "call_waiter"] + \
+                [action("call_waiter", "вызов официанта, просьба гостя: подойти быстрее")]
+            intent = "call_waiter"
         if text and quiet:
             # тихий вызов (Андрей 30.11.2026): официант уже идёт — просьбу передали, говорим одно слово
             if intent in ("call_waiter", "bill", "order") and any(a["type"] != "suggest_waiter" for a in acts):
-                text = "Передала."
+                text = quiet_passed(acts)
             elif intent == "goodbye":
                 text = "Хорошо."
         if text and pend == "call_ask" and not any(a["type"] in ("call_waiter", "bill") for a in acts) and \
