@@ -1,0 +1,57 @@
+{
+ "id": "V0825",
+ "table": "20",
+ "scene": "19 гость один, почти молчит",
+ "guests": "женщина одна",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гостья села"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "чай облепиховый"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли чай"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "и меренговый рулет"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли десерт"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "счёт"
+  }
+ ],
+ "note": "Тихий гость; краткие реплики; без навязывания."
+}

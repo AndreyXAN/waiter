@@ -1,0 +1,39 @@
+{
+ "id": "V0500",
+ "table": "11",
+ "scene": "Пара: отмена десерта",
+ "guests": "пара",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "два бокала вина"
+  },
+  {
+   "type": "guest",
+   "text": "отмени десерт"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "guest",
+   "text": "ты как"
+  },
+  {
+   "type": "event",
+   "text": "Принесли счёт"
+  },
+  {
+   "type": "event",
+   "text": "Гости ушли"
+  }
+ ],
+ "note": "Отмена десерта."
+}

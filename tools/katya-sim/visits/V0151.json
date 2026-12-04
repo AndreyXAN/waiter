@@ -1,0 +1,63 @@
+{
+ "id": "V0151",
+ "table": "3",
+ "scene": "13 иностранец + 1 свидание",
+ "guests": "мужчина-итальянец и русская девушка",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello uh we want two glass of prosecco pozhalusta"
+  },
+  {
+   "type": "guest",
+   "text": "and menu in english you have"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс просекко"
+  },
+  {
+   "type": "guest",
+   "text": "ти хочешь карбонару или рибай"
+  },
+  {
+   "type": "guest",
+   "text": "i take ribay medium rare you understand"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "катя он хочет стейк средней прожарки и мне карбонару"
+  },
+  {
+   "type": "event",
+   "text": "Принесли горячее"
+  },
+  {
+   "type": "guest",
+   "text": "is very good the pasta how you say a bit salty no"
+  },
+  {
+   "type": "event",
+   "text": "Официант убрал тарелки"
+  },
+  {
+   "type": "guest",
+   "text": "dessert chizkeyk for two and two espresso please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, оплатили картой"
+  }
+ ],
+ "note": "Иностранная речь с русскими словами; «нет, не солёное» — мягкая жалоба; не путать болтовню с просьбой."
+}

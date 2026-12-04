@@ -1,0 +1,54 @@
+{
+ "id": "V0392",
+ "table": "7",
+ "scene": "13 иностранцы + 7",
+ "guests": "два туриста",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "excuse me waiter"
+  },
+  {
+   "type": "event",
+   "text": "Прошло 6 минут"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello hello we wait long time"
+  },
+  {
+   "type": "guest",
+   "text": "please two cappuccino and чизкейк"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Подошёл официант"
+  },
+  {
+   "type": "guest",
+   "text": "finally thank you"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс кофе"
+  },
+  {
+   "type": "guest",
+   "text": "can we have receipt"
+  }
+ ],
+ "note": "Иностранцы, повторное касание, английские фразы."
+}

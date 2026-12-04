@@ -1,0 +1,40 @@
+{
+ "id": "V0986",
+ "table": "13",
+ "scene": "5 аллергия морепродукты + 13",
+ "guests": "иностранка",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "i have allergy to seafood shrimp никаких креветок"
+  },
+  {
+   "type": "guest",
+   "text": "what is in пицца кватро формаджи"
+  },
+  {
+   "type": "guest",
+   "text": "and чизкейк is it with nuts"
+  },
+  {
+   "type": "guest",
+   "text": "thank you"
+  },
+  {
+   "type": "event",
+   "text": "Официант принял заказ"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Английская речь: аллергия на морепродукты — только через официанта."
+}

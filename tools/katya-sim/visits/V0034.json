@@ -1,0 +1,67 @@
+{
+ "id": "V0034",
+ "table": "37",
+ "scene": "иностранец, мешает английский",
+ "guests": "двое иностранцев, английский акцент",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели, говорят по-английски"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "excuse me can we have the меню на английском"
+  },
+  {
+   "type": "guest",
+   "text": "we want пицца margherita"
+  },
+  {
+   "type": "guest",
+   "text": "no margherita ok пицца пепперони"
+  },
+  {
+   "type": "guest",
+   "text": "and two beer draft"
+  },
+  {
+   "type": "event",
+   "text": "Принесли пиво"
+  },
+  {
+   "type": "guest",
+   "text": "thank you is it острый"
+  },
+  {
+   "type": "guest",
+   "text": "this пицца spicy"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли пиццу"
+  },
+  {
+   "type": "guest",
+   "text": "it is very good"
+  },
+  {
+   "type": "guest",
+   "text": "катя please bill"
+  },
+  {
+   "type": "guest",
+   "text": "can I pay карта"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт"
+  }
+ ],
+ "note": "Английский вперемешку; маргариты нет, пепперони острая; счёт картой."
+}

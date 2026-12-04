@@ -1,0 +1,43 @@
+{
+ "id": "V0844",
+ "table": "9",
+ "scene": "13 иностранец + 22",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "excuse me can I talk to manager"
+  },
+  {
+   "type": "guest",
+   "text": "manager please"
+  },
+  {
+   "type": "guest",
+   "text": "нет не официант менеджер"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "I want to complain about the service"
+  },
+  {
+   "type": "event",
+   "text": "Подошёл администратор"
+  },
+  {
+   "type": "event",
+   "text": "Ушёл"
+  }
+ ],
+ "note": "Английский: вызов менеджера и жалоба."
+}

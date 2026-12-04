@@ -1,0 +1,47 @@
+{
+ "id": "V0927",
+ "table": "9",
+ "scene": "иностранец, смешивает языки",
+ "guests": "турист из Германии, плохой русский",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello ich möchte steak wie это называется ribeye"
+  },
+  {
+   "type": "guest",
+   "text": "рибай medium please"
+  },
+  {
+   "type": "guest",
+   "text": "and beer большой пиво"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс рибай"
+  },
+  {
+   "type": "guest",
+   "text": "ой это is very good спасибо"
+  },
+  {
+   "type": "guest",
+   "text": "bill please счёт пожалуйста"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гость расплатился и ушёл"
+  }
+ ],
+ "note": "Смесь английского, немецкого и русского; рибай medium, пиво, счёт."
+}

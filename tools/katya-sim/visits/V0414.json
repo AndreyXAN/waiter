@@ -1,0 +1,63 @@
+{
+ "id": "V0414",
+ "table": "15",
+ "scene": "13 иностранец",
+ "guests": "турист из Германии с женой",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello two beer please"
+  },
+  {
+   "type": "guest",
+   "text": "and пицца пепперони one"
+  },
+  {
+   "type": "guest",
+   "text": "what is тар тар"
+  },
+  {
+   "type": "guest",
+   "text": "no meat vegetarian for my wife"
+  },
+  {
+   "type": "event",
+   "text": "Официант принял заказ"
+  },
+  {
+   "type": "guest",
+   "text": "you have wifi"
+  },
+  {
+   "type": "guest",
+   "text": "спасибо thank you"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пиццу"
+  },
+  {
+   "type": "guest",
+   "text": "is it spicy пицца"
+  },
+  {
+   "type": "guest",
+   "text": "bill please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости ушли"
+  }
+ ],
+ "note": "Смесь языков: пиво, вегетарианское для жены, wi-fi, острота пепперони, счёт."
+}

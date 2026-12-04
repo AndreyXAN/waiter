@@ -1,0 +1,51 @@
+{
+ "id": "V0831",
+ "table": "2",
+ "scene": "13 иностранец + 23",
+ "guests": "двое немцев",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "bitte ein bier bottle and... uh салат цезарь"
+  },
+  {
+   "type": "guest",
+   "text": "нет no beer we take wine white"
+  },
+  {
+   "type": "guest",
+   "text": "glass of пино гриджио"
+  },
+  {
+   "type": "guest",
+   "text": "and ещё one more tiramisu"
+  },
+  {
+   "type": "guest",
+   "text": "нет tiramisu нет ok чизкейк"
+  },
+  {
+   "type": "event",
+   "text": "Принесли"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "рейчунг please check"
+  },
+  {
+   "type": "event",
+   "text": "Ушли"
+  }
+ ],
+ "note": "Смесь немецкого, английского; тирамису нет в меню; замена пива на вино."
+}

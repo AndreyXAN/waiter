@@ -1,0 +1,51 @@
+{
+ "id": "V0524",
+ "table": "22",
+ "scene": "13 иностранец английский",
+ "guests": "двое англичан",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello can we have two beers draft and пицца pepperoni please"
+  },
+  {
+   "type": "guest",
+   "text": "is it spicy"
+  },
+  {
+   "type": "guest",
+   "text": "ok good and one cheesecake for later"
+  },
+  {
+   "type": "event",
+   "text": "Принесли пиццу"
+  },
+  {
+   "type": "guest",
+   "text": "can you tell the waiter we need вода without gas"
+  },
+  {
+   "type": "guest",
+   "text": "thank you very nice"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "bill please счёт"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Английская речь: заказ, острота пиццы, просьба воды, счёт; ответ по-русски простыми словами."
+}

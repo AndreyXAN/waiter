@@ -1,0 +1,48 @@
+{
+ "id": "V0615",
+ "table": "13",
+ "scene": "иностранец",
+ "guests": "турист из Германии",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello i would like рибай medium and beer please"
+  },
+  {
+   "type": "guest",
+   "text": "ты ферштейн ту ту глютен free"
+  },
+  {
+   "type": "guest",
+   "text": "wine red dry bitte"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс стейк"
+  },
+  {
+   "type": "guest",
+   "text": "what is в этом соусе"
+  },
+  {
+   "type": "guest",
+   "text": "very good thank you"
+  },
+  {
+   "type": "guest",
+   "text": "the bill please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гость расплатился и ушёл"
+  }
+ ],
+ "note": "Смешение английского и русского, глютен, пиво отсутствует; светильник понимает и отвечает просто."
+}

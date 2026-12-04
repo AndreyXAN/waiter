@@ -1,0 +1,44 @@
+{
+ "id": "V0191",
+ "table": "13",
+ "scene": "13 иностранец, плохой русский",
+ "guests": "китаец с переводчиком в телефоне",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел, показывает телефон официанту"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "ni hao... roll with salmon ролл лосось yes"
+  },
+  {
+   "type": "guest",
+   "text": "no spicy no spicy"
+  },
+  {
+   "type": "guest",
+   "text": "tea hot tea green"
+  },
+  {
+   "type": "event",
+   "text": "Принесли ролл калифорния и чай"
+  },
+  {
+   "type": "guest",
+   "text": "is okay thank you"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт"
+  },
+  {
+   "type": "guest",
+   "text": "wechat pay no? card ok"
+  }
+ ],
+ "note": "Минимум слов, смесь языков; зелёный чай — сенча; оплата — официант."
+}

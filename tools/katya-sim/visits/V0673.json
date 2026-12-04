@@ -1,0 +1,55 @@
+{
+ "id": "V0673",
+ "table": "1",
+ "scene": "13 иностранец",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello i want pizza pepperoni please"
+  },
+  {
+   "type": "guest",
+   "text": "and one beer"
+  },
+  {
+   "type": "guest",
+   "text": "do you have wi-fi"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "guest",
+   "text": "honey what you want"
+  },
+  {
+   "type": "guest",
+   "text": "we take two pizza"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пиццу"
+  },
+  {
+   "type": "guest",
+   "text": "very tasty thank you"
+  },
+  {
+   "type": "guest",
+   "text": "check please"
+  },
+  {
+   "type": "event",
+   "text": "Гости расплатились и ушли"
+  }
+ ],
+ "note": "Английская речь, Wi-Fi вопрос, заказ пиццы и пива."
+}

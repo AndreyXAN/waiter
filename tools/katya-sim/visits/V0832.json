@@ -1,0 +1,58 @@
+{
+ "id": "V0832",
+ "table": "15",
+ "scene": "19 гость один",
+ "guests": "мужчина с ноутбуком",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел с ноутбуком"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "американо и сыр бри"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "ещё американо"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Через час"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "счёт"
+  },
+  {
+   "type": "event",
+   "text": "Ушёл"
+  }
+ ],
+ "note": "Тихий; повторные заказы кофе."
+}

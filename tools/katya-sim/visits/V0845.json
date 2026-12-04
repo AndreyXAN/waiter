@@ -1,0 +1,44 @@
+{
+ "id": "V0845",
+ "table": "19",
+ "scene": "19 гость один + 23",
+ "guests": "женщина",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гостья села"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "салат нисуаз и бокал мана ната хиллс"
+  },
+  {
+   "type": "guest",
+   "text": "нет вместо вина чай мохито"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "счёт"
+  }
+ ],
+ "note": "Одиночка, замена вина на чай."
+}

@@ -1,0 +1,47 @@
+{
+ "id": "V0494",
+ "table": "7",
+ "scene": "Меню и вопрос об остроте",
+ "guests": "двое",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "что у вас острое"
+  },
+  {
+   "type": "guest",
+   "text": "том ям очень острый"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "guest",
+   "text": "ты будешь"
+  },
+  {
+   "type": "guest",
+   "text": "я нет"
+  },
+  {
+   "type": "event",
+   "text": "Принесли блюда"
+  },
+  {
+   "type": "event",
+   "text": "Гости ушли"
+  },
+  {
+   "type": "event",
+   "text": "Конец"
+  }
+ ],
+ "note": "Острота блюд."
+}

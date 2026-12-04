@@ -1,0 +1,47 @@
+{
+ "id": "V0947",
+ "table": "12",
+ "scene": "иностранец, английские слова",
+ "guests": "пара из США",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "do you have vegetarian options like вега ролл"
+  },
+  {
+   "type": "guest",
+   "text": "and no meat пожалуйста"
+  },
+  {
+   "type": "guest",
+   "text": "two cocktails маргарита и апероль шприц"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс блюда"
+  },
+  {
+   "type": "guest",
+   "text": "check please счёт"
+  },
+  {
+   "type": "guest",
+   "text": "can we pay by card"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Английская речь, вега-ролл, коктейли, оплата картой."
+}

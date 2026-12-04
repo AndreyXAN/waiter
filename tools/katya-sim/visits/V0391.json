@@ -1,0 +1,51 @@
+{
+ "id": "V0391",
+ "table": "2",
+ "scene": "13 иностранец",
+ "guests": "турист из Германии",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello i want пицца пепперони and beer please"
+  },
+  {
+   "type": "guest",
+   "text": "no gas water ok"
+  },
+  {
+   "type": "guest",
+   "text": "ты ферштейн я не очень русский"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пиццу"
+  },
+  {
+   "type": "guest",
+   "text": "is it spicy острая"
+  },
+  {
+   "type": "guest",
+   "text": "how much is the карбонара"
+  },
+  {
+   "type": "guest",
+   "text": "ok bill please счёт"
+  },
+  {
+   "type": "event",
+   "text": "Гость расплатился"
+  }
+ ],
+ "note": "Смесь языков, острота пепперони; ответ коротко и просто."
+}

@@ -1,0 +1,48 @@
+{
+ "id": "V0196",
+ "table": "13",
+ "scene": "13 иностранец + 22",
+ "guests": "индиец с русской коллегой",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "i want vegetarian what is vega roll"
+  },
+  {
+   "type": "guest",
+   "text": "vega roll is it with fish no"
+  },
+  {
+   "type": "guest",
+   "text": "and call the manager please i have a question about the bill"
+  },
+  {
+   "type": "event",
+   "text": "Подошёл менеджер"
+  },
+  {
+   "type": "guest",
+   "text": "okay thanks"
+  },
+  {
+   "type": "event",
+   "text": "Принесли еду"
+  },
+  {
+   "type": "guest",
+   "text": "is delicious"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт"
+  }
+ ],
+ "note": "Вега-ролл — вегетарианский; просьба менеджера по счёту."
+}

@@ -1,0 +1,59 @@
+{
+ "id": "V0448",
+ "table": "9",
+ "scene": "9 отзыв + 13 иностранец",
+ "guests": "туристы из Италии",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "buonasera карбонара please"
+  },
+  {
+   "type": "guest",
+   "text": "and пицца кватро формаджи"
+  },
+  {
+   "type": "event",
+   "text": "Официант принял заказ"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс блюда"
+  },
+  {
+   "type": "guest",
+   "text": "molto bene carbonara"
+  },
+  {
+   "type": "guest",
+   "text": "very good thank you"
+  },
+  {
+   "type": "guest",
+   "text": "передайте повару браво"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Официант напечатал пречек"
+  },
+  {
+   "type": "guest",
+   "text": "да, оставлю отзыв: прекрасная карбонара"
+  },
+  {
+   "type": "event",
+   "text": "Гости ушли"
+  }
+ ],
+ "note": "Комплимент на смеси языков; карбонара — по меню."
+}

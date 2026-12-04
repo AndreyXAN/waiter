@@ -1,0 +1,40 @@
+{
+ "id": "V0960",
+ "table": "11",
+ "scene": "13 иностранец",
+ "guests": "двое туристов",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello we want two beer and пицца пепперони please"
+  },
+  {
+   "type": "guest",
+   "text": "what is in carbonara is it spicy"
+  },
+  {
+   "type": "guest",
+   "text": "ай эм нот ту сури с чизом"
+  },
+  {
+   "type": "guest",
+   "text": "bill pleez"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Смесь английского и русского; состав карбонары, острота."
+}
