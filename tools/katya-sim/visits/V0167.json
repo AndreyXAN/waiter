@@ -1,0 +1,48 @@
+{
+ "id": "V0167",
+ "table": "13",
+ "scene": "13 иностранцы + 11 состав",
+ "guests": "двое англичан",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hi can you tell me whats in carbonara is it with cream"
+  },
+  {
+   "type": "guest",
+   "text": "and is the pizza four cheese spicy no"
+  },
+  {
+   "type": "guest",
+   "text": "ok one carbonara and one quattro formaggi and two beers light"
+  },
+  {
+   "type": "guest",
+   "text": "how much is it together uh skolko"
+  },
+  {
+   "type": "event",
+   "text": "Принесли еду"
+  },
+  {
+   "type": "guest",
+   "text": "tell the chef it is delicious spasibo"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт"
+  },
+  {
+   "type": "guest",
+   "text": "can we pay by card and tip five percent"
+  }
+ ],
+ "note": "Вопрос на английском о составе и цене; комплимент повару; чаевые передать."
+}

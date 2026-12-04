@@ -1,0 +1,47 @@
+{
+ "id": "V0319",
+ "table": "13",
+ "scene": "иностранец, смешивает английские слова",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел за стол"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello pizza pepperoni please and beer"
+  },
+  {
+   "type": "guest",
+   "text": "how much is the cheesecake"
+  },
+  {
+   "type": "guest",
+   "text": "is it spicy tom yam"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "guest",
+   "text": "спасибо thank you один beer draft"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс заказ"
+  },
+  {
+   "type": "guest",
+   "text": "bill please"
+  },
+  {
+   "type": "event",
+   "text": "Гость расплатился и ушёл"
+  }
+ ],
+ "note": "Смесь русского и английского: понять заказ и просьбу счёта."
+}

@@ -1,0 +1,44 @@
+{
+ "id": "V0074",
+ "table": "13",
+ "scene": "иностранец",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello excuse me do you have english menu"
+  },
+  {
+   "type": "guest",
+   "text": "i want пицца margherita no cheese"
+  },
+  {
+   "type": "guest",
+   "text": "pizza with вегетарианская"
+  },
+  {
+   "type": "guest",
+   "text": "water without gas please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс воду"
+  },
+  {
+   "type": "guest",
+   "text": "how much is the карбонара"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Английские слова; маргариты нет в меню; цена карбонары 620."
+}

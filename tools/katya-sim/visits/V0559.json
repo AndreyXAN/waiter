@@ -1,0 +1,56 @@
+{
+ "id": "V0559",
+ "table": "6",
+ "scene": "13 иностранец",
+ "guests": "турист из Германии",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел за стол, ему принесли меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello i would like a table water please"
+  },
+  {
+   "type": "guest",
+   "text": "what is in the карбонара"
+  },
+  {
+   "type": "guest",
+   "text": "is it with cream или нет"
+  },
+  {
+   "type": "guest",
+   "text": "spasibo"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пасту"
+  },
+  {
+   "type": "guest",
+   "text": "катя where is toilet"
+  },
+  {
+   "type": "guest",
+   "text": "can i pay by card"
+  },
+  {
+   "type": "event",
+   "text": "Официант напечатал пречек"
+  },
+  {
+   "type": "guest",
+   "text": "very tasty thank you"
+  },
+  {
+   "type": "event",
+   "text": "Гость расплатился и ушёл"
+  }
+ ],
+ "note": "Английская речь: ответить ясно (по-русски или просто), состав карбонары, туалет, карта."
+}

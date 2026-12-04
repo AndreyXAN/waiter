@@ -1,0 +1,48 @@
+{
+ "id": "V0156",
+ "table": "14",
+ "scene": "13 иностранец + 12 нет в меню",
+ "guests": "турист из Германии с женой",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "guten abend... excuse me, you have sauerkraut or schnitzel"
+  },
+  {
+   "type": "guest",
+   "text": "ah no schnitzel okay then sausages please the kolbasky"
+  },
+  {
+   "type": "guest",
+   "text": "and bier, big bier one litre pozhalusta"
+  },
+  {
+   "type": "guest",
+   "text": "Anna wir nehmen die Würstchen und ein Bier"
+  },
+  {
+   "type": "event",
+   "text": "Принесли колбаски"
+  },
+  {
+   "type": "guest",
+   "text": "very tasty danke, is it pork"
+  },
+  {
+   "type": "event",
+   "text": "Официант убрал тарелки"
+  },
+  {
+   "type": "guest",
+   "text": "bill please cash euro okay or only rubles"
+  }
+ ],
+ "note": "Немецкая речь; просят шницель и литр пива — нет в меню; оплата евро — передать официанту, не обещать."
+}

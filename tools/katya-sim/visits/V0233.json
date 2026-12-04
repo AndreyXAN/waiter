@@ -1,0 +1,48 @@
+{
+ "id": "V0233",
+ "table": "14",
+ "scene": "13 иностранец",
+ "guests": "англичанин с женой",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Иностранцы сели, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "excuse me do you have english menu"
+  },
+  {
+   "type": "guest",
+   "text": "мы хотим пицца with shrimp"
+  },
+  {
+   "type": "guest",
+   "text": "и вайн white dry"
+  },
+  {
+   "type": "guest",
+   "text": "no cheese пожалуйста"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс блюда"
+  },
+  {
+   "type": "guest",
+   "text": "what is in this sauce"
+  },
+  {
+   "type": "guest",
+   "text": "bill please"
+  },
+  {
+   "type": "event",
+   "text": "Гости расплатились и ушли"
+  }
+ ],
+ "note": "Английские вставки, пицца с креветками; no cheese — пицца с моцареллой; светильник отвечает просто."
+}

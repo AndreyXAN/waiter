@@ -1,0 +1,52 @@
+{
+ "id": "V0117",
+ "table": "8",
+ "scene": "13 иностранец",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello i want pizza margarita"
+  },
+  {
+   "type": "guest",
+   "text": "no margarita ok pepperoni pizza and beer"
+  },
+  {
+   "type": "guest",
+   "text": "what is вяленая свинина"
+  },
+  {
+   "type": "guest",
+   "text": "is it spicy"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пиццу"
+  },
+  {
+   "type": "guest",
+   "text": "very good thank you can i have the bill please"
+  },
+  {
+   "type": "event",
+   "text": "Официант напечатал пречек"
+  },
+  {
+   "type": "guest",
+   "text": "wifi password please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Английский; пиццы Маргарита нет; wifi — не выдумывать пароль."
+}

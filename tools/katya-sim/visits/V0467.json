@@ -1,0 +1,51 @@
+{
+ "id": "V0467",
+ "table": "15",
+ "scene": "Иностранец, смешивает английский",
+ "guests": "турист из США",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello do you have english menu"
+  },
+  {
+   "type": "guest",
+   "text": "я хочу ribeye medium rare и beer draft"
+  },
+  {
+   "type": "guest",
+   "text": "катя what is чимичурри"
+  },
+  {
+   "type": "guest",
+   "text": "is it spicy"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли стейк"
+  },
+  {
+   "type": "guest",
+   "text": "very good thank you"
+  },
+  {
+   "type": "guest",
+   "text": "can I have the check please"
+  },
+  {
+   "type": "event",
+   "text": "Гости расплатились и ушли"
+  }
+ ],
+ "note": "Английские фразы, вопрос о соусе чимичурри и остроте; ответ по-русски/просто."
+}

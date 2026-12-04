@@ -1,0 +1,39 @@
+{
+ "id": "V0499",
+ "table": "9",
+ "scene": "Пожелание: wi-fi и розетки",
+ "guests": "гость",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "есть вайфай"
+  },
+  {
+   "type": "guest",
+   "text": "розетки добавьте"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли кофе"
+  },
+  {
+   "type": "event",
+   "text": "Гость ушёл"
+  },
+  {
+   "type": "event",
+   "text": "Конец"
+  }
+ ],
+ "note": "Wi-fi, розетки."
+}

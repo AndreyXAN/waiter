@@ -1,0 +1,56 @@
+{
+ "id": "V0639",
+ "table": "10",
+ "scene": "иностранка и восторг",
+ "guests": "туристка из Италии",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "buongiorno карбонара per favore"
+  },
+  {
+   "type": "guest",
+   "text": "is it real italian"
+  },
+  {
+   "type": "guest",
+   "text": "no cream please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пасту"
+  },
+  {
+   "type": "guest",
+   "text": "мольто бене"
+  },
+  {
+   "type": "guest",
+   "text": "please tell the chef it is delicious"
+  },
+  {
+   "type": "guest",
+   "text": "мамма миа"
+  },
+  {
+   "type": "event",
+   "text": "Официант напечатал пречек"
+  },
+  {
+   "type": "guest",
+   "text": "review five stars"
+  },
+  {
+   "type": "event",
+   "text": "Гости ушли"
+  }
+ ],
+ "note": "Итальянка просит карбонару без сливок (в составе сливки); восторг, комплимент повару."
+}

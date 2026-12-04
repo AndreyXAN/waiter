@@ -1,0 +1,48 @@
+{
+ "id": "V0737",
+ "table": "3",
+ "scene": "13 плохо говорит по-русски",
+ "guests": "китаянка с коллегой",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "please вода без газ"
+  },
+  {
+   "type": "guest",
+   "text": "я хотеть суши лосось"
+  },
+  {
+   "type": "guest",
+   "text": "сколько цена"
+  },
+  {
+   "type": "guest",
+   "text": "ещё чай жасмин"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс суши"
+  },
+  {
+   "type": "guest",
+   "text": "very nice thank you"
+  },
+  {
+   "type": "guest",
+   "text": "чек пожалуйста"
+  },
+  {
+   "type": "event",
+   "text": "Гости ушли"
+  }
+ ],
+ "note": "Ломаный русский, суши с лососем, цена."
+}

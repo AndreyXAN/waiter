@@ -1,0 +1,39 @@
+{
+ "id": "V0496",
+ "table": "10",
+ "scene": "Иностранец просит менеджера",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "please call manager"
+  },
+  {
+   "type": "guest",
+   "text": "table is dirty"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Подошёл менеджер"
+  },
+  {
+   "type": "guest",
+   "text": "thank you"
+  },
+  {
+   "type": "event",
+   "text": "Гость ушёл"
+  }
+ ],
+ "note": "Менеджер на английском."
+}

@@ -1,0 +1,67 @@
+{
+ "id": "V0802",
+ "table": "12",
+ "scene": "13 иностранец, английские слова",
+ "guests": "двое туристов из США, говорят с акцентом",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello we would like menu in english please"
+  },
+  {
+   "type": "guest",
+   "text": "do you have uh vegetarian pizza"
+  },
+  {
+   "type": "guest",
+   "text": "пицца с... mushroom грибы да"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс меню"
+  },
+  {
+   "type": "guest",
+   "text": "what is carbonara exactly"
+  },
+  {
+   "type": "guest",
+   "text": "ok one carbonara and one beer draft please"
+  },
+  {
+   "type": "guest",
+   "text": "и ещё пожалуйста вода без газа water no gas"
+  },
+  {
+   "type": "guest",
+   "text": "how much for the steak ribai"
+  },
+  {
+   "type": "event",
+   "text": "Принесли заказ"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "can we have the bill please"
+  },
+  {
+   "type": "guest",
+   "text": "do you accept card"
+  },
+  {
+   "type": "event",
+   "text": "Гости расплатились и ушли"
+  }
+ ],
+ "note": "Английская речь с вкраплениями русского, вопрос о карточной оплате, рибай."
+}

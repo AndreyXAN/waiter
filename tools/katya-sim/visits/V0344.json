@@ -1,0 +1,43 @@
+{
+ "id": "V0344",
+ "table": "13",
+ "scene": "иностранец просит меню на английском",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "do you have english menu"
+  },
+  {
+   "type": "guest",
+   "text": "i want steak medium and wine red"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "guest",
+   "text": "rare no medium okay"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс заказ"
+  },
+  {
+   "type": "guest",
+   "text": "check please card"
+  },
+  {
+   "type": "event",
+   "text": "Гость ушёл"
+  }
+ ],
+ "note": "Английская речь, степень прожарки."
+}

@@ -1,0 +1,48 @@
+{
+ "id": "V0714",
+ "table": "10",
+ "scene": "13 иностранец",
+ "guests": "турист из Германии с женой",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, меню на русском"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello please menu in english"
+  },
+  {
+   "type": "guest",
+   "text": "we want pizza and two beer please"
+  },
+  {
+   "type": "guest",
+   "text": "pizza quattro formaggi yes"
+  },
+  {
+   "type": "guest",
+   "text": "how much is it"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пиццу и пиво"
+  },
+  {
+   "type": "guest",
+   "text": "ist sehr gut danke"
+  },
+  {
+   "type": "guest",
+   "text": "the bill please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости ушли"
+  }
+ ],
+ "note": "Английский и немецкие слова, цена, счёт по-английски."
+}

@@ -1,0 +1,39 @@
+{
+ "id": "V0498",
+ "table": "3",
+ "scene": "Бизнес, счёт и сумма",
+ "guests": "коллеги",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "цезарь и кофе"
+  },
+  {
+   "type": "guest",
+   "text": "сколько с нас"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли"
+  },
+  {
+   "type": "guest",
+   "text": "счёт"
+  },
+  {
+   "type": "event",
+   "text": "Гости ушли"
+  }
+ ],
+ "note": "Сумма и счёт."
+}

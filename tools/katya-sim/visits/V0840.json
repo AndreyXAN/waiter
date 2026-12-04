@@ -1,0 +1,55 @@
+{
+ "id": "V0840",
+ "table": "18",
+ "scene": "6 случайное касание + 19",
+ "guests": "мужчина",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "ой нет ничего"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Прошло 15 минут"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "чай ассам и ролл калифорния с лососем"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "event",
+   "text": "Принесли"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "счёт"
+  },
+  {
+   "type": "event",
+   "text": "Ушёл"
+  }
+ ],
+ "note": "Случайное касание, затем заказ; одиночка."
+}

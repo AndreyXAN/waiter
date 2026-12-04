@@ -1,0 +1,48 @@
+{
+ "id": "V0770",
+ "table": "13",
+ "scene": "13 иностранец",
+ "guests": "турист",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "hello i want pizza pepperoni and beer please"
+  },
+  {
+   "type": "guest",
+   "text": "no spicy not spicy"
+  },
+  {
+   "type": "guest",
+   "text": "what is in carbonara"
+  },
+  {
+   "type": "event",
+   "text": "Принесли заказ"
+  },
+  {
+   "type": "guest",
+   "text": "thank you very good"
+  },
+  {
+   "type": "guest",
+   "text": "катя bill please"
+  },
+  {
+   "type": "guest",
+   "text": "карта card ok"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Английская речь: ответить понятно; вопрос о составе карбонары."
+}

@@ -1,0 +1,47 @@
+{
+ "id": "V0824",
+ "table": "9",
+ "scene": "13 иностранец",
+ "guests": "итальянец",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "per favore una pizza margherita"
+  },
+  {
+   "type": "guest",
+   "text": "ah no сorry what is pizza here"
+  },
+  {
+   "type": "guest",
+   "text": "кватро формаджи ok и vino rosso glass"
+  },
+  {
+   "type": "event",
+   "text": "Принесли"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "grazie where is toilet"
+  },
+  {
+   "type": "guest",
+   "text": "conto please"
+  },
+  {
+   "type": "event",
+   "text": "Ушёл"
+  }
+ ],
+ "note": "Итальянец; пицца маргарита нет в меню, предложить кватро формаджи; туалет."
+}

@@ -1,0 +1,48 @@
+{
+ "id": "V0183",
+ "table": "13",
+ "scene": "13 иностранцы + 4 дети",
+ "guests": "арабская семья с ребёнком, говорят на смеси английского",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "please baby chair and no pork no pork for us"
+  },
+  {
+   "type": "guest",
+   "text": "chicken only halal you have"
+  },
+  {
+   "type": "guest",
+   "text": "the juice for baby apple"
+  },
+  {
+   "type": "event",
+   "text": "Принесли куриное бедро"
+  },
+  {
+   "type": "guest",
+   "text": "is it spicy for child"
+  },
+  {
+   "type": "guest",
+   "text": "thank you shukran"
+  },
+  {
+   "type": "event",
+   "text": "Принесли счёт"
+  },
+  {
+   "type": "guest",
+   "text": "card please"
+  }
+ ],
+ "note": "Свинину не предлагать; халяль подтвердить нельзя — официант; детский стул."
+}

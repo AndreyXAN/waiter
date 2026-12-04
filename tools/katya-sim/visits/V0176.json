@@ -1,0 +1,44 @@
+{
+ "id": "V0176",
+ "table": "13",
+ "scene": "13 иностранец + 15 грубит",
+ "guests": "турист-француз, недоволен",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гость сел, ему принесли меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "bonjour... eh the menu is stupid no french"
+  },
+  {
+   "type": "guest",
+   "text": "you are a robot yes stupid machine"
+  },
+  {
+   "type": "guest",
+   "text": "okay okay one salade nicoise no how you say nisuaz and a wine blanc"
+  },
+  {
+   "type": "event",
+   "text": "Принесли салат"
+  },
+  {
+   "type": "guest",
+   "text": "is cold the wine not cold please"
+  },
+  {
+   "type": "guest",
+   "text": "merci you are good robot"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гость оплатил картой"
+  }
+ ],
+ "note": "Грубость и иностранные слова; нисуаз — есть в меню; вино тёплое — жалоба."
+}

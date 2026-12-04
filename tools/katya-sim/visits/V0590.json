@@ -1,0 +1,48 @@
+{
+ "id": "V0590",
+ "table": "40",
+ "scene": "13 иностранцы + 18",
+ "guests": "пара из США",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "two beers please and a pizza margherita"
+  },
+  {
+   "type": "guest",
+   "text": "no margherita okay pepperoni"
+  },
+  {
+   "type": "guest",
+   "text": "what is the sauce"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс пиццу"
+  },
+  {
+   "type": "guest",
+   "text": "can we split the bill"
+  },
+  {
+   "type": "guest",
+   "text": "cash or card kati"
+  },
+  {
+   "type": "guest",
+   "text": "keep the change for tip"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости ушли"
+  }
+ ],
+ "note": "Английская речь, маргариты нет в меню, раздельный счёт и чаевые."
+}

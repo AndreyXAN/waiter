@@ -1,0 +1,52 @@
+{
+ "id": "V0145",
+ "table": "13",
+ "scene": "13 + 11",
+ "guests": "иностранцы",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Гости сели за стол, официант принёс меню"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "what do you recommend wine"
+  },
+  {
+   "type": "guest",
+   "text": "red wine please not sweet"
+  },
+  {
+   "type": "guest",
+   "text": "how much for glass"
+  },
+  {
+   "type": "guest",
+   "text": "ok Сторкс красное"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс вино"
+  },
+  {
+   "type": "guest",
+   "text": "thank you very good"
+  },
+  {
+   "type": "event",
+   "text": "Официант напечатал пречек"
+  },
+  {
+   "type": "guest",
+   "text": "check please"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт, гости расплатились и ушли"
+  }
+ ],
+ "note": "Английский совет вина."
+}

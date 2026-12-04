@@ -1,0 +1,59 @@
+{
+ "id": "V0895",
+ "table": "9",
+ "scene": "иностранец, вопросы о составе",
+ "guests": "двое туристов из Англии",
+ "steps": [
+  {
+   "type": "event",
+   "text": "Двое туристов сели за стол"
+  },
+  {
+   "type": "touch"
+  },
+  {
+   "type": "guest",
+   "text": "excuse me do you have меню на английском"
+  },
+  {
+   "type": "guest",
+   "text": "what is Том Ям is it spicy"
+  },
+  {
+   "type": "guest",
+   "text": "сколько грамм и how much цена"
+  },
+  {
+   "type": "guest",
+   "text": "мы хотим two beer please"
+  },
+  {
+   "type": "silence"
+  },
+  {
+   "type": "guest",
+   "text": "John do you want рамен"
+  },
+  {
+   "type": "guest",
+   "text": "no no I take пиццу пепперони"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс заказ"
+  },
+  {
+   "type": "guest",
+   "text": "катя is there pork in рамен"
+  },
+  {
+   "type": "event",
+   "text": "Официант принёс счёт"
+  },
+  {
+   "type": "guest",
+   "text": "thank you very good"
+  }
+ ],
+ "note": "Иностранцы: англ-рус смесь; том ям 880 за 500 мл; рамен со свининой; не выдумывать меню на английском."
+}
