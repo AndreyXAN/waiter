@@ -3522,6 +3522,9 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         if intent == "ignore":
             # фраза не к Кате (гости говорят между собой): молчим, ничего не передаём, светильник засыпает
             log(f"Гость (стол {table}): {heard!r} -> не к Кате, молчу")
+            for a in acts or []:
+                if a["type"] == "review" and a.get("feedback") and not dry:
+                    save_feedback(table, a["feedback"], a.get("source", "agent"))   # впечатление гостей — собственнику
             dialog_log(table, "reply", guest=heard, intent="ignore", via="agent:" + agent_info.get("model", ""),
                        reply="", src=src, chat_tokens=agent_info.get("total_tokens"))
             await send_json(ws, {"type": "silence"})
@@ -3534,6 +3537,12 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
                 state["pending"] = "agent_call"     # вызов остаётся, следующая фраза — снова «что передать»
             sessions.save()
             return "ignore"
+        if intent == "call_cancel":
+            # модель поняла отмену («нет, всё хорошо, не надо»), которую не поймал CANCEL_RE
+            call = None if (dry or not quiet) else touch_open_call(table)
+            if call and call["kind"] == "call_waiter":
+                await close_request(call, "гость отменил вызов")
+            text = text or "Хорошо."
         if text and quiet and re.search(r"\b(побыстрее|быстрее|поскорее|поторопи\w*|скорей)\b", heard.lower()) and \
                 not any("просьба гостя:" in (x.get("text") or "") for x in acts):
             # «пусть побыстрее придёт»: просьба поторопиться — на часы, даже если модель не записала её словами
@@ -3542,7 +3551,8 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
             intent = "call_waiter"
         if text and quiet:
             # тихий вызов (Андрей 30.11.2026): официант уже идёт — просьбу передали, говорим одно слово
-            if intent in ("call_waiter", "bill", "order") and any(a["type"] != "suggest_waiter" for a in acts):
+            if intent in ("call_waiter", "bill", "order") and any(a["type"] not in ("suggest_waiter", "review") for a in acts) \
+                    and not agent_mod.ASK_WAITER_RE.search(text):    # «Уточню у официанта.» — так и говорим
                 text = quiet_passed(acts)
             elif intent == "goodbye":
                 text = "Хорошо."
