@@ -554,7 +554,26 @@ HOME_SYSTEM = """Ты управляешь умным домом владель�
  "confirm":false}}
 Правила: используй только id из списка. «включи/выключи» — on_off:on true/false. «сделай теплее на 2» — range temperature value 2 relative true.
 Если команда неясна или устройства нет — actions пустые и в say объясни, чего не нашёл.
-Замки, ворота, двери, сигнализация, газ, вода — confirm=true (сначала спросить владельца)."""
+Поле confirm не нужно — сервер сам спросит подтверждение для опасных устройств."""
+
+
+_pending = {"at": 0}     # команда, ждущая голосового «да» (минуту)
+
+
+def home_confirm():
+    """«Пин, да» — выполнить последнюю команду, ждущую подтверждения. None — ждущей нет."""
+    if time.time() - _pending.get("at", 0) > 60:
+        return None
+    acts, scen, say = _pending.get("acts") or {}, _pending.get("scenario"), _pending.get("say")
+    _pending["at"] = 0
+    if acts:
+        iot("POST", "/devices/actions", {"devices": [{"id": k, "actions": v} for k, v in acts.items()]})
+    if scen:
+        iot("POST", f"/scenarios/{scen}/actions", {})
+    return {"say": say, "done": True}
+
+
+YES = re.compile(r"^\s*(да|да да|подтверждаю|подтверди|выполняй|давай|делай|ага|конечно)\b", re.I)
 
 
 def home_command(text, confirmed=False):
@@ -574,8 +593,14 @@ def home_command(text, confirmed=False):
         if a.get("relative"):
             st["relative"] = True
         acts.setdefault(a["device"], []).append({"type": "devices.capabilities." + a["type"], "state": st})
-    if plan.get("confirm") and not confirmed:
-        return {"say": (plan.get("say") or "Выполнить?") + " Подтвердите.", "done": False, "confirm": True}
+    # опасное решает сервер по самим устройствам, а не модель: замки, ворота, двери, сигнализация, газ, вода
+    devs = {d["id"]: d for d in info.get("devices") or []}
+    risky = [devs[k].get("name", "") for k in acts
+             if re.search(r"openable(?!\.curtain)|lock|security", devs[k].get("type", ""))
+             or re.search(r"замок|ворот|двер|калитк|сигнализ|газ|вод|кран", devs[k].get("name", "").lower())]
+    if risky and not confirmed:
+        _pending.update(at=time.time(), acts=acts, scenario=plan.get("scenario"), say=plan.get("say") or "Готово")
+        return {"say": f"Точно? Это {', '.join(risky)}. Скажи: «Пин, да» — в течение минуты.", "done": False, "confirm": True}
     did = False
     if acts:
         r = iot("POST", "/devices/actions", {"devices": [{"id": k, "actions": v} for k, v in acts.items()]})
@@ -746,7 +771,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not text:
                     return self.reply(400, {"error": "empty"})
                 t0 = time.time()
-                h = home_command(text) if IOT_TOKEN else None
+                h = home_confirm() if YES.match(text) else None          # «Пин, да» после «Точно?»
+                if h is None:
+                    h = home_command(text) if IOT_TOKEN else None
                 kind, ans = ("home", h["say"]) if h is not None else ("answer", chat(QA_SYSTEM, text, max_tokens=300, temperature=0.3))
                 # запись — чтобы медленная дорожка этот жест не разбирала второй раз
                 db.x("INSERT OR REPLACE INTO answers(t,question,answer,kind,changed) VALUES(?,?,?,?,?)",
