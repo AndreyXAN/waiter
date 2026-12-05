@@ -33,29 +33,7 @@ if [ ! -f "$ENVF" ]; then
 fi
 chmod 600 "$ENVF"; chown root:root "$ENVF"
 
-cat > "$UNIT" <<EOF
-[Unit]
-Description=Pin server (razbor teksta s chasov)
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-User=pin
-Group=pin
-EnvironmentFile=/etc/waiter/env
-EnvironmentFile=$ENVF
-Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 $APP/pin_server.py
-Restart=always
-RestartSec=3
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
+install -m 644 "$HERE/pin-server.service" "$UNIT"      # база — в /var/lib/pin (StateDirectory)
 systemctl daemon-reload
 systemctl enable pin-server >/dev/null 2>&1
 systemctl restart pin-server

@@ -650,6 +650,12 @@ deploy_pin() {
     logger -t waiter-deploy "pin $PIN_NOTE"
     return 0
   fi
+  # дальше всё обновление Пина — в его собственном pin-server/deploy.sh (меняется без правки этого скрипта)
+  if [ -f "$REPO/pin-server/deploy.sh" ]; then
+    PIN_NOTE="$(SHORT="$SHORT" BACKUPS="$BACKUPS" bash "$REPO/pin-server/deploy.sh" 2>"$STATE/pin-deploy.log" | tail -n 1)"
+    [ -n "$PIN_NOTE" ] && logger -t waiter-deploy "pin $PIN_NOTE"
+    return 0
+  fi
   cmp -s "$REPO/pin-server/pin_server.py" "$PIN_APP/pin_server.py" && return 0
   if ! python3 -m py_compile "$REPO/pin-server/pin_server.py" >"$STATE/pin-check.log" 2>&1; then
     PIN_NOTE="CHECK_FAILED $SHORT: новая версия не компилируется, работает прежняя"

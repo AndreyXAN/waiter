@@ -1,0 +1,23 @@
+[Unit]
+Description=Pin server (pamyat chasov-diktofona)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=pin
+Group=pin
+EnvironmentFile=/etc/waiter/env
+EnvironmentFile=/etc/pin/env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/pin/pin_server.py
+Restart=always
+RestartSec=3
+StateDirectory=pin
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
