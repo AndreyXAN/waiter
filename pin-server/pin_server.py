@@ -97,6 +97,10 @@ class DB:
                 summary TEXT, people TEXT, facts TEXT, emb BLOB, done INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT);
         """)
+        try:                                       # 0.3: кто говорил — me (владелец) / other (собеседник) / ""
+            self.c.execute("ALTER TABLE phrases ADD COLUMN who TEXT DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
         self.fts = True
         try:
             self.c.execute("CREATE VIRTUAL TABLE IF NOT EXISTS phrases_fts USING fts5(text, content='phrases', "
@@ -201,6 +205,8 @@ ITEMS_SYSTEM = """Ты — личный секретарь. Тебе дают р
 - people — человек: имя, кто он, телефон («Николай — сантехник, 8-916-123-45-67»). Номера пиши цифрами.
 Правила:
 - Бери только то, что действительно сказано. Ничего не придумывай. Пустые разговоры, шутки, телевизор — пропускай.
+- «Я:» — говорит владелец, «Собеседник:» — другой человек рядом с ним. Обещания владельца («я перезвоню») и
+  обещания ему («Собеседник: пришлю счёт») различай: кто обещал — тот и пишется в договорённости.
 - Просьбы к владельцу от других людей («Андрей, пришли договор») — тоже его дела (tasks или agreements).
 - Метка «★ ЖЕСТ важное» значит: владелец специально отметил этот момент. Найди, что было важным рядом с ней
   (сначала ±1 минута, затем до 3 минут до и 2 минут после) и обязательно оформи это пунктом со star=true.
@@ -213,20 +219,26 @@ ITEMS_SYSTEM = """Ты — личный секретарь. Тебе дают р
 Если ничего нет: {"items":[]}"""
 
 
-def line(t, text, off=None):
+def line(t, text, off=None, who=""):
     d = local(t, off)
-    return f"[{t}] {d.strftime('%Y-%m-%d %H:%M:%S')} {DAYS[d.weekday()]} {text}"
+    w = {"me": "Я: ", "other": "Собеседник: "}.get(who or "", "")
+    return f"[{t}] {d.strftime('%Y-%m-%d %H:%M:%S')} {DAYS[d.weekday()]} {w}{text}"
+
+
+def L(r):
+    """Строка расшифровки из записи базы (с меткой, кто говорил, если она есть)."""
+    return line(r["t"], r["text"], None, r["who"] if "who" in r.keys() else "")
 
 
 def items_prompt(phrases, context, gestures, existing, off=None):
     lines = []
     if context:
         lines.append("РАНЕЕ (только для понимания, отсюда пункты не брать):")
-        lines += [line(p["t"], p["text"], off) for p in context]
+        lines += [line(p["t"], p["text"], off, p.get("who", "")) for p in context]
         lines.append("")
-    marks = [(g["t"], "★ ЖЕСТ важное" if g.get("type") != "question" else "❓ ЖЕСТ вопрос") for g in gestures]
+    marks = [(g["t"], "★ ЖЕСТ важное" if g.get("type") != "question" else "❓ ЖЕСТ вопрос", "") for g in gestures]
     lines.append("НОВЫЕ ФРАЗЫ:")
-    lines += [line(t, txt, off) for t, txt in sorted([(p["t"], p["text"]) for p in phrases] + marks)]
+    lines += [line(t, txt, off, w) for t, txt, w in sorted([(p["t"], p["text"], p.get("who", "")) for p in phrases] + marks)]
     if existing:
         lines += ["", "УЖЕ НАЙДЕНО (не повторять):"] + [f"- {e['folder']}: {e['text']}" for e in existing[-80:]]
     return "\n".join(lines)
@@ -259,8 +271,8 @@ def parse_items(text, phrases):
 def analyze_batch(rows):
     """Разобрать порцию фраз (из базы) в дела. Возвращает число новых дел."""
     first, last = rows[0]["t"], rows[-1]["t"]
-    phrases = [{"t": r["t"], "text": r["text"]} for r in rows]
-    context = [dict(r) for r in db.q("SELECT t, text FROM phrases WHERE t<? AND t>=? ORDER BY t", (first, first - 3 * 60_000))]
+    phrases = [{"t": r["t"], "text": r["text"], "who": (r["who"] if "who" in r.keys() else "") or ""} for r in rows]
+    context = [dict(r) for r in db.q("SELECT t, text, who FROM phrases WHERE t<? AND t>=? ORDER BY t", (first, first - 3 * 60_000))]
     gestures = [dict(r) for r in db.q("SELECT t, type FROM gestures WHERE t BETWEEN ? AND ?", (first - 60_000, last))]
     day0 = int((local(first).replace(hour=0, minute=0, second=0, microsecond=0)
                 - datetime.timedelta(minutes=TZ_MIN) - datetime.datetime(1970, 1, 1)).total_seconds() * 1000)
@@ -311,8 +323,8 @@ def make_cards():
     """Карточки закрытых разговоров (после последней фразы прошло > 3 мин). Длинные — кусками по 300 фраз."""
     for c in db.q("SELECT id, start, end FROM convs WHERE done=0 AND end < ? ORDER BY start LIMIT 5",
                   (now_ms() - CONV_GAP_MS,)):
-        rows = db.q("SELECT t, text FROM phrases WHERE conv=? ORDER BY t", (c["id"],))
-        text = "\n".join(line(r["t"], r["text"]) for r in rows[:300])
+        rows = db.q("SELECT t, text, who FROM phrases WHERE conv=? ORDER BY t", (c["id"],))
+        text = "\n".join(L(r) for r in rows[:300])
         try:
             card = json_from(chat(CARD_SYSTEM, text, max_tokens=900), "card") or {}
         except Exception as e:
@@ -337,7 +349,7 @@ def worker():
             if API_KEY and FOLDER:
                 split_convs()
                 last = int(db.get("analyzed", "0"))
-                rows = db.q("SELECT t, text FROM phrases WHERE t>? ORDER BY t LIMIT ?", (last, BATCH))
+                rows = db.q("SELECT t, text, who FROM phrases WHERE t>? ORDER BY t LIMIT ?", (last, BATCH))
                 newest = db.q("SELECT max(t) m FROM phrases")[0]["m"] or 0
                 if rows and (len(rows) >= BATCH or now_ms() - newest > QUIET_MS):
                     t0 = time.time()
@@ -396,8 +408,8 @@ def search_phrases(words, t_from=0, t_to=None, limit=60):
 
 
 def around(t, before=4, after=6):
-    a = db.q("SELECT t, text FROM phrases WHERE t<=? ORDER BY t DESC LIMIT ?", (t, before + 1))
-    b = db.q("SELECT t, text FROM phrases WHERE t>? ORDER BY t LIMIT ?", (t, after))
+    a = db.q("SELECT t, text, who FROM phrases WHERE t<=? ORDER BY t DESC LIMIT ?", (t, before + 1))
+    b = db.q("SELECT t, text, who FROM phrases WHERE t>? ORDER BY t LIMIT ?", (t, after))
     return [dict(r) for r in reversed(a)] + [dict(r) for r in b]
 
 
@@ -452,14 +464,14 @@ def ask(question):
     for r in cards:
         parts.append(f"КАРТОЧКА РАЗГОВОРА [{r['start']}] {local(r['start']).strftime('%Y-%m-%d %H:%M')}: "
                      f"{r['title']}. {r['summary']} Люди: {r['people']}. Факты: {r['facts']}")
-        for p in db.q("SELECT t, text FROM phrases WHERE conv=? ORDER BY t LIMIT 60", (r["id"],)):
+        for p in db.q("SELECT t, text, who FROM phrases WHERE conv=? ORDER BY t LIMIT 60", (r["id"],)):
             if p["t"] not in used:
-                parts.append(line(p["t"], p["text"]))
+                parts.append(L(p))
                 used.add(p["t"])
         parts.append("")
     for ctx in chunks:
         parts.append("КУСОК:")
-        parts += [line(p["t"], p["text"]) for p in ctx]
+        parts += [line(p["t"], p["text"], None, p.get("who", "")) for p in ctx]
         parts.append("")
     if not cards and not chunks:
         return {"answer": "В записях ничего похожего не нашлось.", "sources": [], "plan": plan,
@@ -550,7 +562,9 @@ class Handler(BaseHTTPRequestHandler):
                 n = 0
                 for p in req.get("phrases") or []:
                     txt = str(p.get("text", "")).strip()
-                    if txt and db.x("INSERT OR IGNORE INTO phrases(t,text) VALUES(?,?)", (int(p["t"]), txt[:2000])).rowcount:
+                    who = p.get("who") if p.get("who") in ("me", "other") else ""
+                    if txt and db.x("INSERT OR IGNORE INTO phrases(t,text,who) VALUES(?,?,?)",
+                                    (int(p["t"]), txt[:2000], who)).rowcount:
                         n += 1
                 for g in req.get("gestures") or []:
                     db.x("INSERT OR IGNORE INTO gestures(t,type) VALUES(?,?)", (int(g["t"]), str(g.get("type", ""))))
