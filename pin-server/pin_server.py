@@ -96,6 +96,7 @@ class DB:
             CREATE TABLE IF NOT EXISTS convs (id INTEGER PRIMARY KEY, start INTEGER, end INTEGER, title TEXT,
                 summary TEXT, people TEXT, facts TEXT, emb BLOB, done INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS state (k TEXT PRIMARY KEY, v TEXT);
+            CREATE TABLE IF NOT EXISTS answers (t INTEGER PRIMARY KEY, question TEXT, answer TEXT, kind TEXT, changed INTEGER);
         """)
         try:                                       # 0.3: кто говорил — me (владелец) / other (собеседник) / ""
             self.c.execute("ALTER TABLE phrases ADD COLUMN who TEXT DEFAULT ''")
@@ -347,6 +348,7 @@ def worker():
     while True:
         try:
             if API_KEY and FOLDER:
+                handle_questions()                         # жест «вопрос» — первым: человек ждёт ответа
                 split_convs()
                 last = int(db.get("analyzed", "0"))
                 rows = db.q("SELECT t, text, who FROM phrases WHERE t>? ORDER BY t LIMIT ?", (last, BATCH))
@@ -364,7 +366,7 @@ def worker():
         except Exception as e:
             log(f"фон: ошибка {type(e).__name__}: {str(e)[:120]}")
             time.sleep(60)
-        time.sleep(20)
+        time.sleep(5)
 
 
 # ======================================================================== поиск
@@ -495,6 +497,139 @@ def ask(question):
             "ms": int((time.time() - t0) * 1000)}
 
 
+# ======================================================================== умный дом «Дом с Алисой»
+
+IOT_TOKEN = os.environ.get("YANDEX_IOT_TOKEN", "")
+IOT_URL = "https://api.iot.yandex.net/v1.0"
+_home_cache = {"at": 0, "info": None}
+
+
+def iot(method, path, body=None):
+    req = urllib.request.Request(IOT_URL + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"Authorization": f"Bearer {IOT_TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def home_info(fresh=False):
+    """Устройства, комнаты и сценарии (кэш на 5 минут — список меняется редко)."""
+    if fresh or not _home_cache["info"] or time.time() - _home_cache["at"] > 300:
+        _home_cache["info"] = iot("GET", "/user/info")
+        _home_cache["at"] = time.time()
+    return _home_cache["info"]
+
+
+def home_list(info):
+    """Короткий список для модели: id | имя | комната | тип | что умеет (и текущее состояние)."""
+    rooms = {r["id"]: r.get("name", "") for r in info.get("rooms") or []}
+    out = []
+    for d in info.get("devices") or []:
+        caps = []
+        for c in d.get("capabilities") or []:
+            t = c.get("type", "").replace("devices.capabilities.", "")
+            st = c.get("state") or {}
+            par = c.get("parameters") or {}
+            inst = st.get("instance") or par.get("instance") or ""
+            extra = ""
+            if par.get("range"):
+                extra = f" {par['range'].get('min')}..{par['range'].get('max')}"
+            if par.get("modes"):
+                extra = " " + ",".join(m.get("value", "") for m in par["modes"])
+            caps.append(f"{t}:{inst}{extra}={st.get('value')}")
+        names = [d.get("name", "")] + (d.get("aliases") or [])
+        out.append(f"{d['id']} | {' / '.join(n for n in names if n)} | {rooms.get(d.get('room'), '')} | "
+                   f"{d.get('type', '').replace('devices.types.', '')} | {'; '.join(caps)}")
+    for s in info.get("scenarios") or []:
+        out.append(f"СЦЕНАРИЙ {s['id']} | {s.get('name', '')}")
+    return "\n".join(out)
+
+
+HOME_SYSTEM = """Ты управляешь умным домом владельца («Дом с Алисой»). Тебе дают список устройств и сценариев и фразу владельца.
+Если это команда дому — выбери устройства и действия. Если это не команда дому — верни {"home":null}.
+Ответ — ТОЛЬКО JSON:
+{"home":{"actions":[{"device":"id","type":"on_off|range|color_setting|mode|toggle","instance":"on|brightness|temperature|volume|channel|...","value":значение,"relative":false}],
+ "scenario":"id сценария или null",
+ "say":"коротко, что сделано, по-русски: «Включил свет в спальне»",
+ "confirm":false}}
+Правила: используй только id из списка. «включи/выключи» — on_off:on true/false. «сделай теплее на 2» — range temperature value 2 relative true.
+Если команда неясна или устройства нет — actions пустые и в say объясни, чего не нашёл.
+Замки, ворота, двери, сигнализация, газ, вода — confirm=true (сначала спросить владельца)."""
+
+
+def home_command(text, confirmed=False):
+    """Фраза → действия в «Доме с Алисой». Возвращает {"say", "done", "confirm"} или None, если это не команда дому."""
+    if not IOT_TOKEN:
+        return {"say": "Умный дом не подключён: нет токена Яндекса на сервере.", "done": False}
+    info = home_info()
+    plan = json_from(chat(HOME_SYSTEM, f"УСТРОЙСТВА:\n{home_list(info)}\n\nФРАЗА: {text}", max_tokens=600), "home")
+    if plan is None:
+        return None
+    ids = {d["id"] for d in info.get("devices") or []}
+    acts = {}
+    for a in plan.get("actions") or []:
+        if a.get("device") not in ids or not a.get("type"):
+            continue
+        st = {"instance": a.get("instance") or "on", "value": a.get("value")}
+        if a.get("relative"):
+            st["relative"] = True
+        acts.setdefault(a["device"], []).append({"type": "devices.capabilities." + a["type"], "state": st})
+    if plan.get("confirm") and not confirmed:
+        return {"say": (plan.get("say") or "Выполнить?") + " Подтвердите.", "done": False, "confirm": True}
+    did = False
+    if acts:
+        r = iot("POST", "/devices/actions", {"devices": [{"id": k, "actions": v} for k, v in acts.items()]})
+        bad = [c for d in r.get("devices") or [] for c in d.get("capabilities") or []
+               if (c.get("state") or {}).get("action_result", {}).get("status") == "ERROR"]
+        did = not bad
+        if bad:
+            return {"say": "Яндекс не смог выполнить команду: устройство недоступно.", "done": False}
+    if plan.get("scenario"):
+        iot("POST", f"/scenarios/{plan['scenario']}/actions", {})
+        did = True
+    return {"say": str(plan.get("say") or ("Готово" if did else "Не понял, какое устройство")), "done": did}
+
+
+# ---------- жест «вопрос»: сказанное после него — команда дому или вопрос; ответ — в /answers ----------
+
+QA_SYSTEM = """Ты — голосовой помощник на часах владельца. Ответь на его вопрос коротко, для озвучки: 1–3 предложения,
+без списков и символов. Если вопрос о его прошлых разговорах — скажи, что нужно спросить через «Память»."""
+
+
+def handle_questions():
+    """Жесты «вопрос», после которых прошло 20 с: фразы владельца рядом — команда дому или вопрос."""
+    for g in db.q("SELECT t FROM gestures WHERE type='question' AND t>? AND t<? AND t NOT IN (SELECT t FROM answers)",
+                  (now_ms() - 3600_000, now_ms() - 20_000)):
+        # окно: 10 с до и 20 с после жеста, но не заходя за соседние жесты «вопрос»
+        prev = db.q("SELECT max(t) m FROM gestures WHERE type='question' AND t<?", (g["t"],))[0]["m"] or 0
+        nxt = db.q("SELECT min(t) m FROM gestures WHERE type='question' AND t>?", (g["t"],))[0]["m"] or 1 << 62
+        lo, hi = max(g["t"] - 10_000, prev + 1), min(g["t"] + 20_000, nxt - 1)
+        rows = db.q("SELECT t, text, who FROM phrases WHERE t BETWEEN ? AND ? ORDER BY t", (lo, hi))
+        after = [r for r in rows if r["t"] >= g["t"] - 1_000]          # сказал после жеста — это и есть вопрос
+        rows = after or rows
+        mine = [r["text"] for r in rows if r["who"] in ("me", "")] or [r["text"] for r in rows]
+        text = " ".join(mine).strip()
+        if not text:
+            # речь ещё не дошла с телефона — ждём до 3 минут
+            if now_ms() - g["t"] < 180_000:
+                continue
+            db.x("INSERT INTO answers(t,question,answer,kind,changed) VALUES(?,?,?,?,?)",
+                 (g["t"], "", "Не расслышал вопрос после жеста.", "none", now_ms()))
+            continue
+        kind, ans = "answer", ""
+        try:
+            h = home_command(text) if IOT_TOKEN else None
+            if h is not None:
+                kind, ans = "home", h["say"]
+            else:
+                ans = chat(QA_SYSTEM, text, max_tokens=300, temperature=0.3)
+        except Exception as e:
+            ans = f"Не получилось: {type(e).__name__}"
+        db.x("INSERT INTO answers(t,question,answer,kind,changed) VALUES(?,?,?,?,?)",
+             (g["t"], text[:500], ans[:1000], kind, now_ms()))
+        log(f"жест-вопрос: {kind}")
+
+
 # ======================================================================== HTTP
 
 class Handler(BaseHTTPRequestHandler):
@@ -530,7 +665,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         name, qs = self.route()
         if name == "health":
-            return self.reply(200, {"ok": True, "model": MODEL, "llm": bool(API_KEY and FOLDER), "fts": db.fts})
+            return self.reply(200, {"ok": True, "model": MODEL, "llm": bool(API_KEY and FOLDER), "fts": db.fts,
+                                    "home": bool(IOT_TOKEN)})
         if not self.authed():
             return
         if name == "items":
@@ -543,6 +679,22 @@ class Handler(BaseHTTPRequestHandler):
             days = int((qs.get("days") or ["3650"])[0])
             hits = search_phrases(re.findall(r"\w+", q), now_ms() - days * 86_400_000, None, 50)
             return self.reply(200, {"hits": hits})
+        if name == "answers":
+            since = int((qs.get("since") or ["0"])[0])
+            rows = db.q("SELECT * FROM answers WHERE changed>? ORDER BY changed", (since,))
+            return self.reply(200, {"answers": [dict(r) for r in rows], "now": now_ms()})
+        if name == "devices":
+            if not IOT_TOKEN:
+                return self.reply(200, {"devices": [], "error": "нет токена умного дома"})
+            try:
+                info = home_info(fresh=True)
+            except urllib.error.HTTPError as e:
+                return self.reply(502, {"error": f"Яндекс умный дом: HTTP {e.code}"})
+            rooms = {r["id"]: r.get("name", "") for r in info.get("rooms") or []}
+            return self.reply(200, {"devices": [{"name": d.get("name"), "room": rooms.get(d.get("room"), ""),
+                                                 "type": d.get("type", "").replace("devices.types.", "")}
+                                                for d in info.get("devices") or []],
+                                    "scenarios": [s.get("name") for s in info.get("scenarios") or []]})
         if name == "stats":
             r = db.q("SELECT (SELECT count(*) FROM phrases) phrases, (SELECT count(*) FROM convs) convs, "
                      "(SELECT count(*) FROM items WHERE deleted=0) items, (SELECT min(t) FROM phrases) first")
@@ -587,6 +739,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply(400, {"error": "empty"})
                 res = ask(q)
                 log(f"ask: источников {len(res['sources'])}, {res['ms']} мс")
+                return self.reply(200, res)
+            if name == "home":                            # команда дому текстом (из приложения)
+                text = str(req.get("text", "")).strip()[:300]
+                if not text:
+                    return self.reply(400, {"error": "empty"})
+                res = home_command(text, bool(req.get("confirmed"))) or \
+                    {"say": "Это не похоже на команду дому.", "done": False}
+                log(f"home: выполнено {res.get('done')}")
                 return self.reply(200, res)
             if name == "analyze":                         # старый телефон (0.3): разбор без хранения
                 phrases = req.get("phrases") or []
