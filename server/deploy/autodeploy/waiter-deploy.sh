@@ -35,6 +35,7 @@ CAB_NOTE=""                   # итог обновления кабинета �
 MGR_NOTE=""                   # итог обновления кабинета управляющего (строка «manager:»)
 CHEF_NOTE=""                  # итог обновления кабинета шефа (строка «chef:»)
 QUIZ_NOTE=""                  # итог обновления игры-тренажёра (строка «quiz:»)
+PIN_NOTE=""                   # итог обновления сервера Пина — часы-диктофон (строка «pin:»)
 
 [ -f "$CONF" ] || { echo "Нет $CONF. Сначала: sudo bash deploy/autodeploy/install.sh"; exit 1; }
 # shellcheck disable=SC1090
@@ -57,6 +58,7 @@ status() {   # status ИТОГ КОММИТ "пояснение" [файл с п
     [ -n "$MGR_NOTE" ] && echo "manager: $MGR_NOTE"
     [ -n "$CHEF_NOTE" ] && echo "chef: $CHEF_NOTE"
     [ -n "$QUIZ_NOTE" ] && echo "quiz: $QUIZ_NOTE"
+    [ -n "$PIN_NOTE" ] && echo "pin: $PIN_NOTE"
     [ -s "$DOM_NOTE_FILE" ] && echo "domains: $(cat "$DOM_NOTE_FILE")"
     [ -s "$BAR_NOTE_FILE" ] && echo "bar: $(cat "$BAR_NOTE_FILE")"
     if [ -n "${4:-}" ] && [ -f "$4" ]; then
@@ -595,6 +597,51 @@ deploy_quiz() {
   logger -t waiter-deploy "quiz $QUIZ_NOTE"
 }
 deploy_quiz
+
+# ---------------------------------------------------------------- сервер Пина (часы-диктофон Андрея, 05.12.2026)
+# Папка pin-server/, служба pin-server (порт 8780, отдельный адрес pin.<ip>.sslip.io): разбирает текст с часов
+# по папкам через Alice AI LLM, ключ берёт из /etc/waiter/env. Ни Катю, ни кабинеты не перезапускает.
+# Первый раз — pin-server/install.sh (служба, пароль телефона в /etc/pin/env, адрес в Caddy);
+# дальше — замена pin_server.py, перезапуск только pin-server, откат, если не поднялся.
+PIN_APP=/opt/pin
+pin_healthy() {
+  local i
+  for i in $(seq 1 10); do
+    sleep 1
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:8780/health)" = "200" ] && return 0
+  done
+  return 1
+}
+deploy_pin() {
+  [ -f "$REPO/pin-server/pin_server.py" ] || return 0
+  if [ ! -f /etc/systemd/system/pin-server.service ]; then
+    if bash "$REPO/pin-server/install.sh" >"$STATE/pin-install.log" 2>&1 && pin_healthy; then
+      PIN_NOTE="INSTALLED $SHORT"
+    else
+      PIN_NOTE="INSTALL_FAILED $SHORT: $(tail -n 3 "$STATE/pin-install.log" | tr '\n' ' ' | head -c 200)"
+    fi
+    logger -t waiter-deploy "pin $PIN_NOTE"
+    return 0
+  fi
+  cmp -s "$REPO/pin-server/pin_server.py" "$PIN_APP/pin_server.py" && return 0
+  if ! python3 -m py_compile "$REPO/pin-server/pin_server.py" >"$STATE/pin-check.log" 2>&1; then
+    PIN_NOTE="CHECK_FAILED $SHORT: новая версия не компилируется, работает прежняя"
+    logger -t waiter-deploy "pin $PIN_NOTE"
+    return 0
+  fi
+  cp -a "$PIN_APP/pin_server.py" "$BACKUPS/pin_server.py.prev"
+  install -m 644 "$REPO/pin-server/pin_server.py" "$PIN_APP/pin_server.py"
+  systemctl restart pin-server
+  if pin_healthy; then
+    PIN_NOTE="OK $SHORT"
+  else
+    install -m 644 "$BACKUPS/pin_server.py.prev" "$PIN_APP/pin_server.py"
+    systemctl restart pin-server
+    PIN_NOTE="ROLLED_BACK $SHORT: новая версия не запустилась, вернул прежнюю"
+  fi
+  logger -t waiter-deploy "pin $PIN_NOTE"
+}
+deploy_pin
 
 # ---------------------------------------------------------------- изменилось ли что-то у Кати
 server_changed() {
