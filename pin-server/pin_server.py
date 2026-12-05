@@ -593,14 +593,7 @@ def home_command(text, confirmed=False):
         if a.get("relative"):
             st["relative"] = True
         acts.setdefault(a["device"], []).append({"type": "devices.capabilities." + a["type"], "state": st})
-    # опасное решает сервер по самим устройствам, а не модель: замки, ворота, двери, сигнализация, газ, вода
-    devs = {d["id"]: d for d in info.get("devices") or []}
-    risky = [devs[k].get("name", "") for k in acts
-             if re.search(r"openable(?!\.curtain)|lock|security", devs[k].get("type", ""))
-             or re.search(r"замок|ворот|двер|калитк|сигнализ|газ|вод|кран", devs[k].get("name", "").lower())]
-    if risky and not confirmed:
-        _pending.update(at=time.time(), acts=acts, scenario=plan.get("scenario"), say=plan.get("say") or "Готово")
-        return {"say": f"Точно? Это {', '.join(risky)}. Скажи: «Пин, да» — в течение минуты.", "done": False, "confirm": True}
+    # подтверждений нет: у владельца нет устройств, требующих защиты (решение 05.12.2026) — всё выполняется сразу
     did = False
     if acts:
         r = iot("POST", "/devices/actions", {"devices": [{"id": k, "actions": v} for k, v in acts.items()]})
