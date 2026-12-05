@@ -599,21 +599,48 @@ deploy_quiz() {
 deploy_quiz
 
 # ---------------------------------------------------------------- сервер Пина (часы-диктофон Андрея, 05.12.2026)
-# Папка pin-server/, служба pin-server (порт 8780, отдельный адрес pin.<ip>.sslip.io): разбирает текст с часов
+# Папка pin-server/, служба pin-server (порт 8810, отдельный адрес pin.<ip>.sslip.io): разбирает текст с часов
 # по папкам через Alice AI LLM, ключ берёт из /etc/waiter/env. Ни Катю, ни кабинеты не перезапускает.
 # Первый раз — pin-server/install.sh (служба, пароль телефона в /etc/pin/env, адрес в Caddy);
 # дальше — замена pin_server.py, перезапуск только pin-server, откат, если не поднялся.
 PIN_APP=/opt/pin
+PIN_PORT=8810
 pin_healthy() {
   local i
   for i in $(seq 1 10); do
     sleep 1
-    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 http://127.0.0.1:8780/health)" = "200" ] && return 0
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -m 3 "http://127.0.0.1:$PIN_PORT/health")" = "200" ] && return 0
   done
   return 1
 }
+# 05.12.2026: первая установка взяла порт 8780, а он у кабинета управляющего. Переносим Пин на 8810:
+# строку в /etc/pin/env и адрес в блоке pin.* Caddyfile (другие блоки с 8780 — кабинет управляющего — не трогаем).
+pin_repair() {
+  local fixed=0 tmp
+  if grep -qx 'PIN_PORT=8780' /etc/pin/env 2>/dev/null; then
+    sed -i "s/^PIN_PORT=8780\$/PIN_PORT=$PIN_PORT/" /etc/pin/env
+    fixed=1
+  fi
+  if [ -f "$CF" ] && awk '/^pin\./{p=1} p&&/127\.0\.0\.1:8780/{f=1} p&&/^}/{p=0} END{exit !f}' "$CF"; then
+    tmp=$(mktemp)
+    awk -v port="$PIN_PORT" '/^pin\./{p=1} p{sub(/127\.0\.0\.1:8780/, "127.0.0.1:" port)} p&&/^}/{p=0} {print}' "$CF" > "$tmp"
+    caddy_apply "$tmp" && fixed=1
+    rm -f "$tmp"
+  fi
+  if [ "$fixed" = 1 ]; then
+    install -m 644 "$REPO/pin-server/pin_server.py" "$PIN_APP/pin_server.py"
+    systemctl restart pin-server
+    if pin_healthy; then PIN_NOTE="REPAIRED $SHORT: перенесён на порт $PIN_PORT, работает"
+    else PIN_NOTE="REPAIR_FAILED $SHORT: после переноса на $PIN_PORT не поднялся"; fi
+    logger -t waiter-deploy "pin $PIN_NOTE"
+  fi
+}
 deploy_pin() {
   [ -f "$REPO/pin-server/pin_server.py" ] || return 0
+  if [ -f /etc/systemd/system/pin-server.service ]; then
+    pin_repair
+    [ -n "$PIN_NOTE" ] && return 0
+  fi
   if [ ! -f /etc/systemd/system/pin-server.service ]; then
     if bash "$REPO/pin-server/install.sh" >"$STATE/pin-install.log" 2>&1 && pin_healthy; then
       PIN_NOTE="INSTALLED $SHORT"

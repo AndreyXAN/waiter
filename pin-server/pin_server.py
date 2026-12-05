@@ -10,7 +10,7 @@
     YC_FOLDER_ID   каталог Yandex Cloud
     PIN_TOKEN      пароль, с которым приходит телефон (Authorization: Bearer ...)
     PIN_MODEL      модель, по умолчанию aliceai-llm
-    PIN_PORT       порт, по умолчанию 8780 (наружу — через Caddy, https)
+    PIN_PORT       порт, по умолчанию 8810 (наружу — через Caddy, https)
 
 Запросы:
     GET  /health                    -> {"ok": true, "model": ...}
@@ -38,7 +38,7 @@ API_KEY = os.environ.get("YC_API_KEY", "")
 FOLDER = os.environ.get("YC_FOLDER_ID", "")
 TOKEN = os.environ.get("PIN_TOKEN", "")
 MODEL = os.environ.get("PIN_MODEL", "aliceai-llm")
-PORT = int(os.environ.get("PIN_PORT", "8780"))
+PORT = int(os.environ.get("PIN_PORT", "8810"))
 ENDPOINT = "https://ai.api.cloud.yandex.net/v1/chat/completions"
 FOLDERS = ["reminders", "shopping", "tasks", "notes", "agreements", "people"]
 

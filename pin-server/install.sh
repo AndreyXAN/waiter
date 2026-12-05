@@ -3,7 +3,7 @@
 # когда в репозитории есть pin-server/, а службы pin-server ещё нет. Вручную: sudo bash pin-server/install.sh
 # deploy/setup.sh Кати переписывает Caddyfile целиком — после его ручного запуска снова запустить этот скрипт.
 # Что делает:
-#   - кладёт pin_server.py в /opt/pin, служба pin-server (порт 8780, только для этой машины);
+#   - кладёт pin_server.py в /opt/pin, служба pin-server (порт 8810, только для этой машины);
 #   - ключ Yandex AI берёт из /etc/waiter/env (Кати), свой пароль для телефона — /etc/pin/env (создаёт один раз);
 #   - в Caddy добавляет ОТДЕЛЬНЫЙ адрес https://pin.<ip>.sslip.io — настройки Кати не меняются,
 #     сам сервер Кати не перезапускается (Caddy только перечитывает настройки).
@@ -27,7 +27,7 @@ if [ ! -f "$ENVF" ]; then
     echo "# Сервер Пина. После правки: sudo systemctl restart pin-server"
     echo "PIN_TOKEN=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
     echo "PIN_MODEL=aliceai-llm"
-    echo "PIN_PORT=8780"
+    echo "PIN_PORT=8810"
   } > "$ENVF"
   echo "Создан пароль для телефона в $ENVF"
 fi
@@ -70,7 +70,7 @@ if ! grep -q "^$HOST" /etc/caddy/Caddyfile; then
 # Пин (сервер разбора текста с часов) — отдельный адрес, см. ~/pin-server/install.sh
 $HOST {
     encode gzip
-    reverse_proxy 127.0.0.1:8780
+    reverse_proxy 127.0.0.1:8810
 }
 EOF
   if caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null 2>&1; then
@@ -82,6 +82,6 @@ fi
 
 sleep 2
 systemctl is-active --quiet pin-server && echo "pin-server работает" || { journalctl -u pin-server -n 20 --no-pager; exit 1; }
-curl -s "http://127.0.0.1:8780/health"; echo
+curl -s "http://127.0.0.1:8810/health"; echo
 echo "Адрес для телефона: https://$HOST"
 echo "Пароль для телефона лежит в $ENVF (строка PIN_TOKEN)."

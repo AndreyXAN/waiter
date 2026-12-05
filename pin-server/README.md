@@ -4,7 +4,7 @@ Pixel Watch весь день пишет звук → по Bluetooth на тел
 сюда приходит **только текст** → Alice AI LLM раскладывает его по папкам: напоминания, покупки, задачи,
 заметки, договорённости, люди. Приложения для часов и телефона — отдельный проект (`H:\Ofichi\pin`).
 
-- Служба `pin-server`, порт 8780, наружу — `https://pin.<ip>.sslip.io` (отдельный адрес в Caddy).
+- Служба `pin-server`, порт 8810, наружу — `https://pin.<ip>.sslip.io` (отдельный адрес в Caddy).
 - Ставится и обновляется автодеплоем (`deploy_pin` в `server/deploy/autodeploy/waiter-deploy.sh`),
   итог — строка `pin:` в `deploy-status.txt`. Катю и кабинеты не перезапускает.
 - Ключ Yandex — из `/etc/waiter/env` (Кати); пароль телефона `PIN_TOKEN` — в `/etc/pin/env` (создаётся сам).
