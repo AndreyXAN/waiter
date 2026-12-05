@@ -12,3 +12,4 @@ Pixel Watch весь день пишет звук → по Bluetooth на тел
 - Передать адрес и пароль на телефон (с компьютера, телефон по отладке):
   `adb shell am start -n ru.pin/.phone.MainActivity --es server https://pin.<ip>.sslip.io --es token <PIN_TOKEN>`
 - Порт 8810: 8780 занят кабинетом управляющего (первая установка 05.12.2026 взяла его по ошибке, `pin_repair` перенёс).
+- Обновление Пина — `pin-server/deploy.sh` (его запускает автодеплой Кати); база — `/var/lib/pin/pin.db`.
