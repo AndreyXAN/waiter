@@ -1099,6 +1099,16 @@ def check_invoices(boss, stranger, fake):
     check(any("Итог на листе не прочитан" in w for w in invoice.screen(data, [], {}, {}, {})["warns"]), "итог не прочитан: шеф видит предупреждение")
     net = [dict(r, gross=r["net"]) for r in invoice.merge([invoice.parse_sheet(UPD, UPD)])["rows"]]
     check("без НДС" in invoice.why_gap(net, 4054.55, 4460.0), "строки без НДС против итога с НДС: так и сказано")
+    check(invoice.number("24 924;72") == 24924.72 and invoice.number("1 854:55") == 1854.55 and invoice.number("12,218") == 12.218,
+          "OCR написал копейки через «;» или «:»: число не раздувается в сто раз")
+    check(invoice.totals_in("Всего к оплате (9) | 36 297,38 | 3 493;84 | 39 791;22") == [39791.22], "итог с «;» вместо запятой прочитан")
+    blown = grid.replace("| 960,00", "| 96 000")
+    ts = invoice.table_sheet(blown)
+    check(ts["rows"][1]["gross"] == 960.0 and "shift" in ts["rows"][1]["flags"],
+          "сумма без запятой (96 000 вместо 960,00) исправлена по сумме без НДС и ставке, строка помечена")
+    semi = grid.replace("| 960,00", "| 960;00").replace("| 3 710,00", "| 3 710;00")
+    ts = invoice.table_sheet(semi)
+    check(ts["rows"][1]["gross"] == 960.0 and not ts["rows"][1]["flags"] and ts["total"] == 3710.0, "«;» вместо запятой в таблице без ИИ: суммы и итог верные")
 
     print("Накладные по фото: экран шефа")
     ocr, model = FakeOcr(), FakeInvoiceLLM()

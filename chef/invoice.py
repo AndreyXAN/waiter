@@ -51,7 +51,7 @@ SUMMARY_RE = re.compile(r"^\W*(итог|всего|в\s*том\s*числе|в\s
 # итог документа в тексте листа: «Всего к оплате», «Итого», но не «Всего НДС 10%» и не «в том числе НДС»
 TOTAL_RE = re.compile(r"(всего\s+к\s+оплате|итого|к\s+оплате|всего\s+по\s+(?:накладн|документ|счет))")
 NOT_TOTAL_RE = re.compile(r"(в\s*том\s*числе|в\s*т\.?\s*ч|всего\s+ндс|ндс\s*\d|сумма\s+ндс|по\s+листу|по\s+странице)")
-MONEY_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:[ \u00a0]\d{3})*[.,]\d{2}(?![\d.,])|(?<![\d.,])\d+[.,]\d{2}(?![\d.,])")
+MONEY_RE = re.compile(r"(?<![\d.,])\d{1,3}(?:[ \u00a0]\d{3})*[.,;:]\d{2}(?![\d.,])|(?<![\d.,])\d+[.,;:]\d{2}(?![\d.,])")
 PACKS = {"шт", "уп", "кор", "блок", "бут", "бан", "пач", "ведро", "меш", "ящ", "рул", "пак"}
 FORMS = {"ооо", "ип", "ао", "зао", "пао", "оао", "общество", "ограниченной", "ответственностью", "индивидуальный",
          "предприниматель", "торговый", "дом", "торговая", "сеть", "компания", "тд", "тс"}
@@ -90,7 +90,9 @@ class ReadError(Exception):
 # ---------------------------------------------------------------- числа, даты, единицы
 def number(v):
     """«1 240,00» -> 1240.0, «2,968» -> 2.968, «12.000» -> 12.0; непонятное -> None."""
-    s = re.sub(r"[^\d,.\-]", "", str(v or "").replace(" ", " "))
+    s = str(v or "").replace(" ", " ")
+    s = re.sub(r"(?<=\d)\s*[;:]\s*(?=\d{2}(?!\d))", ",", s)   # OCR пишет копейки через «;» или «:»: «24 924;72» = 24 924,72
+    s = re.sub(r"[^\d,.\-]", "", s)
     if not re.search(r"\d", s):
         return None
     if "," in s and "." in s:
@@ -153,6 +155,7 @@ def digits_in(text):
     text = text or ""
     flat = re.sub(r"(?<=\d)[ \u00a0](?=\d{3}(?!\d))", "", text)
     found = set()
+    text, flat = (re.sub(r"(?<=\d)[;:](?=\d{2}(?!\d))", ",", t) for t in (text, flat))
     for t in re.findall(r"\d[\d.,]*", text) + re.findall(r"\d[\d.,]*", flat):
         n = number(t.strip(",."))
         if n is not None:
@@ -370,9 +373,33 @@ def vat_rate(share):
     return next((r for r in VAT_RATES if abs(share - r) <= 0.004), None)
 
 
+def unshift(value, targets, tol):
+    """Число прочитано без запятой (2 492 472 вместо 24 924,72): сдвиг на 1–3 знака даёт одно из ожидаемых чисел -> исправленное."""
+    for k in (1, 2, 3):
+        v = value / 10 ** k
+        if any(t and close(v, t, max(tol, t * 0.0005)) for t in targets):
+            return money(v)
+    return None
+
+
 def check_row(row):
     """Сумма строки с НДС и сверка «количество × цена». Цена на листе бывает без НДС (УПД) или с НДС (счёт)."""
     qty, price, net, gross = row["qty"], row["price"], row["net"], row["gross"]
+    calc = qty * price if qty and price is not None else None
+    tol = max(0.06, abs(qty or 0) * 0.006)
+    if calc and net and not close(net, calc, tol):
+        fixed = unshift(net, [calc], tol)
+        if fixed is not None:
+            net = row["net"] = fixed
+            row["flags"].append("shift")
+    if gross and (net or calc):
+        base = [x for x in (net, calc) if x]
+        want = [b * (1 + r) for b in base for r in (0,) + VAT_RATES]
+        if not any(close(gross, w, max(tol, w * 0.0005)) for w in want) and gross > max(base) * 1.3:
+            fixed = unshift(gross, want, tol)
+            if fixed is not None:
+                gross = row["gross"] = fixed
+                row["flags"].append("shift")
     if net and gross is not None and gross < net - 0.01:
         rate = vat_rate(gross / net)
         if rate:                                   # в «с НДС» попала колонка «сумма налога»: 331,44 при 1 506,56 без НДС
@@ -643,7 +670,7 @@ def screen(data, catalog, links, vendor_links, hist):
         iqty = round(qty * factor, 3) if qty is not None else None
         price = gross / iqty if gross is not None and iqty else None
         flags = [f for f in r["flags"] if not (f in ("math", "digits", "empty") and ("qty" in e or "gross" in e))
-                 and not (f in ("vat", "net", "vat_calc") and "gross" in e)]
+                 and not (f in ("vat", "net", "vat_calc", "shift") and "gross" in e)]
         if r.get("note") and "qty" not in e:
             flags.append("note")               # шеф что-то дописал ручкой рядом со строкой: спросим, сколько пришло
         if prod and not sure and "factor" not in e:
@@ -715,7 +742,7 @@ def why_gap(rows, total, total_doc):
         tips.append("Похоже, в строках суммы без НДС, а итог с НДС %d%%." % round(rate * 100))
     elif diff < 0 and not tips:
         tips.append("Возможно, не прочиталась строка: сравните число строк с листом (на экране %d)." % len(rows))
-    bad = [r for r in rows if set(r["flags"]) & {"math", "digits", "vat", "net"}]
+    bad = [r for r in rows if set(r["flags"]) & {"math", "digits", "vat", "net", "shift"}]
     if bad:
         tips.append("Проверьте строки со значком ⚠: %d." % len(bad))
     return " ".join(tips) or "Проверьте суммы строк по бумаге: цифра могла прочитаться неверно."
