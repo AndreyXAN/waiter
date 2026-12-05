@@ -740,6 +740,19 @@ class Handler(BaseHTTPRequestHandler):
                 res = ask(q)
                 log(f"ask: источников {len(res['sources'])}, {res['ms']} мс")
                 return self.reply(200, res)
+            if name == "ask-now":                         # быстрая дорожка жеста «вопрос»: сразу, без ожидания
+                text = str(req.get("text", "")).strip()[:500]
+                t = int(req.get("t") or now_ms())
+                if not text:
+                    return self.reply(400, {"error": "empty"})
+                t0 = time.time()
+                h = home_command(text) if IOT_TOKEN else None
+                kind, ans = ("home", h["say"]) if h is not None else ("answer", chat(QA_SYSTEM, text, max_tokens=300, temperature=0.3))
+                # запись — чтобы медленная дорожка этот жест не разбирала второй раз
+                db.x("INSERT OR REPLACE INTO answers(t,question,answer,kind,changed) VALUES(?,?,?,?,?)",
+                     (t, text, ans[:1000], "fast", now_ms()))
+                log(f"ask-now: {kind}, {int((time.time() - t0) * 1000)} мс")
+                return self.reply(200, {"answer": ans, "kind": kind})
             if name == "home":                            # команда дому текстом (из приложения)
                 text = str(req.get("text", "")).strip()[:300]
                 if not text:
