@@ -633,6 +633,59 @@ def home_command(text, confirmed=False):
 
 # ---------- жест «вопрос»: сказанное после него — команда дому или вопрос; ответ — в /answers ----------
 
+ROUTER_SYSTEM = """Определи, что это за фраза владельца голосовому помощнику на часах.
+Ответ — ТОЛЬКО JSON: {"kind":"home|memory|weather|chat|noise","city":"город или null","day":"today|tomorrow"}
+home — команда умному дому (включи, выключи, сделай теплее…);
+memory — про его собственные дела, записи, разговоры, покупки, планы, людей («что мне купить», «что я обещал», «телефон Николая»);
+weather — погода (city — если назван);
+chat — любой другой вопрос, который требует ответа;
+noise — обрывок, не вопрос и не команда («два», «ладно», «сейчас не могу»)."""
+
+WEATHER_CITY = os.environ.get("PIN_CITY", "Луганск")
+
+
+def weather(city, day="today"):
+    """Погода из Open-Meteo (бесплатно, без ключа): город → координаты → прогноз."""
+    q = urllib.parse.urlencode({"name": city or WEATHER_CITY, "count": 1, "language": "ru"})
+    with urllib.request.urlopen("https://geocoding-api.open-meteo.com/v1/search?" + q, timeout=10) as r:
+        g = (json.loads(r.read()).get("results") or [None])[0]
+    if not g:
+        return f"Не нашёл город {city}."
+    q = urllib.parse.urlencode({"latitude": g["latitude"], "longitude": g["longitude"], "timezone": "auto",
+                                "current": "temperature_2m,weather_code,wind_speed_10m",
+                                "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max,weather_code",
+                                "forecast_days": 2})
+    with urllib.request.urlopen("https://api.open-meteo.com/v1/forecast?" + q, timeout=10) as r:
+        w = json.loads(r.read())
+    codes = {0: "ясно", 1: "в основном ясно", 2: "переменная облачность", 3: "пасмурно", 45: "туман", 48: "туман",
+             51: "морось", 53: "морось", 55: "морось", 61: "небольшой дождь", 63: "дождь", 65: "сильный дождь",
+             71: "небольшой снег", 73: "снег", 75: "сильный снег", 77: "снежная крупа", 80: "ливень", 81: "ливень",
+             82: "сильный ливень", 85: "снегопад", 86: "сильный снегопад", 95: "гроза", 96: "гроза с градом", 99: "гроза с градом"}
+    d = w["daily"]; i = 1 if day == "tomorrow" else 0
+    lo, hi = round(d["temperature_2m_min"][i]), round(d["temperature_2m_max"][i])
+    rain = d["precipitation_probability_max"][i]
+    what = codes.get(d["weather_code"][i], "")
+    if i == 0:
+        c = w["current"]
+        return (f"В городе {g['name']} сейчас {round(c['temperature_2m'])} градусов, {codes.get(c['weather_code'], '')}. "
+                f"Днём от {lo} до {hi}, вероятность осадков {rain} процентов.")
+    return f"Завтра в городе {g['name']} от {lo} до {hi} градусов, {what}, вероятность осадков {rain} процентов."
+
+
+def memory_voice(question):
+    """Вопрос про свои дела и записи — короткий ответ для голоса: по папкам и по памяти разговоров."""
+    since = now_ms() - 3 * 86_400_000
+    items = db.q("SELECT folder, text, due FROM items WHERE deleted=0 AND done=0 AND t>? ORDER BY t", (since,))
+    lst = "\n".join(f"- {r['folder']}: {r['text']}" + (f" (срок {r['due']})" if r["due"] else "") for r in items[-60:])
+    res = ask(question)
+    src = res.get("answer", "")
+    return chat("Ты — память владельца на его часах. Ответь коротко для озвучки (1–3 предложения, без списков и символов), "
+                "только по данным ниже. Если данных нет — так и скажи.",
+                f"ВОПРОС: {question}\n\nТЕКУЩИЕ ДЕЛА И СПИСКИ (папки: shopping — покупки, reminders — напоминания, "
+                f"events — события, tasks — задачи, agreements — договорённости, people — люди, notes — заметки):\n"
+                f"{lst or '(пусто)'}\n\nНАЙДЕНО В ЗАПИСЯХ РАЗГОВОРОВ:\n{src}", max_tokens=300, temperature=0.2)
+
+
 QA_SYSTEM = """Ты — голосовой помощник на часах владельца. Ответь на его вопрос коротко, для озвучки: 1–3 предложения,
 без списков и символов. Если вопрос о его прошлых разговорах — скажи, что нужно спросить через «Память»."""
 
@@ -787,10 +840,29 @@ class Handler(BaseHTTPRequestHandler):
                 if not text:
                     return self.reply(400, {"error": "empty"})
                 t0 = time.time()
-                h = home_confirm() if YES.match(text) else None          # «Пин, да» после «Точно?»
-                if h is None:
-                    h = home_command(text) if IOT_TOKEN else None
-                kind, ans = ("home", h["say"]) if h is not None else ("answer", chat(QA_SYSTEM, text, max_tokens=300, temperature=0.3))
+                route = {}
+                try:
+                    m = re.search(r"\{.*\}", chat(ROUTER_SYSTEM, text, max_tokens=80, temperature=0) or "", re.S)
+                    route = json.loads(m.group(0)) if m else {}
+                except Exception:
+                    route = {}
+                kind = route.get("kind") or "chat"
+                if kind == "noise":
+                    log("ask-now: обрывок — молчим")
+                    return self.reply(200, {"answer": "", "kind": "noise"})
+                ans = ""
+                if kind == "home" and IOT_TOKEN:
+                    h = home_command(text)
+                    ans = h["say"] if h else ""
+                elif kind == "weather":
+                    try:
+                        ans = weather(route.get("city"), route.get("day") or "today")
+                    except Exception:
+                        ans = "Не получилось узнать погоду."
+                elif kind == "memory":
+                    ans = memory_voice(text)
+                if not ans:
+                    kind, ans = "chat", chat(QA_SYSTEM, text, max_tokens=300, temperature=0.3)
                 # запись — чтобы медленная дорожка этот жест не разбирала второй раз
                 db.x("INSERT OR REPLACE INTO answers(t,question,answer,kind,changed) VALUES(?,?,?,?,?)",
                      (t, text, ans[:1000], "fast", now_ms()))
