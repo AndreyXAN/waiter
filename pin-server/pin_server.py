@@ -56,7 +56,7 @@ DB_PATH = os.environ.get("PIN_DB", "/var/lib/pin/pin.db")
 TZ_MIN = int(os.environ.get("PIN_TZ_MIN", "180"))
 CHAT_URL = "https://ai.api.cloud.yandex.net/v1/chat/completions"
 EMB_URL = "https://llm.api.cloud.yandex.net/foundationModels/v1/textEmbedding"
-FOLDERS = ["reminders", "shopping", "tasks", "notes", "agreements", "people"]
+FOLDERS = ["reminders", "shopping", "events", "tasks", "notes", "agreements", "people"]
 
 BATCH = 150                # фраз в одном разборе
 QUIET_MS = 2 * 60_000      # разбираем, когда новых фраз нет 2 минуты (жест «важное» ждёт речь после себя)
@@ -200,8 +200,11 @@ ITEMS_SYSTEM = """Ты — личный секретарь. Тебе дают р
 Найди в НОВЫХ фразах то, что владельцу важно не забыть, и разложи по папкам:
 - reminders — напоминание с конкретным временем или днём («завтра в девять позвонить в банк», «в пятницу забрать посылку»). Поле due обязательно.
 - shopping — что купить. Каждый товар — отдельным пунктом, коротко: «маргарин», «хлеб», «батарейки AA».
+- events — событие в календаре: встреча, визит, поездка, мероприятие. text — «Название — место» (место, если сказано),
+  due — начало (обязательно). «В пятницу в 15:00 нотариус на Ленина» → events «Нотариус — ул. Ленина», due пятница 15:00.
 - tasks — дело без конкретного времени («починить кран», «отправить договор»).
-- notes — мысль, идея, факт, который стоит запомнить («идея: сделать скидку постоянным гостям», «код от домофона 4512»).
+- notes — мысль, идея, знание, рекомендация, факт, который стоит запомнить («идея: сделать скидку постоянным гостям»,
+  «код от домофона 4512»). В конце text — 1–3 тега через #: «… #ремонт #машина».
 - agreements — договорённость: кто, что, кому обещал («Сергей пришлёт счёт до пятницы», «я обещал перезвонить Ане»). Пиши, кто обещал.
 - people — человек: имя, кто он, телефон («Николай — сантехник, 8-916-123-45-67»). Номера пиши цифрами.
 Правила:
@@ -424,9 +427,29 @@ PLAN_SYSTEM = """Ты превращаешь вопрос владельца о 
 
 ANSWER_SYSTEM = """Ты — память владельца. Отвечай на его вопрос ТОЛЬКО по найденным кускам его разговоров ниже
 (автоматическая расшифровка, бывают ошибки распознавания). Числа и телефоны пиши цифрами.
-Если ответа в кусках нет — так и скажи, не выдумывай. Скажи, когда это было (дата, время) и кто говорил, если видно.
-Ответ — ТОЛЬКО JSON: {"answer":"коротко, 1–4 предложения","sources":[t, ...]}
+Если ответа в кусках нет — answer ровно «В вашей экзопамяти за этот период нет информации.», sources пустой.
+Ответ — ТОЛЬКО JSON: {"answer":"точный и прямой ответ, 1–2 предложения","details":"суть разговора или факта, 1–2 предложения",
+"people":"участники (имена или «вы и собеседник»)","sources":[t, ...]}
 где sources — числа из квадратных скобок тех фраз, на которых основан ответ (1–5 штук)."""
+
+NO_INFO = "В вашей экзопамяти за этот период нет информации."
+
+
+def format_answer(res, src):
+    """Ответ — Детали — Источник (📅 дата, время | 👤 участники | ⚡ был ли жест «важное» рядом)."""
+    ans = str(res.get("answer") or "").strip() or NO_INFO
+    if not src or ans.startswith("В вашей экзопамяти"):
+        return NO_INFO if not src else ans
+    t = src[0]["t"]
+    d = local(t)
+    gesture = bool(db.q("SELECT 1 FROM gestures WHERE type='important' AND t BETWEEN ? AND ?",
+                        (min(s["t"] for s in src) - 180_000, max(s["t"] for s in src) + 120_000)))
+    parts = [f"Ответ: {ans}"]
+    if res.get("details"):
+        parts.append(f"Детали: {res['details']}")
+    parts.append(f"Источник: 📅 {d.strftime('%d.%m.%Y %H:%M')} | 👤 {res.get('people') or '—'} | "
+                 f"⚡ Приоритет: {'Да' if gesture else 'Нет'}")
+    return "\n".join(parts)
 
 
 def day_ms(s, end=False):
@@ -476,7 +499,7 @@ def ask(question):
         parts += [line(p["t"], p["text"], None, p.get("who", "")) for p in ctx]
         parts.append("")
     if not cards and not chunks:
-        return {"answer": "В записях ничего похожего не нашлось.", "sources": [], "plan": plan,
+        return {"answer": NO_INFO, "sources": [], "plan": plan,
                 "ms": int((time.time() - t0) * 1000)}
     out = chat(ANSWER_SYSTEM, "\n".join(parts)[:24000], max_tokens=700)
     m = re.search(r"\{.*\}", out or "", re.S)
@@ -493,7 +516,7 @@ def ask(question):
                 src.append(dict(r[0]))
         except Exception:
             pass
-    return {"answer": str(res.get("answer") or out or "")[:2000], "sources": src, "plan": plan,
+    return {"answer": format_answer(res, src)[:2000], "sources": src, "plan": plan,
             "ms": int((time.time() - t0) * 1000)}
 
 
