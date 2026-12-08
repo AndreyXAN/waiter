@@ -1302,7 +1302,21 @@ def autotest_command(heard, lamp):
     digits = "".join(ch for ch in t if ch.isdigit())
     if lamp and digits.endswith(str(lamp)):
         return "/autotest", "Запускаю автотест светильника. Слушайте подсказки."
-    return "", "Чтобы запустить автотест, скажите: автотест светильника и его номер из четырёх цифр."
+    if lamp and digits:
+        # журнал 08.12: «двадцать один пятнадцать» вместо 2145 — говорим, какой номер у этого светильника
+        return "", f"Номер не совпал. Мой номер {' '.join(str(lamp))}."
+    return "", "Скажите: автотест светильника и его номер из четырёх цифр."
+
+
+LAMP_NO_RE = re.compile(r"(какой|скажи|назови)\w*\s.*\b(тво[йе]|у тебя|светильник\w*)\s.*номер|"
+                        r"номер\s+(у\s+)?(тебя|светильник\w*)", re.I)
+
+
+def lamp_number_reply(heard, lamp):
+    """«А какой у тебя номер из 4 цифр?» (журнал 08.12: Катя молчала) — номер светильника без нейросети."""
+    if lamp and LAMP_NO_RE.search(heard or ""):
+        return "", f"Мой номер {' '.join(str(lamp))}."
+    return None
 
 
 waiters = set()      # соединения приложений официанта
@@ -2313,7 +2327,7 @@ async def touch_call(table, dry=False):
         sess["last_ts"] = time.time()
         sessions.save()
         if not dry and waiter_coming(table):
-            return COMING_TEXT
+            return COMING_TOUCH     # замечание Андрея 08.12: «не официант идёт, а что передать — он уже идёт»
         if not dry:
             log(f"*** ЗАЯВКА официанту: стол {table}: call_waiter вызов официанта (касание светильника)")
             req = await new_request(table, "call_waiter", "вызов официанта", "касание светильника")
@@ -3463,10 +3477,11 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
             reply.intent, reply.text, reply.actions, reply.ask_review = intent, text, [], False
     if reply is None and not dry and src in ("voice", "text") and ws in fw_by_ws:
         # свет светильника и автотест: правила, без нейросети, плате сразу команда
-        lamp_cmd = autotest_command(heard, lamp_by_ws.get(ws)) or light_command(heard)
+        lamp_cmd = autotest_command(heard, lamp_by_ws.get(ws)) or lamp_number_reply(heard, lamp_by_ws.get(ws)) or \
+            light_command(heard)
         if lamp_cmd:
             cmd, text = lamp_cmd
-            intent = "autotest" if cmd == "/autotest" or (not cmd and "автотест" in text) else "light"
+            intent = "autotest" if cmd == "/autotest" or (not cmd and ("автотест" in text or "номер" in text)) else "light"
             if cmd:
                 await send_json(ws, {"type": "cmd", "cmd": cmd})
                 await dev_log_add(table, [f"— голос: {cmd}"])
@@ -3515,7 +3530,9 @@ async def reply_to(ws, table, heard, stt_ms, src="voice", dry=False, tts=False, 
         else:
             try:
                 text, intent, acts, agent_info = await AGENT.reply(bot, table, heard, state, sess["history"], action,
-                                                                   table_note=note)
+                                                                   table_note=note,
+                                                                   addressed=pend == "agent_call" and
+                                                                   bool(agent_mod.ADDRESSED_RE.search(heard or "")))
             except Exception as err:
                 log(f"   Катя-ИИ: ошибка {err!r}, отвечают правила")
                 text, intent, acts, agent_info = None, "agent_fail", [], {"error": repr(err)[:160]}

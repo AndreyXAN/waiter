@@ -49,6 +49,10 @@ NOT_IN_MENU_RE = re.compile(r"нет в (нашем |моём |моем )?мен
                             r"не (могу )?на[йх]\w* в меню", re.I)
 ASK_WAITER_RE = re.compile(r"уточн\w* у официанта|официант (вам )?(подскажет|скажет|уточнит|расскажет|ответит)|"
                            r"(подскажет|скажет|уточнит) официант|спрошу у официанта", re.I)
+# первая фраза после касания с «ты», именем или вопросом — к Кате (журнал 08.12: «ты проснулась?», «какой у тебя
+# номер» — модель решила, что гости говорят между собой, и Катя молчала)
+ADDRESSED_RE = re.compile(r"(?<!\w)(ты|тебя|тебе|тобой|твой|твоя|твоё|твое|кать?я|катюш\w*|светильник\w*|лампа)(?!\w)|\?|"
+                          r"^\W*(а\s+)?(почему|зачем|что|как|какой|какая|какие|где|когда|сколько|можно|есть)(?!\w)", re.I)
 CANCEL_RE = re.compile(r"^\W*(ой\W+)?(не надо|ненадо|не нужно|не зови\w*|не вызыва\w*|случайно|я случайно|"
                        r"отмена|отмени\w*|отбой|ошиб\w*|ничего не надо|никого не надо)\b(?!.{25})", re.I)
 
@@ -451,7 +455,7 @@ class Agent:
         return None
 
     # ------------------------------------------------------------------ разговор
-    async def reply(self, bot, table, heard, state, history, action, venue="", table_note=""):
+    async def reply(self, bot, table, heard, state, history, action, venue="", table_note="", addressed=False):
         """→ (text, intent, actions, info). history — sess["history"] (guest/reply), state — память стола."""
         model = model_for(table) or DEFAULT_MODEL
         info = {"model": model, "calls": 0, "total_tokens": 0}
@@ -538,6 +542,11 @@ class Agent:
                 msgs.append({"role": "assistant", "content": raw})
                 msgs.append({"role": "system", "content": "В меню нет: " + ", ".join(f"«{b}»" for b in bad) +
                              ". Называй только блюда из меню, точными названиями. Ответь заново."})
+                continue
+            if out.get("ignore") is True and addressed and not out.get("say") and loop < MAX_LOOPS - 1:
+                msgs.append({"role": "assistant", "content": raw})
+                msgs.append({"role": "system", "content": "Гость только что коснулся светильника и обращается к тебе. "
+                             "Не ignore: ответь коротко и по делу (1 предложение)."})
                 continue
             have = self.denied_but_have(bot, heard, out.get("say", ""))
             if have and loop < MAX_LOOPS - 1:

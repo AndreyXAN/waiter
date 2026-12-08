@@ -103,5 +103,9 @@ expect("болтовня с впечатлением — молчим, впеч�
        [x["type"] for x in a] == ["review"], (t, i, a))
 (t, i, a, info), _ = run([{"say": "Хорошо.", "cancel": True}], "нет всё хорошо никого не зови", {})
 expect("отмена от модели → call_cancel", i == "call_cancel" and t == "Хорошо." and not a, (t, i, a))
+# журнал 08.12: после касания «ты проснулась?» — к Кате, молчать нельзя
+_ag = Fake([{"ignore": True}, {"say": "Да, я здесь. Что передать официанту?"}])
+r = asyncio.run(_ag.reply(bot, "тест-ии", "ты проснулась", {}, [], action, addressed=True))
+expect("после касания с «ты» — отвечает, не молчит", r[0].startswith("Да") and len(_ag.seen) == 2, r)
 print(f"Катя-ИИ: {ok} из {ok + bad}")
 sys.exit(1 if bad else 0)
