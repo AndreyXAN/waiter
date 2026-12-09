@@ -2130,8 +2130,8 @@ async def table_sum_text(table):
         return None
     if not total:
         return None
-    return (f"По вашему заказу сейчас {rubles(total)}. Итог в счёте может немного отличаться, "
-            "если на кассе добавят скидку или обслуживание.")
+    # просьба Андрея (замечание голосом 08.12): без оговорки про скидку и обслуживание — просто «примерный итог»
+    return f"Примерный итог по вашему счёту — {rubles(total)}."
 
 
 def iiko_table_state(rid, number):
